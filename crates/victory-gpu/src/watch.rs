@@ -3811,6 +3811,9 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    if crate::dxr::native_scene::enabled() {
+        crate::dxr::native_scene::retire_guest_memory(at as u64, len as u64);
+    }
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3821,6 +3824,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    if crate::dxr::native_scene::enabled() {
+        crate::dxr::native_scene::retire_guest_memory(at as u64, len as u64);
+    }
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -3845,6 +3851,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if crate::dxr::native_scene::enabled() {
+        let bytes = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::dxr::native_scene::retire_guest_memory(at as u64, bytes as u64);
+    }
     let ro_len = if len != 0 {
         len
     } else if crate::shadow::has_gpu_readonly_from(at) {

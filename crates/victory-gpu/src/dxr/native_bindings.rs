@@ -1,8 +1,44 @@
 //! Published native structures keyed by the title's acceleration-structure
 //! addresses. Mutations must be applied in observed GPU submission order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock, Weak};
+
+/// Last changes of title allocation ownership. A command recorded before
+/// a change cannot claim a binding in the memory that replaced it.
+#[derive(Default)]
+pub(super) struct AllocationEpochs {
+    now: u64,
+    discarded_through: u64,
+    changed: VecDeque<(u64, std::ops::Range<u64>)>,
+}
+
+impl AllocationEpochs {
+    const CAPACITY: usize = 4096;
+
+    pub(super) fn capture(&self) -> u64 {
+        self.now
+    }
+
+    pub(super) fn changed(&mut self, range: std::ops::Range<u64>) {
+        if self.changed.len() == Self::CAPACITY
+            && let Some((discarded, _)) = self.changed.pop_front()
+        {
+            self.discarded_through = discarded;
+        }
+        self.now += 1;
+        self.changed.push_back((self.now, range));
+    }
+
+    pub(super) fn still_owned(&self, epoch: u64, address: u64, bytes: u64) -> bool {
+        if epoch < self.discarded_through {
+            return false;
+        }
+        let end = address.saturating_add(bytes);
+        self.changed.iter().rev().take_while(|(at, _)| *at > epoch)
+            .all(|(_, changed)| changed.end <= address || end <= changed.start)
+    }
+}
 
 pub(super) struct Pending<Resource>(Weak<OnceLock<Resource>>);
 
@@ -167,6 +203,10 @@ impl<Resource: Clone> Bindings<Resource> {
         self.entries.contains_key(&address)
     }
 
+    pub(super) fn span(&self, address: u64) -> Option<u64> {
+        self.entries.get(&address).map(|entry| entry.end - address)
+    }
+
     pub(super) fn exact_len(&self) -> usize {
         self.entries.values().filter(|entry| entry.confirmed_bytes.is_some() && entry.native.get().is_some()).count()
     }
@@ -216,6 +256,31 @@ impl<Resource: Clone> Bindings<Resource> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn retirement_rejects_old_recordings_only_for_affected_ranges() {
+        let mut epochs = AllocationEpochs::default();
+        let old = epochs.capture();
+        epochs.changed(0x1000..0x2000);
+        assert!(!epochs.still_owned(old, 0x0f00, 0x200));
+        assert!(!epochs.still_owned(old, 0x1f00, 0x200));
+        assert!(epochs.still_owned(old, 0x2000, 0x100));
+        assert!(epochs.still_owned(epochs.capture(), 0x1800, 0x100));
+    }
+
+    #[test]
+    fn overwritten_retirement_history_refuses_an_unprovable_generation() {
+        let mut epochs = AllocationEpochs::default();
+        let old = epochs.capture();
+        epochs.changed(10..20);
+        let newer = epochs.capture();
+        for _ in 0..AllocationEpochs::CAPACITY {
+            epochs.changed(30..40);
+        }
+        assert!(!epochs.still_owned(old, 10, 1));
+        assert!(epochs.still_owned(newer, 10, 1));
+        assert!(!epochs.still_owned(newer, 30, 1));
+    }
 
     #[test]
     fn late_results_cannot_resurrect_a_superseded_destination() {

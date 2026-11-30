@@ -3,11 +3,11 @@
 //! entire pass and the native shader binding is available.
 
 use super::instance_commands::InstanceRebinder;
-use super::native_bindings::{Bindings, Extent, Pending};
+use super::native_bindings::{AllocationEpochs, Bindings, Extent, Pending};
 use super::native_tlas::TopLevel;
 use super::Inputs;
 use crate::host::{HostList, host, transition};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Release, AcqRel, Relaxed}};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -24,6 +24,7 @@ const REQUESTS_PER_SCENE: usize = 1024;
 const REQUEST_LIFETIME: u64 = 240;
 const REBUILDS_PER_FRAME: u32 = 16;
 const MAX_COPY_DESTINATIONS: usize = 65_536;
+const MAX_BUILD_ORIGINS: usize = 65_536;
 static PUBLISHED: AtomicU32 = AtomicU32::new(0);
 static LAST_PUBLISHED: AtomicU64 = AtomicU64::new(0);
 static CADENCE: Mutex<SceneCadence> = Mutex::new(SceneCadence { checks: 0, last_count: 0, next_frame: 0 });
@@ -103,30 +104,99 @@ impl SceneCadence {
 
 struct Ledger {
     generation: u64,
+    allocation_epochs: AllocationEpochs,
     bindings: Bindings<ID3D12Resource>,
-    copy_destinations: HashSet<u64>,
+    copy_origins: HashMap<u64, CopyOrigin>,
+    build_origins: HashMap<u64, BuildEvidence>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BuildEvidence {
+    Limited,
+    GeometryRejected,
+    RecordFailed,
+    Submitted,
+}
+
+impl Ledger {
+    fn note_build(&mut self, at: u64, evidence: BuildEvidence) {
+        if self.build_origins.len() < MAX_BUILD_ORIGINS || self.build_origins.contains_key(&at) {
+            self.build_origins.insert(at, evidence);
+        }
+    }
+
+    fn forget_range(&mut self, at: u64, bytes: u64) {
+        let before = self.bindings.len();
+        self.bindings.forget_range(at, bytes);
+        if before != self.bindings.len() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CopyOrigin {
+    source: u64,
+    aliased: bool,
+    source_build: Option<BuildEvidence>,
 }
 
 static LEDGER: LazyLock<Mutex<Ledger>> =
     LazyLock::new(|| Mutex::new(Ledger {
-        generation: 0, bindings: Bindings::new(), copy_destinations: HashSet::new(),
+        generation: 0, allocation_epochs: AllocationEpochs::default(),
+        bindings: Bindings::new(), copy_origins: HashMap::new(),
+        build_origins: HashMap::new(),
     }));
 
 fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
     LEDGER.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-pub(super) fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_BVH_NATIVE_SCENE").is_some_and(|v| v == "1"))
+}
+
+pub(super) fn allocation_epoch() -> u64 {
+    ledger().allocation_epochs.capture()
+}
+
+/// Retire the guest mapping immediately. An already recorded GPU consumer
+/// keeps its own references to the native structures until its fence.
+pub(crate) fn retire_guest_memory(at: u64, bytes: u64) {
+    let range = at.max(1 << 32)..at.saturating_add(bytes).min(1 << 40);
+    if range.is_empty() {
+        return;
+    }
+    let mut state = ledger();
+    let before = state.bindings.len();
+    state.forget_range(range.start, range.end - range.start);
+    state.allocation_epochs.changed(range);
+    let retired = before - state.bindings.len();
+    if retired != 0 {
+        static RETIRED: AtomicU32 = AtomicU32::new(0);
+        let previous = RETIRED.fetch_add(retired as u32, Relaxed);
+        if previous == 0 || previous / 128 < (previous + retired as u32) / 128 {
+            tracing::info!(total = previous + retired as u32, "bvh native bindings retired with guest allocations");
+        }
+    }
 }
 
 fn tracks_copy(to: u64, from: u64, bytes: u64) -> bool {
     enabled() && bytes != 0 && (to >= 1 << 32 || from >= 1 << 32)
 }
 
-fn copy_binding(to: u64, from: u64, bytes: u64) -> bool {
+fn copy_binding(to: u64, from: u64, bytes: u64, epoch: Option<u64>) -> bool {
     let mut state = ledger();
+    if let Some(epoch) = epoch {
+        if !state.allocation_epochs.still_owned(epoch, to, bytes) {
+            return false;
+        }
+        if !state.allocation_epochs.still_owned(epoch, from, bytes) {
+            state.forget_range(to, bytes);
+            return false;
+        }
+    }
     let before = state.bindings.len();
     let copied = state.bindings.copy(to, from, bytes);
     if copied || before != state.bindings.len() {
@@ -137,7 +207,8 @@ fn copy_binding(to: u64, from: u64, bytes: u64) -> bool {
 
 pub(crate) fn copy(list: &HostList, to: u64, from: u64, bytes: u64) {
     if tracks_copy(to, from, bytes) {
-        list.defer_host(move || { copy_binding(to, from, bytes); });
+        let epoch = allocation_epoch();
+        list.defer_host(move || { copy_binding(to, from, bytes, Some(epoch)); });
     }
 }
 
@@ -147,10 +218,11 @@ pub(crate) fn copy_addresses(list: Option<&HostList>, to: u64, from: u64, bytes:
     if !tracks_copy(to, from, bytes) {
         return;
     }
+    let epoch = list.map(|_| allocation_epoch());
     let update = move || {
         static COPIES: AtomicU32 = AtomicU32::new(0);
         static ALIASES: AtomicU32 = AtomicU32::new(0);
-        let aliased = copy_binding(to, from, bytes);
+        let aliased = copy_binding(to, from, bytes, epoch);
         let copies = COPIES.fetch_add(1, Relaxed) + 1;
         let aliases = if aliased { ALIASES.fetch_add(1, Relaxed) + 1 } else { ALIASES.load(Relaxed) };
         if copies.is_power_of_two() || (aliased && aliases.is_power_of_two()) {
@@ -168,25 +240,43 @@ pub(crate) fn copy_addresses(list: Option<&HostList>, to: u64, from: u64, bytes:
 /// compacted extent remains provisional and blocks full-scene acceptance.
 pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u64, mode: u32) {
     let valid = |at: u64| (1 << 32..1 << 40).contains(&at) && at.is_multiple_of(256);
-    if mode > 1 || to == from || !valid(to) || !valid(from) {
+    if !enabled() || mode > 1 || to == from || !valid(to) || !valid(from) {
         return;
     }
+    let epoch = allocation_epoch();
     crate::list::external(this, Box::new(move |list, _| {
         list.defer_host(move || {
             static COPIES: AtomicU32 = AtomicU32::new(0);
             static MAPPED_SOURCES: AtomicU32 = AtomicU32::new(0);
-            let (aliased, unique) = {
+            let (aliased, missing_source, unique) = {
                 let mut state = ledger();
-                if state.copy_destinations.len() < MAX_COPY_DESTINATIONS {
-                    state.copy_destinations.insert(to);
+                let span = state.bindings.span(from).unwrap_or(Extent::AddressOnly.bytes());
+                if !state.allocation_epochs.still_owned(epoch, to, span) {
+                    return;
                 }
+                if !state.allocation_epochs.still_owned(epoch, from, span) {
+                    state.forget_range(to, span);
+                    return;
+                }
+                let missing_source = !state.bindings.contains(from);
                 let before = state.bindings.len();
                 let aliased = state.bindings.copy_structure(to, from, mode == 1, MAX_BINDINGS);
+                if state.copy_origins.len() < MAX_COPY_DESTINATIONS || state.copy_origins.contains_key(&to) {
+                    let source_build = state.build_origins.get(&from).copied();
+                    state.copy_origins.insert(to, CopyOrigin { source: from, aliased, source_build });
+                }
                 if aliased || before != state.bindings.len() {
                     state.generation = state.generation.wrapping_add(1);
                 }
-                (aliased, state.copy_destinations.len())
+                (aliased, missing_source, state.copy_origins.len())
             };
+            if missing_source {
+                let frame = crate::frame::current();
+                let mut queue = REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
+                if queue.wants(frame, to) {
+                    queue.remember(frame, &[from]);
+                }
+            }
             let copies = COPIES.fetch_add(1, Relaxed) + 1;
             let mapped_sources = if aliased { MAPPED_SOURCES.fetch_add(1, Relaxed) + 1 }
                 else { MAPPED_SOURCES.load(Relaxed) };
@@ -199,13 +289,24 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
 }
 
 pub(super) fn forget(list: &HostList, at: u64, bytes: u64) {
+    forget_with_evidence(list, at, bytes, None);
+}
+
+pub(super) fn forget_bottom(list: &HostList, at: u64, bytes: u64, evidence: BuildEvidence) {
+    forget_with_evidence(list, at, bytes, Some(evidence));
+}
+
+fn forget_with_evidence(list: &HostList, at: u64, bytes: u64, evidence: Option<BuildEvidence>) {
+    let epoch = allocation_epoch();
     list.defer_host(move || {
         let mut state = ledger();
-        let before = state.bindings.len();
-        state.bindings.forget_range(at, bytes);
-        if before != state.bindings.len() {
-            state.generation = state.generation.wrapping_add(1);
+        if !state.allocation_epochs.still_owned(epoch, at, bytes) {
+            return;
         }
+        if let Some(evidence) = evidence {
+            state.note_build(at, evidence);
+        }
+        state.forget_range(at, bytes);
     });
 }
 
@@ -218,7 +319,7 @@ enum Flight {
 /// Each recording owns one proof. If the same recording runs again, a
 /// readback cannot identify which submission produced the bytes.
 pub(super) fn prepare_bottom(
-    list: &HostList, at: u64, extent: Extent, resource: ID3D12Resource,
+    list: &HostList, at: u64, extent: Extent, epoch: u64, resource: ID3D12Resource,
 ) -> impl Fn(u32, u32, u64) + Send + Sync + 'static {
     let bytes = extent.bytes();
     let flight = Arc::new(Mutex::new(Flight::Unsent));
@@ -226,12 +327,19 @@ pub(super) fn prepare_bottom(
     list.defer_host(move || {
         let mut phase = sent.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = ledger();
+        if !state.allocation_epochs.still_owned(epoch, at, bytes) {
+            *phase = Flight::Used;
+            return;
+        }
         state.bindings.forget_range(at, bytes);
         state.generation = state.generation.wrapping_add(1);
         let prior = std::mem::replace(&mut *phase, Flight::Used);
         if matches!(prior, Flight::Unsent) && state.bindings.len() < MAX_BINDINGS {
             let pending = state.bindings.reserve(at, extent);
+            state.note_build(at, if pending.is_some() { BuildEvidence::Submitted } else { BuildEvidence::RecordFailed });
             *phase = Flight::Sent(pending);
+        } else {
+            state.note_build(at, if matches!(prior, Flight::Unsent) { BuildEvidence::Limited } else { BuildEvidence::RecordFailed });
         }
     });
     move |status, guest_bytes, native_bytes| {
@@ -312,7 +420,10 @@ fn record_scene(
     let native_list = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     static REBINDER: OnceLock<Option<InstanceRebinder>> = OnceLock::new();
     let kernel = REBINDER.get_or_init(|| {
-        let shader = concat!("#define DXR_INSTANCE_PAGED 1\n", include_str!("rebind_instances.hlsl"));
+        let shader = concat!(
+            "#define DXR_INSTANCE_PAGED 1\n#define DXR_HEADER_CENSUS 1\n",
+            include_str!("rebind_instances.hlsl"),
+        );
         match crate::hlsl::dxc_compile_for("bvh paged scene instances", shader, "main", "cs_6_6")
             .and_then(|code| InstanceRebinder::new(&host.device, &code))
         {
@@ -324,15 +435,20 @@ fn record_scene(
         }
     }).as_ref()?;
     let (mapping, mapped) = list.upload(host, entries.len() as u64 * 16)?;
-    let (zero, clear) = list.upload(host, 16)?;
+    let (zero, clear) = list.upload(host, 48)?;
     let output = host.uav_buffer(range.1)?;
-    let status = host.uav_buffer(16)?;
+    let status = host.uav_buffer(48)?;
     let request_capacity = REQUESTS_PER_SCENE.min(input.count as usize);
     let request_bytes = request_capacity as u64 * 8;
     let requests = host.uav_buffer(request_bytes)?;
     let back = crate::texback::take_read_back(host, 16 + request_bytes)?;
+    let header_back = crate::texback::take_read_back(host, 16)?;
+    let header_reasons_back = crate::texback::take_read_back(host, 16)?;
+    let mut read_ranges = Vec::with_capacity(entries.len() + 1);
+    read_ranges.push(range);
+    read_ranges.extend(entries.iter().filter(|(_, _, exact)| !exact).map(|(guest, _, _)| (*guest, 64)));
     let memory = crate::memory::ready(
-        list, heap, crate::memory::Sources::Ranges(&[range]), &[], &[], crate::memory::Use::Reads, None,
+        list, heap, crate::memory::Sources::Ranges(&read_ranges), &[], &[], crate::memory::Use::Reads, None,
     )?;
     let words = [
         input.count, entries.len() as u32, range.0 as u32, (range.0 >> 32) as u32,
@@ -354,18 +470,21 @@ fn record_scene(
             mapped.add(i * 16).cast::<[u64; 2]>().write_unaligned([*guest, address]);
             list.keep(blas);
         }
-        clear.write_bytes(0, 16);
+        clear.write_bytes(0, 48);
         l.ResourceBarrier(&[
             crate::indirect::uav_barrier(), transition(&status, common, dst), transition(&output, common, uav),
             transition(&requests, common, uav),
         ]);
-        l.CopyBufferRegion(&status, 0, &zero, 0, 16);
+        l.CopyBufferRegion(&status, 0, &zero, 0, 48);
         l.ResourceBarrier(&[transition(&status, dst, uav)]);
+        let rebind_time = crate::cardmeter::begin_named(l, "native RT instance rebind and header check");
         kernel.record_paged(l, &heap.heap, &words, [
             memory.directory, mapping.GetGPUVirtualAddress(), output.GetGPUVirtualAddress(),
             status.GetGPUVirtualAddress(), requests.GetGPUVirtualAddress(),
         ]);
+        crate::cardmeter::end(l, rebind_time);
         l.ResourceBarrier(&[transition(&output, uav, shader_read)]);
+        let build_time = crate::cardmeter::begin_named(l, "native RT TLAS build");
         match TopLevel::record(&device, &native_list, output.GetGPUVirtualAddress(), input.count, status.GetGPUVirtualAddress() + 8) {
             Ok(scene) => {
                 list.keep(&scene.structure);
@@ -373,9 +492,12 @@ fn record_scene(
             }
             Err(error) => tracing::info!(%error, "bvh native scene build unavailable"),
         }
+        crate::cardmeter::end(l, build_time);
         l.ResourceBarrier(&[transition(&status, uav, src), transition(&requests, uav, src)]);
         l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
         l.CopyBufferRegion(back.resource(), 16, &requests, 0, request_bytes);
+        l.CopyBufferRegion(header_back.resource(), 0, &status, 16, 16);
+        l.CopyBufferRegion(header_reasons_back.resource(), 0, &status, 32, 16);
         l.ResourceBarrier(&[transition(&status, src, common), transition(&requests, src, common), transition(&output, shader_read, common)]);
     }
     list.keep(&heap.heap);
@@ -397,26 +519,68 @@ fn record_scene(
             submit.store(2, Release);
         }
     });
+    let header_counts = Arc::new(OnceLock::new());
+    let counts = header_counts.clone();
+    list.defer_bvh_status(header_back, move |unavailable, invalid, classified| {
+        let _ = counts.set((unavailable, invalid, classified as u32, (classified >> 32) as u32));
+    });
+    let header_reasons = Arc::new(OnceLock::new());
+    let reasons = header_reasons.clone();
+    list.defer_bvh_status(header_reasons_back, move |a, b, c| {
+        let _ = reasons.set([a, b, c as u32, (c >> 32) as u32]);
+    });
     list.defer_bvh_requests(back, request_capacity, move |missing, counters, native_bytes, requests| {
         let stale = issued.swap(2, AcqRel) != 1;
         let instances = input.count;
         let matched = counters & 0xffff;
         let unverified = counters >> 16;
         let complete = !stale && missing == 0 && matched > 0 && native_bytes != 0 && unverified == 0;
-        let (sampled, sampled_copy_destination) = {
+        let (sampled, sampled_copy_destination, sampled_copy_aliased, mut rebuild_sources, source_builds, history_at_capacity) = {
             let state = ledger();
             let sampled = state.bindings.classify_missing(requests);
-            let sampled_copy_destination = requests.iter().copied()
-                .filter(|at| state.copy_destinations.contains(at) && !state.bindings.contains(*at))
-                .collect::<HashSet<_>>().len();
-            (sampled, sampled_copy_destination)
+            let missing: HashSet<_> = requests.iter().copied()
+                .filter(|&at| !state.bindings.contains(at)).collect();
+            let origins: Vec<_> = missing.iter().filter_map(|at| state.copy_origins.get(at)).collect();
+            let aliased = origins.iter().filter(|origin| origin.aliased).count();
+            let sources: BTreeSet<_> = origins.iter().filter(|origin| !origin.aliased && !state.bindings.contains(origin.source))
+                .map(|origin| origin.source).collect();
+            let mut counts = [0; 5];
+            for origin in origins.iter().filter(|origin| !origin.aliased) {
+                let column = match origin.source_build {
+                    None => 0,
+                    Some(BuildEvidence::Limited) => 1,
+                    Some(BuildEvidence::GeometryRejected) => 2,
+                    Some(BuildEvidence::RecordFailed) => 3,
+                    Some(BuildEvidence::Submitted) => 4,
+                };
+                counts[column] += 1;
+            }
+            (sampled, origins.len(), aliased, sources.into_iter().collect::<Vec<_>>(), counts,
+                state.build_origins.len() == MAX_BUILD_ORIGINS)
         };
+        let sampled_copy_sources_missing = rebuild_sources.len();
         if matched > 0 && !requests.is_empty() {
-            REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember(crate::frame::current(), requests);
+            // A later rebuild can help only a fresh copy. Never backfill an
+            // old destination from whatever happens to be at the source now.
+            rebuild_sources.extend_from_slice(requests);
+            REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember(crate::frame::current(), &rebuild_sources);
         }
+        let &(header_unavailable, header_invalid, header_packed, header_expanded) =
+            header_counts.get().unwrap_or(&(0, 0, 0, 0));
+        let [a, b, c, d] = header_reasons.get().copied().unwrap_or([0; 4]);
+        let (header_zero, header_other_type) = (a & 0xffff, a >> 16);
+        let (header_size, header_updatable) = (b & 0xffff, b >> 16);
+        let (header_compressed, header_kdop) = (c & 0xffff, c >> 16);
+        let (header_remap, header_layout) = (d & 0xffff, d >> 16);
         tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
+            header_unavailable, header_invalid, header_packed, header_expanded,
+            header_zero, header_other_type, header_size, header_updatable, header_compressed, header_kdop, header_remap, header_layout,
             sampled_ready = sampled.ready, sampled_pending = sampled.pending,
             sampled_interior = sampled.interior, sampled_absent = sampled.absent, sampled_copy_destination,
+            sampled_copy_aliased, sampled_copy_sources_missing,
+            source_unseen = source_builds[0], source_limited = source_builds[1],
+            source_geometry_rejected = source_builds[2], source_record_failed = source_builds[3],
+            source_submitted = source_builds[4], history_at_capacity,
             "bvh native scene checked");
     });
     Some(())
@@ -473,11 +637,22 @@ mod tests {
         if std::env::var_os("VICTORY_TEST_BVH_DXC").is_none() {
             return;
         }
+        assert_native_publication(0x1_2000_0000, false);
+    }
+
+    #[test]
+    fn gpu_readback_does_not_publish_a_recording_after_address_retirement() {
+        if std::env::var_os("VICTORY_TEST_BVH_DXC").is_none() {
+            return;
+        }
+        assert_native_publication(0x1_2001_0000, true);
+    }
+
+    fn assert_native_publication(guest: u64, retire: bool) {
         let host = host().expect("D3D12");
         let list = host.new_list().expect("command list");
-        let guest = 0x1_2000_0000;
         let resource = host.uav_buffer(256).expect("identity of synthetic native buffer");
-        let publish = prepare_bottom(&list, guest, Extent::Confirmed(256), resource.clone());
+        let publish = prepare_bottom(&list, guest, Extent::Confirmed(256), allocation_epoch(), resource.clone());
         let back = crate::texback::take_read_back(host, 16).expect("status readback");
         let (upload, mapped) = list.upload(host, 16).expect("status upload");
         // SAFETY: the two resources are both retained by the recorded list.
@@ -487,12 +662,15 @@ mod tests {
             list.list.CopyBufferRegion(back.resource(), 0, &upload, 0, 16);
         }
         list.defer_bvh_status(back, publish);
+        if retire {
+            retire_guest_memory(guest, 256);
+        }
         assert!(ledger().bindings.snapshot().iter().all(|(address, _)| *address != guest));
         list.close();
         host.execute_sync_internal(&list);
         let mut state = ledger();
         let found = state.bindings.snapshot();
-        assert!(found.iter().any(|(address, native)| *address == guest && *native == resource));
+        assert_eq!(found.iter().any(|(address, native)| *address == guest && *native == resource), !retire);
         state.bindings.forget_range(guest, 256);
     }
 }

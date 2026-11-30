@@ -1,0 +1,538 @@
+From 134e4f1ce1a1fc966d1b3f3b0a2dcfa920d8b910 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:49:58 +0300
+Subject: [PATCH] Keep baseline native builds and admit additional compaction
+ producers
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index c523229d..2bcb33b0 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -8,7 +8,7 @@ use super::packed_mesh::{MESHLET_INDEX_FORMAT, PACKED_POSITION_FORMAT};
+ use super::{BUILD_DESC_BYTES, ELEMENT_BYTES, BuildDesc, Geometry, Inputs, SizeAnswer, TOLD_SIZES, dword, geometries, qword, title_bytes};
+ use crate::host::{Host, HostList, host, transition};
+ use std::sync::OnceLock;
+-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::core::Interface;
+ 
+@@ -107,7 +107,7 @@ pub(super) fn queue(list: crate::object::This, count: u32, descs: u64) {
+         if ATTEMPTS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_ATTEMPTS).then_some(n + 1)).is_err() {
+             return false;
+         }
+-        match record(list, state, &[sample], None) {
++        match record(list, state, &[sample], None, None) {
+             Ok(()) => true,
+             Err(stage) => {
+                 tracing::info!(stage, "bvh GPU decoder probe skipped");
+@@ -122,11 +122,47 @@ pub(super) fn scene_enabled() -> bool {
+ }
+ 
+ enum SceneWork {
+-    Bottom(Vec<Sample>, u64, Extent, bool),
++    Bottom {
++        samples: Vec<Sample>,
++        address: u64,
++        extent: Extent,
++        requested: bool,
++        compaction: bool,
++    },
+     Top(Inputs, u64, u64),
+     Forget(u64, u64, super::native_scene::BuildEvidence),
+ }
+ 
++const COMPACTION_IN_FLIGHT: u32 = 256;
++static COMPACTION_PENDING: AtomicU32 = AtomicU32::new(0);
++
++struct CopyBuildCredit {
++    returned: AtomicBool,
++}
++
++impl CopyBuildCredit {
++    fn acquire() -> Option<Self> {
++        COMPACTION_PENDING.fetch_update(Relaxed, Relaxed, |n| (n < COMPACTION_IN_FLIGHT).then_some(n + 1)).ok()?;
++        Some(Self { returned: AtomicBool::new(false) })
++    }
++
++    fn finish(&self) {
++        if !self.returned.swap(true, Relaxed) {
++            COMPACTION_PENDING.fetch_sub(1, Relaxed);
++        }
++    }
++}
++
++impl Drop for CopyBuildCredit {
++    fn drop(&mut self) {
++        self.finish();
++    }
++}
++
++fn compaction_intent(desc: &BuildDesc, answered: Option<u64>) -> bool {
++    answered.is_some() && desc.source == 0 && desc.inputs.flags & super::PERFORM_UPDATE == 0
++}
++
+ // The rehydration call names an alternate CPU view of the packed model.
+ // Its header covers the storage for the expanded version as well.
+ fn packed_source_extent(header: &[u8; 16]) -> Option<u64> {
+@@ -216,10 +252,11 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+             work.push(SceneWork::Top(desc.inputs, desc.dest, span));
+         } else {
+             let requested = !rehydrate && native_scene::wants_rebuild(desc.dest);
+-            if builds >= 24 || (!requested && counter.load(Relaxed) >= budget) {
++            let compaction = !rehydrate && compaction_intent(&desc, answered);
++            if builds >= 24 || (!requested && !compaction && counter.load(Relaxed) >= budget) {
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::Limited));
+             } else if let Some(samples) = samples(&geometry) {
+-                work.push(SceneWork::Bottom(samples, desc.dest, extent, requested));
++                work.push(SceneWork::Bottom { samples, address: desc.dest, extent, requested, compaction });
+                 builds += 1;
+             } else {
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::GeometryRejected));
+@@ -239,7 +276,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+         let mut changed = false;
+         for entry in work {
+             match entry {
+-                SceneWork::Bottom(samples, at, span, requested) => {
++                SceneWork::Bottom { samples, address: at, extent: span, requested, compaction } => {
+                     let targeted = requested && native_scene::take_rebuild(at);
+                     let slot = if targeted { None } else {
+                         counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).ok()
+@@ -247,10 +284,21 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                     if slot == Some(budget - 1) {
+                         tracing::info!(rehydrate, budget, "bvh scene build budget reached");
+                     }
++                    let credit = if slot.is_none() && !targeted && compaction {
++                        CopyBuildCredit::acquire()
++                    } else { None };
++                    let supplemental = credit.is_some();
+                     let mut evidence = BuildEvidence::Limited;
+-                    if targeted || slot.is_some() {
+-                        match record(list, state, &samples, Some((at, span))) {
++                    if targeted || slot.is_some() || supplemental {
++                        match record(list, state, &samples, Some((at, span)), credit) {
+                             Ok(()) => {
++                                if supplemental {
++                                    static COPIES: AtomicU32 = AtomicU32::new(0);
++                                    let count = COPIES.fetch_add(1, Relaxed) + 1;
++                                    if count.is_power_of_two() {
++                                        tracing::info!(count, "bvh supplemental compaction builds submitted");
++                                    }
++                                }
+                                 if targeted {
+                                     static TARGETED: AtomicU32 = AtomicU32::new(0);
+                                     let count = TARGETED.fetch_add(1, Relaxed) + 1;
+@@ -360,7 +408,10 @@ impl PreparedGeometry {
+     }
+ }
+ 
+-fn record(list: &HostList, state: &crate::draw::State, samples: &[Sample], origin: Option<(u64, Extent)>) -> Result<(), &'static str> {
++fn record(
++    list: &HostList, state: &crate::draw::State, samples: &[Sample],
++    origin: Option<(u64, Extent)>, credit: Option<CopyBuildCredit>,
++) -> Result<(), &'static str> {
+     let heap = super::native_scene::view_heap(state).ok_or("heap")?;
+     let host = host().ok_or("device")?;
+     let device = host.device.cast::<ID3D12Device5>().map_err(|_| "device-dxr")?;
+@@ -443,6 +494,9 @@ fn record(list: &HostList, state: &crate::draw::State, samples: &[Sample], origi
+     let indices: u32 = samples.iter().map(|s| s.indices).sum();
+     let vertices: u32 = samples.iter().map(|s| s.vertices).sum();
+     list.defer_bvh_status(back, move |status, guest_bytes, native_bytes| {
++        if let Some(credit) = &credit {
++            credit.finish();
++        }
+         if let Some(completed) = &completion {
+             completed(status, guest_bytes, native_bytes);
+         } else {
+@@ -456,6 +510,18 @@ fn record(list: &HostList, state: &crate::draw::State, samples: &[Sample], origi
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn supplemental_credit_is_returned_after_gpu_or_on_abandonment() {
++        let first = CopyBuildCredit::acquire().unwrap();
++        assert_eq!(COMPACTION_PENDING.load(Relaxed), 1);
++        first.finish();
++        let second = CopyBuildCredit::acquire().unwrap();
++        drop(first);
++        assert_eq!(COMPACTION_PENDING.load(Relaxed), 1);
++        drop(second);
++        assert_eq!(COMPACTION_PENDING.load(Relaxed), 0);
++    }
++
+     #[test]
+     fn compiles_with_the_engine_dxc_and_creates_the_hardware_pipeline() {
+         if std::env::var_os("VICTORY_TEST_BVH_DXC").is_none() {
+From 023289b2d90014ebe1eeabe23500d7268d03e86f Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:55:02 +0300
+Subject: [PATCH] Classify provisional BLAS headers at native scene snapshots
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index d190ac79..c5f6fd96 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -361,7 +361,10 @@ fn record_scene(
+     let native_list = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+     static REBINDER: OnceLock<Option<InstanceRebinder>> = OnceLock::new();
+     let kernel = REBINDER.get_or_init(|| {
+-        let shader = concat!("#define DXR_INSTANCE_PAGED 1\n", include_str!("rebind_instances.hlsl"));
++        let shader = concat!(
++            "#define DXR_INSTANCE_PAGED 1\n#define DXR_HEADER_CENSUS 1\n",
++            include_str!("rebind_instances.hlsl"),
++        );
+         match crate::hlsl::dxc_compile_for("bvh paged scene instances", shader, "main", "cs_6_6")
+             .and_then(|code| InstanceRebinder::new(&host.device, &code))
+         {
+@@ -373,15 +376,19 @@ fn record_scene(
+         }
+     }).as_ref()?;
+     let (mapping, mapped) = list.upload(host, entries.len() as u64 * 16)?;
+-    let (zero, clear) = list.upload(host, 16)?;
++    let (zero, clear) = list.upload(host, 32)?;
+     let output = host.uav_buffer(range.1)?;
+-    let status = host.uav_buffer(16)?;
++    let status = host.uav_buffer(32)?;
+     let request_capacity = REQUESTS_PER_SCENE.min(input.count as usize);
+     let request_bytes = request_capacity as u64 * 8;
+     let requests = host.uav_buffer(request_bytes)?;
+     let back = crate::texback::take_read_back(host, 16 + request_bytes)?;
++    let header_back = crate::texback::take_read_back(host, 16)?;
++    let mut read_ranges = Vec::with_capacity(entries.len() + 1);
++    read_ranges.push(range);
++    read_ranges.extend(entries.iter().filter(|(_, _, exact)| !exact).map(|(guest, _, _)| (*guest, 64)));
+     let memory = crate::memory::ready(
+-        list, heap, crate::memory::Sources::Ranges(&[range]), &[], &[], crate::memory::Use::Reads, None,
++        list, heap, crate::memory::Sources::Ranges(&read_ranges), &[], &[], crate::memory::Use::Reads, None,
+     )?;
+     let words = [
+         input.count, entries.len() as u32, range.0 as u32, (range.0 >> 32) as u32,
+@@ -403,12 +410,12 @@ fn record_scene(
+             mapped.add(i * 16).cast::<[u64; 2]>().write_unaligned([*guest, address]);
+             list.keep(blas);
+         }
+-        clear.write_bytes(0, 16);
++        clear.write_bytes(0, 32);
+         l.ResourceBarrier(&[
+             crate::indirect::uav_barrier(), transition(&status, common, dst), transition(&output, common, uav),
+             transition(&requests, common, uav),
+         ]);
+-        l.CopyBufferRegion(&status, 0, &zero, 0, 16);
++        l.CopyBufferRegion(&status, 0, &zero, 0, 32);
+         l.ResourceBarrier(&[transition(&status, dst, uav)]);
+         kernel.record_paged(l, &heap.heap, &words, [
+             memory.directory, mapping.GetGPUVirtualAddress(), output.GetGPUVirtualAddress(),
+@@ -425,6 +432,7 @@ fn record_scene(
+         l.ResourceBarrier(&[transition(&status, uav, src), transition(&requests, uav, src)]);
+         l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
+         l.CopyBufferRegion(back.resource(), 16, &requests, 0, request_bytes);
++        l.CopyBufferRegion(header_back.resource(), 0, &status, 16, 16);
+         l.ResourceBarrier(&[transition(&status, src, common), transition(&requests, src, common), transition(&output, shader_read, common)]);
+     }
+     list.keep(&heap.heap);
+@@ -446,6 +454,11 @@ fn record_scene(
+             submit.store(2, Release);
+         }
+     });
++    let header_counts = Arc::new(OnceLock::new());
++    let counts = header_counts.clone();
++    list.defer_bvh_status(header_back, move |unavailable, invalid, classified| {
++        let _ = counts.set((unavailable, invalid, classified as u32, (classified >> 32) as u32));
++    });
+     list.defer_bvh_requests(back, request_capacity, move |missing, counters, native_bytes, requests| {
+         let stale = issued.swap(2, AcqRel) != 1;
+         let instances = input.count;
+@@ -482,7 +495,10 @@ fn record_scene(
+             rebuild_sources.extend_from_slice(requests);
+             REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember(crate::frame::current(), &rebuild_sources);
+         }
++        let &(header_unavailable, header_invalid, header_packed, header_expanded) =
++            header_counts.get().unwrap_or(&(0, 0, 0, 0));
+         tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
++            header_unavailable, header_invalid, header_packed, header_expanded,
+             sampled_ready = sampled.ready, sampled_pending = sampled.pending,
+             sampled_interior = sampled.interior, sampled_absent = sampled.absent, sampled_copy_destination,
+             sampled_copy_aliased, sampled_copy_sources_missing,
+diff --git a/crates/victory-gpu/src/dxr/rebind_instances.hlsl b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+index c5e179e2..5efe52c0 100644
+--- a/crates/victory-gpu/src/dxr/rebind_instances.hlsl
++++ b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+@@ -22,11 +22,11 @@ RWByteAddressBuffer requests : register(u2);
+ #endif
+ 
+ #if DXR_INSTANCE_PAGED
+-bool load_guest(uint offset, out uint4 value)
++bool load_guest_at(uint2 base, uint offset, out uint4 value)
+ {
+     value = 0;
+-    uint low = guest_instances.x + offset;
+-    uint high = guest_instances.y + uint(low < guest_instances.x);
++    uint low = base.x + offset;
++    uint high = base.y + uint(low < base.x);
+     uint page = (high << 16) | (low >> 16);
+     if (high > 255 || page >= directory_pages || (low & 15u) != 0)
+         return false;
+@@ -45,6 +45,46 @@ bool load_guest(uint offset, out uint4 value)
+     value = data.Load4(at);
+     return true;
+ }
++
++bool load_guest(uint offset, out uint4 value)
++{
++    return load_guest_at(guest_instances, offset, value);
++}
++
++#if DXR_HEADER_CENSUS
++// Count header observations for provisional references. This never changes
++// the accepted range or whether a scene can be used by the renderer.
++uint header_class(uint2 address)
++{
++    uint4 first;
++    if (!load_guest_at(address, 0, first))
++        return 0;
++    uint flags = first.x;
++    uint nodes = first.y;
++    uint leaves = first.w;
++    if ((flags & 0xffffu) != 6 || (flags & 0x80000000u) == 0
++            || (flags & 0x00f50000u) != 0 || nodes == 0 || nodes >= (1u << 18)
++            || leaves == 0 || leaves > nodes)
++        return 1;
++    if ((flags & 0x01000000u) != 0)
++        return 2;
++
++    uint4 layout, terminal;
++    if (!load_guest_at(address, 32, layout) || !load_guest_at(address, 48, terminal))
++        return 0;
++    uint bytes = (nodes + 1) * 64;
++    uint boxes = layout.z;
++    uint remap = layout.w;
++    uint root_kind = terminal.x & 7;
++    uint root_unit = terminal.x >> 3;
++    uint leaves_at = terminal.y;
++    bool valid = remap == 0 && leaves_at >= 64 && (leaves_at & 63) == 0
++        && leaves_at <= bytes && leaves <= (bytes - leaves_at) / 64
++        && boxes >= leaves_at && boxes <= bytes && root_unit >= leaves_at / 64
++        && root_unit <= nodes && (root_kind == 0 || root_kind == 4 || root_kind == 5);
++    return valid ? 3 : 1;
++}
++#endif
+ #endif
+ 
+ bool less_address(uint2 a, uint2 b)
+@@ -133,6 +173,10 @@ void main(uint3 thread : SV_DispatchThreadID)
+         uint previous;
+         // With at most 65,535 instances the two counters fit without carry.
+         status.InterlockedAdd(4, 1 + (uint(unverified) << 16), previous);
++#if DXR_HEADER_CENSUS
++        if (unverified)
++            status.InterlockedAdd(16 + 4 * header_class(tail.zw), 1, previous);
++#endif
+     }
+ #endif
+     native_instances.Store4(start, x);
+From f87b4e7681af66a28cf89d5604d71425526ab7e3 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:01:06 +0300
+Subject: [PATCH] Measure private RT stages and classify compacted header
+ failures
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 2bcb33b0..ca78506e 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -455,6 +455,7 @@ fn record(
+         l.ResourceBarrier(&[crate::indirect::uav_barrier(), transition(&status, common, copy_to)]);
+         l.CopyBufferRegion(&status, 0, &zero, 0, 16);
+         l.ResourceBarrier(&[transition(&status, copy_to, uav)]);
++        let decode_time = crate::cardmeter::begin_named(l, "native RT BLAS geometry decode");
+         for (geometry, output) in outputs.iter().enumerate() {
+             l.ResourceBarrier(&[transition(&output.index, common, uav), transition(&output.position, common, uav)]);
+             let original = if geometry == 0 { origin.map_or(0, |(at, _)| at) } else { 0 };
+@@ -463,6 +464,8 @@ fn record(
+             ]);
+             l.ResourceBarrier(&[transition(&output.index, uav, shader), transition(&output.position, uav, shader)]);
+         }
++        crate::cardmeter::end(l, decode_time);
++        let build_time = crate::cardmeter::begin_named(l, "native RT BLAS build");
+         let completion = match BottomLevel::record(&device, &native_list, &descs, Some(status.GetGPUVirtualAddress() + 8)) {
+             Ok(bottom) => {
+                 list.keep(&bottom.structure);
+@@ -474,6 +477,7 @@ fn record(
+                 None
+             }
+         };
++        crate::cardmeter::end(l, build_time);
+         l.ResourceBarrier(&[transition(&status, uav, copy_from)]);
+         l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
+         l.ResourceBarrier(&[transition(&status, copy_from, common)]);
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index c5f6fd96..4ddb24e4 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -376,14 +376,15 @@ fn record_scene(
+         }
+     }).as_ref()?;
+     let (mapping, mapped) = list.upload(host, entries.len() as u64 * 16)?;
+-    let (zero, clear) = list.upload(host, 32)?;
++    let (zero, clear) = list.upload(host, 48)?;
+     let output = host.uav_buffer(range.1)?;
+-    let status = host.uav_buffer(32)?;
++    let status = host.uav_buffer(48)?;
+     let request_capacity = REQUESTS_PER_SCENE.min(input.count as usize);
+     let request_bytes = request_capacity as u64 * 8;
+     let requests = host.uav_buffer(request_bytes)?;
+     let back = crate::texback::take_read_back(host, 16 + request_bytes)?;
+     let header_back = crate::texback::take_read_back(host, 16)?;
++    let header_reasons_back = crate::texback::take_read_back(host, 16)?;
+     let mut read_ranges = Vec::with_capacity(entries.len() + 1);
+     read_ranges.push(range);
+     read_ranges.extend(entries.iter().filter(|(_, _, exact)| !exact).map(|(guest, _, _)| (*guest, 64)));
+@@ -410,18 +411,21 @@ fn record_scene(
+             mapped.add(i * 16).cast::<[u64; 2]>().write_unaligned([*guest, address]);
+             list.keep(blas);
+         }
+-        clear.write_bytes(0, 32);
++        clear.write_bytes(0, 48);
+         l.ResourceBarrier(&[
+             crate::indirect::uav_barrier(), transition(&status, common, dst), transition(&output, common, uav),
+             transition(&requests, common, uav),
+         ]);
+-        l.CopyBufferRegion(&status, 0, &zero, 0, 32);
++        l.CopyBufferRegion(&status, 0, &zero, 0, 48);
+         l.ResourceBarrier(&[transition(&status, dst, uav)]);
++        let rebind_time = crate::cardmeter::begin_named(l, "native RT instance rebind and header check");
+         kernel.record_paged(l, &heap.heap, &words, [
+             memory.directory, mapping.GetGPUVirtualAddress(), output.GetGPUVirtualAddress(),
+             status.GetGPUVirtualAddress(), requests.GetGPUVirtualAddress(),
+         ]);
++        crate::cardmeter::end(l, rebind_time);
+         l.ResourceBarrier(&[transition(&output, uav, shader_read)]);
++        let build_time = crate::cardmeter::begin_named(l, "native RT TLAS build");
+         match TopLevel::record(&device, &native_list, output.GetGPUVirtualAddress(), input.count, status.GetGPUVirtualAddress() + 8) {
+             Ok(scene) => {
+                 list.keep(&scene.structure);
+@@ -429,10 +433,12 @@ fn record_scene(
+             }
+             Err(error) => tracing::info!(%error, "bvh native scene build unavailable"),
+         }
++        crate::cardmeter::end(l, build_time);
+         l.ResourceBarrier(&[transition(&status, uav, src), transition(&requests, uav, src)]);
+         l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
+         l.CopyBufferRegion(back.resource(), 16, &requests, 0, request_bytes);
+         l.CopyBufferRegion(header_back.resource(), 0, &status, 16, 16);
++        l.CopyBufferRegion(header_reasons_back.resource(), 0, &status, 32, 16);
+         l.ResourceBarrier(&[transition(&status, src, common), transition(&requests, src, common), transition(&output, shader_read, common)]);
+     }
+     list.keep(&heap.heap);
+@@ -459,6 +465,11 @@ fn record_scene(
+     list.defer_bvh_status(header_back, move |unavailable, invalid, classified| {
+         let _ = counts.set((unavailable, invalid, classified as u32, (classified >> 32) as u32));
+     });
++    let header_reasons = Arc::new(OnceLock::new());
++    let reasons = header_reasons.clone();
++    list.defer_bvh_status(header_reasons_back, move |a, b, c| {
++        let _ = reasons.set([a, b, c as u32, (c >> 32) as u32]);
++    });
+     list.defer_bvh_requests(back, request_capacity, move |missing, counters, native_bytes, requests| {
+         let stale = issued.swap(2, AcqRel) != 1;
+         let instances = input.count;
+@@ -497,8 +508,14 @@ fn record_scene(
+         }
+         let &(header_unavailable, header_invalid, header_packed, header_expanded) =
+             header_counts.get().unwrap_or(&(0, 0, 0, 0));
++        let [a, b, c, d] = header_reasons.get().copied().unwrap_or([0; 4]);
++        let (header_zero, header_other_type) = (a & 0xffff, a >> 16);
++        let (header_size, header_updatable) = (b & 0xffff, b >> 16);
++        let (header_compressed, header_kdop) = (c & 0xffff, c >> 16);
++        let (header_remap, header_layout) = (d & 0xffff, d >> 16);
+         tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
+             header_unavailable, header_invalid, header_packed, header_expanded,
++            header_zero, header_other_type, header_size, header_updatable, header_compressed, header_kdop, header_remap, header_layout,
+             sampled_ready = sampled.ready, sampled_pending = sampled.pending,
+             sampled_interior = sampled.interior, sampled_absent = sampled.absent, sampled_copy_destination,
+             sampled_copy_aliased, sampled_copy_sources_missing,
+diff --git a/crates/victory-gpu/src/dxr/rebind_instances.hlsl b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+index 5efe52c0..51ee9159 100644
+--- a/crates/victory-gpu/src/dxr/rebind_instances.hlsl
++++ b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+@@ -54,18 +54,37 @@ bool load_guest(uint offset, out uint4 value)
+ #if DXR_HEADER_CENSUS
+ // Count header observations for provisional references. This never changes
+ // the accepted range or whether a scene can be used by the renderer.
+-uint header_class(uint2 address)
++uint header_class(uint2 address, out uint reason)
+ {
++    reason = 0;
+     uint4 first;
+     if (!load_guest_at(address, 0, first))
+         return 0;
+     uint flags = first.x;
+     uint nodes = first.y;
+     uint leaves = first.w;
+-    if ((flags & 0xffffu) != 6 || (flags & 0x80000000u) == 0
+-            || (flags & 0x00f50000u) != 0 || nodes == 0 || nodes >= (1u << 18)
+-            || leaves == 0 || leaves > nodes)
++    if (all(first == 0))
+         return 1;
++    if ((flags & 0xffffu) != 6 || (flags & 0x80000000u) == 0) {
++        reason = 1;
++        return 1;
++    }
++    if (nodes == 0 || nodes >= (1u << 18) || leaves == 0 || leaves > nodes) {
++        reason = 2;
++        return 1;
++    }
++    if ((flags & 0x00040000u) != 0) {
++        reason = 3;
++        return 1;
++    }
++    if ((flags & 0x00010000u) != 0) {
++        reason = 4;
++        return 1;
++    }
++    if ((flags & 0x00f00000u) != 0) {
++        reason = 5;
++        return 1;
++    }
+     if ((flags & 0x01000000u) != 0)
+         return 2;
+ 
+@@ -75,13 +94,18 @@ uint header_class(uint2 address)
+     uint bytes = (nodes + 1) * 64;
+     uint boxes = layout.z;
+     uint remap = layout.w;
++    if (remap != 0) {
++        reason = 6;
++        return 1;
++    }
+     uint root_kind = terminal.x & 7;
+     uint root_unit = terminal.x >> 3;
+     uint leaves_at = terminal.y;
+-    bool valid = remap == 0 && leaves_at >= 64 && (leaves_at & 63) == 0
++    bool valid = leaves_at >= 64 && (leaves_at & 63) == 0
+         && leaves_at <= bytes && leaves <= (bytes - leaves_at) / 64
+         && boxes >= leaves_at && boxes <= bytes && root_unit >= leaves_at / 64
+         && root_unit <= nodes && (root_kind == 0 || root_kind == 4 || root_kind == 5);
++    reason = 7;
+     return valid ? 3 : 1;
+ }
+ #endif
+@@ -174,8 +198,13 @@ void main(uint3 thread : SV_DispatchThreadID)
+         // With at most 65,535 instances the two counters fit without carry.
+         status.InterlockedAdd(4, 1 + (uint(unverified) << 16), previous);
+ #if DXR_HEADER_CENSUS
+-        if (unverified)
+-            status.InterlockedAdd(16 + 4 * header_class(tail.zw), 1, previous);
++        if (unverified) {
++            uint reason;
++            uint kind = header_class(tail.zw, reason);
++            status.InterlockedAdd(16 + 4 * kind, 1, previous);
++            if (kind == 1)
++                status.InterlockedAdd(32 + 4 * (reason >> 1), 1u << (16 * (reason & 1)), previous);
++        }
+ #endif
+     }
+ #endif

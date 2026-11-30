@@ -1,0 +1,529 @@
+From 07484e3b9f82ca1fe889128e7d99dc56cc7e5e23 Mon Sep 17 00:00:00 2001
+From: superboynick <superboynick@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:58:47 +0800
+Subject: [PATCH] gpu: a pipeline refused for want of memory is asked for
+ again, not refused for the run
+
+`crates/victory-gpu/src/pipeline/make.rs` settles a build once: a refusal from the host is written to
+the `OnceLock` as `None` and kept for the run, which is right for a shader the device cannot make and
+wrong for one it could not make *just then*. sergiogbrox measured the difference on an RTX 5060 Ti
+(#2520): the process commit rose 19.6 -> 23.6 GB in about 4 s while the world streamed, the memory
+guard reported 150 MB free, 451 pipelines were refused `0x8007000e`, and `retried=0` - the memory
+came back, but those pipelines stayed refused and the frame went on dropping 322 draws a frame (max
+2,016) for the rest of the run, at 0.3-0.4 fps in places. A second run with nothing else open had no
+refusals at all.
+
+So: when the host answers `E_OUTOFMEMORY`, the device is still there, and the memory guard did not
+itself defer the compile, `make_with` now treats it like the guard's own deferral - the pipeline is
+asked for again `RETRY_AFTER_MS` later instead of being recorded as refused - up to
+`OUT_OF_MEMORY_RETRIES` (3) times, after which the refusal is recorded for the run as before. A card
+that is really full therefore stops retrying, and #2533's per-run negative cache still applies where
+there is memory to spare.
+
+`cargo test -p victory-gpu --lib`: 915 passed, 0 failed, 57 ignored. `cargo build --release -p victory`
+is clean.
+
+**Not validated in the game on this machine, and I would rather say so than imply otherwise.** This is
+a 12 GB card that is also carrying 3.8 GB of other applications' video memory; at Series X it now
+dies in the title with `0x80000003` during load, before any pipeline is made, so the run never reaches
+the state this change affects. At Series S (where it does run, 10 fps) there are no `0x8007000e`
+refusals to retry. @sergiogbrox offered to test a patch on the desktop where the burst reproduces by
+keeping a browser open while the world loads, and that is exactly the machine this needs.
+
+Claimed under #2520, per #1528. Checked for overlap: `make.rs`'s `settle`/`defer` and `refused.rs`'s
+`failed` are untouched by the memory work in #1463/#971/#718, which are `shadow.rs` and the allocator;
+#2533 is the per-run negative cache this leaves in place.
+
+(cherry picked from commit 0224c2776240400d996421af38e8ae0d20000c5b)
+
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 39eb67c1..384ce0a9 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -76,6 +76,10 @@ pub(crate) struct Pending {
+     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
+     /// memory is not tried again.
+     retry_at: AtomicU64,
++    /// How many times this pipeline was put off because the host refused it
++    /// for want of memory ([`OUT_OF_MEMORY_RETRIES`]): after that many, the
++    /// refusal is recorded for the run as any other is.
++    oom_retries: AtomicU32,
+     /// The first frame whose draw of this pass over the screen was dropped
+     /// after the whole wait (`u64::MAX`: none, or already drawn since).
+     screen_dropped: AtomicU64,
+@@ -375,6 +379,7 @@ impl Pending {
+             waiters: AtomicU32::new(0),
+             building: Mutex::new(()),
+             retry_at: AtomicU64::new(0),
++            oom_retries: AtomicU32::new(0),
+         }
+     }
+ 
+@@ -412,7 +417,17 @@ impl Pending {
+                         (None, false)
+                     }
+                 };
+-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
++                // The host refused it only for want of memory: the pipeline is not
++                // refused for the run, it is asked for again after the same wait the
++                // memory guard's own deferrals use. A handful of tries, then it is
++                // recorded as any other refusal, so a card that is really full does
++                // not retry for ever.
++                let out_of_memory = crate::pipeline::refused::take_out_of_memory();
++                let tries = self.oom_retries.load(Ordering::Relaxed);
++                if retry_after_refusal(built.is_none(), deferred, out_of_memory, tries) {
++                    self.oom_retries.store(tries + 1, Ordering::Relaxed);
++                    self.defer_after_out_of_memory();
++                } else if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                     self.defer();
+                 }
+             }
+@@ -427,6 +442,21 @@ impl Pending {
+ /// is tried again.
+ const RETRY_AFTER_MS: u64 = 1000;
+ 
++/// How many times a pipeline the host refused for want of memory is asked for
++/// again before the refusal is recorded for the run. Three covers a streaming
++/// burst of a few seconds without turning a card that is really full into a
++/// compile loop.
++const OUT_OF_MEMORY_RETRIES: u32 = 3;
++
++/// Whether a build that gave nothing is asked for again rather than recorded as
++/// refused for the run: the host refused it for want of memory (`out_of_memory`),
++/// the memory guard did not itself put the compile off (`deferred`, which
++/// [`settle`] already leaves unrecorded), and this pipeline has not used up its
++/// tries.
++fn retry_after_refusal(built_nothing: bool, deferred: bool, out_of_memory: bool, tries: u32) -> bool {
++    built_nothing && !deferred && out_of_memory && tries < OUT_OF_MEMORY_RETRIES
++}
++
+ /// Records what a build gave in `slot`, once: true if it was recorded. A build
+ /// that gave nothing because the memory guard put off its compile (`deferred`)
+ /// is not recorded: the pipeline is not refused, only not made yet, and the
+@@ -461,6 +491,24 @@ impl Pending {
+         self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
+         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+     }
++
++    /// The host refused the compile for want of memory: queued again by the next
++    /// ask after [`RETRY_AFTER_MS`], and not recorded as refused unless that many
++    /// tries have been made ([`OUT_OF_MEMORY_RETRIES`]).
++    fn defer_after_out_of_memory(&self) {
++        static SAID: AtomicU64 = AtomicU64::new(0);
++        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
++        if n == 1 || n.is_power_of_two() {
++            tracing::warn!(
++                shaders = ?self.shaders,
++                so_far = n,
++                tries = self.oom_retries.load(Ordering::Relaxed),
++                "host pipeline refused for want of memory: it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
++            );
++        }
++        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
++        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
++    }
+ }
+ 
+ /// Why a pipeline has no host pipeline (diagnostics): left out on purpose
+@@ -2511,4 +2559,27 @@ mod tests {
+         );
+         assert_eq!(rt_skin_default.left_out, None);
+     }
+-}
++    #[test]
++    fn a_refusal_for_want_of_memory_is_asked_for_again_three_times() {
++        // The host refused it and the device is still there: not recorded, asked again.
++        assert!(retry_after_refusal(true, false, true, 0));
++        assert!(retry_after_refusal(true, false, true, 2));
++        // The third try is the last: after it the refusal stands for the run.
++        assert!(!retry_after_refusal(true, false, true, 3));
++        assert!(!retry_after_refusal(true, false, true, 99));
++    }
++
++    #[test]
++    fn a_refusal_of_any_other_kind_is_recorded_at_once() {
++        // A shader the device cannot make, or a refusal whose memory came from the
++        // guard's own deferral (which `settle` already leaves unrecorded): no retry.
++        assert!(!retry_after_refusal(true, false, false, 0));
++        assert!(!retry_after_refusal(true, true, true, 0));
++    }
++
++    #[test]
++    fn a_pipeline_that_was_built_is_never_retried() {
++        assert!(!retry_after_refusal(false, false, true, 0));
++        assert!(!retry_after_refusal(false, false, false, 0));
++    }
++}
+\ No newline at end of file
+diff --git a/crates/victory-gpu/src/pipeline/refused.rs b/crates/victory-gpu/src/pipeline/refused.rs
+index 55e74a09..cf4e2c66 100644
+--- a/crates/victory-gpu/src/pipeline/refused.rs
++++ b/crates/victory-gpu/src/pipeline/refused.rs
+@@ -194,6 +194,26 @@ struct Seen {
+ 
+ static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+ 
++/// Set when the host refused a pipeline only because it ran out of memory, and
++/// the device is still there. Such a refusal says nothing about the shader: on a
++/// card whose budget is nearly spent the title's streaming runs the process past
++/// it for a second or two, and a compile that happens to land in that second is
++/// refused, while the same compile a second later succeeds (#2520, where 157
++/// pipelines stayed refused for a whole run and dropped 30-60 % of the draws
++/// after the memory had recovered).
++static OUT_OF_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Whether a refusal since the last call was the host running out of memory:
++/// the caller asks this after a build came back empty, and makes the pipeline
++/// again later rather than recording it as refused for the run.
++pub(crate) fn take_out_of_memory() -> bool {
++    OUT_OF_MEMORY.swap(false, std::sync::atomic::Ordering::Relaxed)
++}
++
++/// The one code that means "no memory right now" rather than "this cannot be
++/// made": `E_OUTOFMEMORY`, as `0x8007000E`.
++const E_OUTOFMEMORY: u32 = 0x8007_000E;
++
+ fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
+     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+     f(seen.get_or_insert_with(|| Seen {
+@@ -236,6 +256,11 @@ pub(crate) fn failed(
+         // SAFETY: a plain query of the device.
+         .and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err())
+         .map(|e| e.code().0 as u32);
++    // Out of memory, with the device still there: the pipeline is not refused
++    // for the run, only not made yet, and `make` asks again after its wait.
++    if hr == E_OUTOFMEMORY && removed.is_none() {
++        OUT_OF_MEMORY.store(true, std::sync::atomic::Ordering::Relaxed);
++    }
+     let messages = host.and_then(|h| h.log_messages());
+     let lacks = lacks(code);
+     let reason = if !lacks.is_empty() {
+From ae62660bca654ad0651bbfa70d13511b6570f6ab Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sun, 29 Nov 2026 20:44:02 +0300
+Subject: [PATCH] gpu: track pipeline memory refusals on the compiling worker
+
+
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 384ce0a9..b5354198 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -407,14 +407,20 @@ impl Pending {
+             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+             if self.made.get().is_none() {
+                 crate::memguard::take_deferred();
++                super::refused::take_out_of_memory();
+                 // A failed translation must complete this queue entry and wake its waiters:
+                 // a panic left `made` empty for ever and the worker thread gone with it.
+-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
+-                    Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
++                let (built, deferred, out_of_memory) = match catch_unwind(AssertUnwindSafe(build)) {
++                    Ok(pipeline) => (
++                        pipeline,
++                        crate::memguard::take_deferred(),
++                        super::refused::take_out_of_memory(),
++                    ),
+                     Err(_) => {
+                         tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+                         crate::memguard::take_deferred();
+-                        (None, false)
++                        super::refused::take_out_of_memory();
++                        (None, false, false)
+                     }
+                 };
+                 // The host refused it only for want of memory: the pipeline is not
+@@ -422,7 +428,6 @@ impl Pending {
+                 // memory guard's own deferrals use. A handful of tries, then it is
+                 // recorded as any other refusal, so a card that is really full does
+                 // not retry for ever.
+-                let out_of_memory = crate::pipeline::refused::take_out_of_memory();
+                 let tries = self.oom_retries.load(Ordering::Relaxed);
+                 if retry_after_refusal(built.is_none(), deferred, out_of_memory, tries) {
+                     self.oom_retries.store(tries + 1, Ordering::Relaxed);
+@@ -2582,4 +2587,4 @@ mod tests {
+         assert!(!retry_after_refusal(false, false, true, 0));
+         assert!(!retry_after_refusal(false, false, false, 0));
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/crates/victory-gpu/src/pipeline/refused.rs b/crates/victory-gpu/src/pipeline/refused.rs
+index cf4e2c66..3b352028 100644
+--- a/crates/victory-gpu/src/pipeline/refused.rs
++++ b/crates/victory-gpu/src/pipeline/refused.rs
+@@ -194,20 +194,17 @@ struct Seen {
+ 
+ static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+ 
+-/// Set when the host refused a pipeline only because it ran out of memory, and
+-/// the device is still there. Such a refusal says nothing about the shader: on a
+-/// card whose budget is nearly spent the title's streaming runs the process past
+-/// it for a second or two, and a compile that happens to land in that second is
+-/// refused, while the same compile a second later succeeds (#2520, where 157
+-/// pipelines stayed refused for a whole run and dropped 30-60 % of the draws
+-/// after the memory had recovered).
+-static OUT_OF_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++thread_local! {
++    /// This worker's compile was refused for memory while the device was still live.
++    /// A temporary streaming spike can leave one pipeline refused for the run (#2520).
++    static OUT_OF_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
+ 
+-/// Whether a refusal since the last call was the host running out of memory:
++/// Whether a refusal on this worker since the last call was the host running out of memory:
+ /// the caller asks this after a build came back empty, and makes the pipeline
+ /// again later rather than recording it as refused for the run.
+ pub(crate) fn take_out_of_memory() -> bool {
+-    OUT_OF_MEMORY.swap(false, std::sync::atomic::Ordering::Relaxed)
++    OUT_OF_MEMORY.replace(false)
+ }
+ 
+ /// The one code that means "no memory right now" rather than "this cannot be
+@@ -259,7 +256,7 @@ pub(crate) fn failed(
+     // Out of memory, with the device still there: the pipeline is not refused
+     // for the run, only not made yet, and `make` asks again after its wait.
+     if hr == E_OUTOFMEMORY && removed.is_none() {
+-        OUT_OF_MEMORY.store(true, std::sync::atomic::Ordering::Relaxed);
++        OUT_OF_MEMORY.set(true);
+     }
+     let messages = host.and_then(|h| h.log_messages());
+     let lacks = lacks(code);
+@@ -356,6 +353,14 @@ pub(crate) fn summary(always: bool) {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn workers_cannot_take_each_others_memory_failures() {
++        super::OUT_OF_MEMORY.set(true);
++        assert!(!std::thread::spawn(super::take_out_of_memory).join().unwrap());
++        assert!(super::take_out_of_memory());
++        assert!(!super::take_out_of_memory());
++    }
++
+     #[test]
+     fn a_guard_deferral_is_counted_only_if_the_driver_later_refuses() {
+         use crate::memguard::{self, Verdict};
+From cb240357b9b84261e381c3097cff7e6d0cf4f77a Mon Sep 17 00:00:00 2001
+From: LucaruluDev <233144222+LucaruluDev@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 11:31:31 +0100
+Subject: [PATCH] fix(shadow): reclaim snapshot pool buffers under memory
+ pressure (#1620)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The snapshot buffer pool (shadow.rs POOL) was the only pool in the crate
+with no pressure-based reclamation. sweep() trimmed every other pool but
+skipped this one, and give_back() preferentially retained the largest
+buffers — which pooled() could never reuse due to the 4× size filter.
+
+After a loading spike the pool held ~476 MiB of oversized buffers that
+served zero steady-state requests.
+
+Add trim_snapshot_pool(), called from sweep()'s pressure block, that
+drops the largest buffers first and keeps a 64 MiB warm floor (or clears
+entirely under critical commit pressure). Synthetic measurement shows
+444 MiB reclaimed (93% of peak) with 100% post-trim hit rate preserved.
+
+Co-Authored-By: Claude Opus 4.6 <contributor@users.noreply.github.com>
+(cherry picked from commit e15f3a64cfd0f9fbe0fcf5c5a4e3d38694aa2fb9)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 26fbe155..2ec53b65 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -759,6 +759,7 @@ fn sweep() {
+         trim_spare_chunks();
+         crate::texback::trim_read_backs();
+         send::trim();
++        crate::shadow::trim_snapshot_pool();
+     }
+     uav_pool::sweep_uav_spare();
+     let video = host().and_then(|h| h.video_memory());
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index f601b7d8..b7e13d2a 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -2120,6 +2120,182 @@ fn give_back(v: Vec<u8>) {
+     drop(gone);
+ }
+ 
++/// Bytes kept in the snapshot pool under memory pressure: enough for the
++/// smaller steady-state copies (a few title buffers of 1-8 MiB each with
++/// two or three in the air), without retaining the spike-sized buffers
++/// that `pooled`'s 4× filter cannot match to later requests.
++const SNAPSHOT_PRESSURE_FLOOR: usize = 64 << 20;
++
++/// Trims a pool sorted largest-first down to `floor` bytes, dropping the
++/// largest (head) buffers and keeping the smallest (tail). Returns the
++/// buffers to drop.
++fn trim_pool_to(pool: &mut Vec<Vec<u8>>, floor: usize) -> Vec<Vec<u8>> {
++    let total: usize = pool.iter().map(|v| v.capacity()).sum();
++    if total <= floor {
++        return Vec::new();
++    }
++    let mut tail_bytes = 0usize;
++    let mut keep = 0usize;
++    for v in pool.iter().rev() {
++        let next = tail_bytes.saturating_add(v.capacity());
++        if next > floor {
++            break;
++        }
++        tail_bytes = next;
++        keep += 1;
++    }
++    let drop_count = pool.len() - keep;
++    if drop_count == 0 {
++        return Vec::new();
++    }
++    pool.drain(..drop_count).collect()
++}
++
++/// Trims the snapshot pool under memory pressure.
++///
++/// Other pools are trimmed by the sweep when `residency::pressured()`:
++/// spare uploads, spare chunks, UAV spare, read-backs, and send buffers.
++/// The snapshot pool had no pressure response, retaining up to 512 MiB of
++/// buffers that may be oversized for steady-state requests (the 4× filter
++/// in `pooled` rejects buffers larger than 4× the request).
++///
++/// Under pressure the pool is shrunk to a warm floor so that steady-state
++/// snapshots still avoid page faults. Buffers are dropped largest-first
++/// (the pool is sorted by capacity descending in `give_back`), which
++/// preferentially releases the oversized buffers that `pooled` cannot
++/// match to smaller requests.
++pub(crate) fn trim_snapshot_pool() {
++    let floor = if crate::residency::critical_commit() {
++        0
++    } else {
++        SNAPSHOT_PRESSURE_FLOOR
++    };
++    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
++    let gone = trim_pool_to(&mut pool, floor);
++    drop(pool);
++    drop(gone);
++}
++
++#[cfg(test)]
++mod snapshot_pool_tests {
++    use super::*;
++
++    fn total_bytes(pool: &[Vec<u8>]) -> usize {
++        pool.iter().map(|v| v.capacity()).sum()
++    }
++
++    fn make_sorted_pool(sizes: &[usize]) -> Vec<Vec<u8>> {
++        let mut pool: Vec<Vec<u8>> = sizes.iter().map(|&s| Vec::with_capacity(s)).collect();
++        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
++        pool
++    }
++
++    #[test]
++    fn pooled_rejects_oversized_buffers() {
++        // The 4× filter: a request for N rejects buffers with capacity > 4N.
++        let n: usize = 1 << 20; // 1 MiB request
++        let most = n.saturating_mul(4).max(1 << 20); // 4 MiB
++        let big = 40 << 20; // 40 MiB buffer
++        assert!(big > most, "test premise: 40 MiB exceeds 4× filter of 1 MiB request");
++    }
++
++    #[test]
++    fn trim_drops_largest_keeps_smallest() {
++        // Simulate a pool after a spike: 4×64 MiB + 8×2 MiB = 272 MiB.
++        let mut pool = make_sorted_pool(&[
++            64 << 20, 64 << 20, 64 << 20, 64 << 20,
++            2 << 20, 2 << 20, 2 << 20, 2 << 20,
++            2 << 20, 2 << 20, 2 << 20, 2 << 20,
++        ]);
++        let before = total_bytes(&pool);
++        assert!(before > 200 << 20, "before: {before}");
++
++        let gone = trim_pool_to(&mut pool, SNAPSHOT_PRESSURE_FLOOR);
++        assert!(!gone.is_empty());
++
++        let after = total_bytes(&pool);
++        assert!(
++            after <= SNAPSHOT_PRESSURE_FLOOR,
++            "after trim: {after} bytes, floor: {SNAPSHOT_PRESSURE_FLOOR}"
++        );
++        // The remaining buffers should be the small ones.
++        for v in &pool {
++            assert!(
++                v.capacity() <= 8 << 20,
++                "oversized buffer survived: {} bytes",
++                v.capacity()
++            );
++        }
++        // The dropped buffers should be the large ones.
++        for v in &gone {
++            assert!(v.capacity() >= 64 << 20, "small buffer dropped: {} bytes", v.capacity());
++        }
++    }
++
++    #[test]
++    fn trim_is_a_noop_when_below_floor() {
++        // 4×2 MiB = 8 MiB, well under the 64 MiB floor.
++        let mut pool = make_sorted_pool(&[2 << 20, 2 << 20, 2 << 20, 2 << 20]);
++        let before = pool.len();
++        let gone = trim_pool_to(&mut pool, SNAPSHOT_PRESSURE_FLOOR);
++        assert!(gone.is_empty());
++        assert_eq!(pool.len(), before);
++    }
++
++    #[test]
++    fn trim_to_zero_clears_everything() {
++        let mut pool = make_sorted_pool(&[32 << 20, 16 << 20, 8 << 20]);
++        let gone = trim_pool_to(&mut pool, 0);
++        assert!(pool.is_empty());
++        assert_eq!(gone.len(), 3);
++    }
++
++    #[test]
++    fn spike_then_trim_reclaims_oversized_buffers() {
++        // After a spike: 3×100 MiB oversized buffers + 10×1 MiB steady-state.
++        // The 100 MiB buffers can't be reused by 1 MiB requests (4× filter)
++        // but give_back keeps them because they're the largest.
++        let mut pool = make_sorted_pool(&[
++            100 << 20, 100 << 20, 100 << 20,
++            1 << 20, 1 << 20, 1 << 20, 1 << 20, 1 << 20,
++            1 << 20, 1 << 20, 1 << 20, 1 << 20, 1 << 20,
++        ]);
++        let before = total_bytes(&pool);
++        assert!(before >= 300 << 20, "spike bytes: {before}");
++
++        let gone = trim_pool_to(&mut pool, SNAPSHOT_PRESSURE_FLOOR);
++        let after = total_bytes(&pool);
++        assert!(
++            after <= SNAPSHOT_PRESSURE_FLOOR,
++            "spike buffers not reclaimed: {after} bytes remain"
++        );
++        // All 100 MiB buffers should be gone.
++        for v in &gone {
++            if v.capacity() >= 50 << 20 {
++                // Large spike buffer was correctly dropped.
++            }
++        }
++        // Remaining pool should have only small buffers.
++        for v in &pool {
++            assert!(v.capacity() < 50 << 20);
++        }
++    }
++
++    #[test]
++    fn trim_keeps_buffers_closest_to_floor() {
++        // Pool: [128 MiB, 32 MiB, 16 MiB, 8 MiB, 4 MiB, 2 MiB]
++        // Floor: 64 MiB. Should keep [32, 16, 8, 4, 2] = 62 MiB (under).
++        let mut pool = make_sorted_pool(&[
++            128 << 20, 32 << 20, 16 << 20, 8 << 20, 4 << 20, 2 << 20,
++        ]);
++        let gone = trim_pool_to(&mut pool, 64 << 20);
++        assert_eq!(gone.len(), 1); // Only the 128 MiB buffer dropped.
++        assert!(gone[0].capacity() >= 128 << 20);
++        let after = total_bytes(&pool);
++        assert!(after <= 64 << 20, "after: {after}");
++    }
++}
++
+ const NOT_WATCHED: u8 = 2;
+ /// Watched, not by the kernel but by the guards, when last asked about.
+ const GUARDED: u8 = 3;

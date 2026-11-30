@@ -1,0 +1,28 @@
++            crate::dxr::native_scene::flush_compact_checks(self, checks);
++        }
+         self.twins_to_depth(false);
+         self.textures_back();
+         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+@@ -11138,14 +11153,18 @@ impl HostList {
+     pub(crate) fn defer_bvh_status(
+         &self, buffer: crate::texback::ReadBack, completed: impl Fn(u32, u32, u64) + Send + Sync + 'static,
+     ) {
+-        self.defer_bvh_requests(buffer, 0, move |status, matched, bytes, _| completed(status, matched, bytes));
++        self.defer_bvh_requests(buffer, 0, 0, move |status, matched, bytes, _, _| completed(status, matched, bytes));
++    }
++
++    pub(crate) fn check_bvh_compact_at_close(&self, check: crate::dxr::native_scene::CompactCheck) {
++        self.deferred().bvh_compacts.push(check);
+     }
+ 
+     pub(crate) fn defer_bvh_requests(
+-        &self, buffer: crate::texback::ReadBack, max_requests: usize,
+-        completed: impl Fn(u32, u32, u64, &[u64]) + Send + Sync + 'static,
++        &self, buffer: crate::texback::ReadBack, max_requests: usize, usage_words: usize,
++        completed: impl Fn(u32, u32, u64, &[u64], &[u64]) + Send + Sync + 'static,
+     ) {
+-        self.deferred().bvh_status.push((buffer, max_requests, Box::new(completed)));
++        self.deferred().bvh_status.push((buffer, max_requests, usage_words, Box::new(completed)));
+     }
+ 
+     #[cfg(test)]

@@ -1,0 +1,423 @@
+From 685fa17c8e44aca3917f77d5d4e38fd5ca50b329 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:35:38 +0300
+Subject: [PATCH] Prioritize native BLAS producers named by typed copies
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index f4a1cda6..fb8a77e3 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -7,8 +7,8 @@ use super::native_bindings::Extent;
+ use super::packed_mesh::{MESHLET_INDEX_FORMAT, PACKED_POSITION_FORMAT};
+ use super::{BUILD_DESC_BYTES, ELEMENT_BYTES, BuildDesc, Geometry, Inputs, SizeAnswer, TOLD_SIZES, dword, geometries, qword, title_bytes};
+ use crate::host::{Host, HostList, host, transition};
+-use std::sync::OnceLock;
+-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
++use std::sync::{Arc, OnceLock};
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Acquire, Relaxed}};
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::core::Interface;
+ 
+@@ -122,15 +122,17 @@ pub(super) fn scene_enabled() -> bool {
+ }
+ 
+ enum SceneWork {
+-    Bottom(Vec<Sample>, u64, Extent, bool),
++    Bottom(Vec<Sample>, u64, Extent, bool, Option<Arc<AtomicBool>>),
+     Top(Inputs, u64, u64),
+     Forget(u64, u64, super::native_scene::BuildEvidence),
+ }
+ 
+ const STATIC_BUILD_LIMIT: u32 = 3072;
+-const DYNAMIC_BUILD_LIMIT: u32 = 96;
+-const TARGETED_BUILD_RESERVE: u32 = 16;
++const DYNAMIC_BUILD_LIMIT: u32 = 256;
++const UNBIASED_IN_FLIGHT: u32 = 80;
++const UNBIASED_BUILD_LIMIT: u32 = 768;
+ static DYNAMIC_PENDING: AtomicU32 = AtomicU32::new(0);
++static UNBIASED_BUILDS: AtomicU32 = AtomicU32::new(0);
+ 
+ /// The same budget applies during loading and live streaming. Return credit
+ /// once the readback completes, or if its recording is dropped before use.
+@@ -159,7 +161,7 @@ impl Drop for BuildCredit {
+ }
+ 
+ fn dynamic_limit(targeted: bool) -> u32 {
+-    if targeted { DYNAMIC_BUILD_LIMIT } else { DYNAMIC_BUILD_LIMIT - TARGETED_BUILD_RESERVE }
++    if targeted { DYNAMIC_BUILD_LIMIT } else { UNBIASED_IN_FLIGHT }
+ }
+ 
+ // The rehydration call names an alternate CPU view of the packed model.
+@@ -245,18 +247,21 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+         have_extent += usize::from(!matches!(extent, Extent::AddressOnly));
+         let span = extent.bytes();
+         if desc.inputs.top {
++            crate::list::thin::bvh_build_hint(list, desc.dest, false);
+             tops += 1;
+             work.push(SceneWork::Top(desc.inputs, desc.dest, span));
+         } else {
+             let requested = !rehydrate && native_scene::wants_rebuild(desc.dest);
+-            let pressure = if rehydrate { STATIC_BUILDS.load(Relaxed) >= STATIC_BUILD_LIMIT }
+-                else { DYNAMIC_PENDING.load(Relaxed) >= dynamic_limit(requested) };
+-            if builds >= 24 || pressure {
++            let static_full = rehydrate && (builds >= 24 || STATIC_BUILDS.load(Relaxed) >= STATIC_BUILD_LIMIT);
++            if static_full {
++                crate::list::thin::bvh_build_hint(list, desc.dest, false);
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::Limited));
+             } else if let Some(samples) = samples(&geometry) {
+-                work.push(SceneWork::Bottom(samples, desc.dest, extent, requested));
++                let hint = crate::list::thin::bvh_build_hint(list, desc.dest, !rehydrate);
++                work.push(SceneWork::Bottom(samples, desc.dest, extent, requested, hint));
+                 builds += 1;
+             } else {
++                crate::list::thin::bvh_build_hint(list, desc.dest, false);
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::GeometryRejected));
+             }
+         }
+@@ -272,18 +277,32 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     }
+     crate::list::external(list, Box::new(move |list, state| {
+         let mut changed = false;
++        let mut unbiased = 0;
+         for entry in work {
+             match entry {
+-                SceneWork::Bottom(samples, at, span, requested) => {
+-                    let targeted = requested && native_scene::take_rebuild(at);
+-                    let credit = (!rehydrate).then(|| BuildCredit::acquire(&DYNAMIC_PENDING, dynamic_limit(targeted))).flatten();
++                SceneWork::Bottom(samples, at, span, requested, hint) => {
++                    let copy_source = hint.as_ref().is_some_and(|copy| copy.load(Acquire));
++                    let mut credit = None;
++                    let mut targeted = false;
+                     let allowed = if rehydrate {
+                         let slot = STATIC_BUILDS.fetch_update(Relaxed, Relaxed, |n| (n < STATIC_BUILD_LIMIT).then_some(n + 1)).ok();
+                         if slot == Some(STATIC_BUILD_LIMIT - 1) {
+                             tracing::info!(rehydrate, budget = STATIC_BUILD_LIMIT, "bvh scene build budget reached");
+                         }
+                         slot.is_some()
+-                    } else { credit.is_some() };
++                    } else {
++                        credit = BuildCredit::acquire(&DYNAMIC_PENDING, dynamic_limit(copy_source || requested));
++                        if credit.is_some() {
++                            targeted = copy_source || (requested && native_scene::take_rebuild(at));
++                            if !targeted && (unbiased >= 24 || UNBIASED_BUILDS.fetch_update(
++                                Relaxed, Relaxed, |n| (n < UNBIASED_BUILD_LIMIT).then_some(n + 1),
++                            ).is_err()) {
++                                credit = None;
++                            }
++                            unbiased += usize::from(!targeted && credit.is_some());
++                        }
++                        credit.is_some()
++                    };
+                     let mut evidence = BuildEvidence::Limited;
+                     if allowed {
+                         match record(list, state, &samples, Some((at, span)), credit) {
+@@ -292,7 +311,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                                     static TARGETED: AtomicU32 = AtomicU32::new(0);
+                                     let count = TARGETED.fetch_add(1, Relaxed) + 1;
+                                     if count == 1 || count.is_multiple_of(64) {
+-                                        tracing::info!(count, "bvh scene requested models rebuilt");
++                                        tracing::info!(count, copy_source, "bvh scene requested models rebuilt");
+                                     }
+                                 }
+                                 changed = true;
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index d190ac79..9419d09a 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -197,10 +197,12 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+     if mode > 1 || to == from || !valid(to) || !valid(from) {
+         return;
+     }
++    let hinted = crate::list::thin::bvh_copy_hint(this, to, from);
+     crate::list::external(this, Box::new(move |list, _| {
+         list.defer_host(move || {
+             static COPIES: AtomicU32 = AtomicU32::new(0);
+             static MAPPED_SOURCES: AtomicU32 = AtomicU32::new(0);
++            static HINTED_SOURCES: AtomicU32 = AtomicU32::new(0);
+             let (aliased, missing_source, unique) = {
+                 let mut state = ledger();
+                 let missing_source = !state.bindings.contains(from);
+@@ -225,8 +227,10 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+             let copies = COPIES.fetch_add(1, Relaxed) + 1;
+             let mapped_sources = if aliased { MAPPED_SOURCES.fetch_add(1, Relaxed) + 1 }
+                 else { MAPPED_SOURCES.load(Relaxed) };
++            let hinted_sources = if hinted { HINTED_SOURCES.fetch_add(1, Relaxed) + 1 }
++                else { HINTED_SOURCES.load(Relaxed) };
+             if copies.is_power_of_two() || (aliased && mapped_sources.is_power_of_two()) {
+-                tracing::info!(copies, mapped_sources, unique, "bvh builder structure copies");
++                tracing::info!(copies, mapped_sources, hinted_sources, unique, "bvh builder structure copies");
+             }
+         });
+         false
+diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/thin.rs
+index 26dc9ec6..4509ad5e 100644
+--- a/crates/victory-gpu/src/list/thin.rs
++++ b/crates/victory-gpu/src/list/thin.rs
+@@ -28,9 +28,9 @@
+ //! not run any further.
+ 
+ use super::*;
+-use std::collections::VecDeque;
++use std::collections::{HashMap, VecDeque};
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+-use std::sync::{Arc, Condvar, Mutex, OnceLock};
++use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+ 
+ use crate::descriptor::RtvRecord;
+ use crate::draw::{IndexView, VertexView};
+@@ -39,6 +39,31 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+ 
+ /// Words after which a stream is handed to the translating threads.
+ const CHUNK: usize = 1024;
++const BVH_CANDIDATES: usize = 4096;
++
++#[derive(Default)]
++struct BvhCopyHints(HashMap<u64, Weak<AtomicBool>>);
++
++impl BvhCopyHints {
++    fn new_build(&mut self, address: u64, eligible: bool) -> Option<Arc<AtomicBool>> {
++        self.0.remove(&address);
++        if !eligible || self.0.len() >= BVH_CANDIDATES {
++            return None;
++        }
++        let hint = Arc::new(AtomicBool::new(false));
++        self.0.insert(address, Arc::downgrade(&hint));
++        Some(hint)
++    }
++
++    fn note_copy(&mut self, destination: u64, source: u64) -> bool {
++        self.0.remove(&destination);
++        let Some(hint) = self.0.get(&source).and_then(Weak::upgrade) else {
++            return false;
++        };
++        hint.store(true, Release);
++        true
++    }
++}
+ 
+ /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
+ /// of submissions, which it turns on).
+@@ -108,6 +133,7 @@ pub(super) struct Front {
+     here: bool,
+     /// Where in `words` the call [`Self::put`] wrote last begins.
+     last: Option<usize>,
++    bvh_copy_hints: BvhCopyHints,
+ }
+ 
+ impl Drop for Front {
+@@ -127,6 +153,7 @@ impl Front {
+         }
+         self.words.clear();
+         self.last = None;
++        self.bvh_copy_hints.0.clear();
+     }
+ 
+     /// Begins a recording, with `pipeline` bound.
+@@ -710,6 +737,28 @@ pub(super) fn put_external(this: This, work: super::External) -> Result<(), supe
+     Ok(())
+ }
+ 
++/// A build can be prioritized before translation if a later typed copy in
++/// this recording names it. The hint is scheduling advice, not proof that
++/// these resources or their contents survive a command list submission.
++pub(crate) fn bvh_build_hint(this: This, address: u64, eligible: bool) -> Option<Arc<AtomicBool>> {
++    if this.is_null() || !wanted() || !on() {
++        return None;
++    }
++    let front = front(this);
++    if front.closed || front.recording.is_none() {
++        return None;
++    }
++    front.bvh_copy_hints.new_build(address, eligible)
++}
++
++pub(crate) fn bvh_copy_hint(this: This, destination: u64, source: u64) -> bool {
++    if this.is_null() || !wanted() || !on() {
++        return false;
++    }
++    let front = front(this);
++    !front.closed && front.recording.is_some() && front.bvh_copy_hints.note_copy(destination, source)
++}
++
+ /// The bytes of `count` things at `items` (none if null).
+ fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
+     if items.is_null() || count == 0 {
+@@ -1351,6 +1400,21 @@ mod repeat_tests {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn bvh_copy_hints_target_the_latest_build_only() {
++        let mut hints = super::BvhCopyHints::default();
++        let original = hints.new_build(1, true).unwrap();
++        let replacement = hints.new_build(1, true).unwrap();
++        let overwritten = hints.new_build(2, true).unwrap();
++        assert!(hints.note_copy(2, 1));
++        assert!(!original.load(super::Acquire));
++        assert!(replacement.load(super::Acquire));
++        assert!(!overwritten.load(super::Acquire));
++        assert!(!hints.note_copy(3, 2));
++        assert!(hints.new_build(1, false).is_none());
++        assert!(!hints.note_copy(3, 1));
++    }
++
+     use super::*;
+     use std::cell::Cell;
+ 
+From 03c90d84b0fa62940c9308164e2bf5919c405c78 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:40:49 +0300
+Subject: [PATCH] Reserve native BLAS work for fresh compaction candidates
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index f4a1cda6..295eec83 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -122,15 +122,23 @@ pub(super) fn scene_enabled() -> bool {
+ }
+ 
+ enum SceneWork {
+-    Bottom(Vec<Sample>, u64, Extent, bool),
++    Bottom {
++        samples: Vec<Sample>,
++        address: u64,
++        extent: Extent,
++        requested: bool,
++        compaction: bool,
++    },
+     Top(Inputs, u64, u64),
+     Forget(u64, u64, super::native_scene::BuildEvidence),
+ }
+ 
+ const STATIC_BUILD_LIMIT: u32 = 3072;
+-const DYNAMIC_BUILD_LIMIT: u32 = 96;
+-const TARGETED_BUILD_RESERVE: u32 = 16;
++const DYNAMIC_BUILD_LIMIT: u32 = 256;
++const UNSELECTED_IN_FLIGHT: u32 = 64;
++const UNSELECTED_BUILD_LIMIT: u32 = 768;
+ static DYNAMIC_PENDING: AtomicU32 = AtomicU32::new(0);
++static UNSELECTED_BUILDS: AtomicU32 = AtomicU32::new(0);
+ 
+ /// The same budget applies during loading and live streaming. Return credit
+ /// once the readback completes, or if its recording is dropped before use.
+@@ -159,7 +167,14 @@ impl Drop for BuildCredit {
+ }
+ 
+ fn dynamic_limit(targeted: bool) -> u32 {
+-    if targeted { DYNAMIC_BUILD_LIMIT } else { DYNAMIC_BUILD_LIMIT - TARGETED_BUILD_RESERVE }
++    if targeted { DYNAMIC_BUILD_LIMIT } else { UNSELECTED_IN_FLIGHT }
++}
++
++fn compaction_intent(desc: &BuildDesc, answered: Option<u64>) -> bool {
++    // The game asks for a compacted size on the producer list before
++    // submitting a separate list that uses the copy. Refit work does
++    // not take a reserved slot on the strength of the size query alone.
++    answered.is_some() && desc.source == 0 && desc.inputs.flags & super::PERFORM_UPDATE == 0
+ }
+ 
+ // The rehydration call names an alternate CPU view of the packed model.
+@@ -198,6 +213,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     let mut alias_addresses = 0;
+     let mut alias_extents = 0;
+     let mut tops = 0;
++    let mut compaction_candidates = 0;
+     for i in 0..count {
+         let Some(raw) = descs.checked_add((i * stride) as u64).and_then(|at| title_bytes(at, stride)) else { continue };
+         let Some(desc) = BuildDesc::parse(&raw) else { continue };
+@@ -249,12 +265,18 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+             work.push(SceneWork::Top(desc.inputs, desc.dest, span));
+         } else {
+             let requested = !rehydrate && native_scene::wants_rebuild(desc.dest);
+-            let pressure = if rehydrate { STATIC_BUILDS.load(Relaxed) >= STATIC_BUILD_LIMIT }
+-                else { DYNAMIC_PENDING.load(Relaxed) >= dynamic_limit(requested) };
++            let compaction = !rehydrate && compaction_intent(&desc, answered);
++            compaction_candidates += usize::from(compaction);
++            let pressure = if rehydrate {
++                STATIC_BUILDS.load(Relaxed) >= STATIC_BUILD_LIMIT
++            } else {
++                !requested && !compaction && (DYNAMIC_PENDING.load(Relaxed) >= UNSELECTED_IN_FLIGHT
++                    || UNSELECTED_BUILDS.load(Relaxed) >= UNSELECTED_BUILD_LIMIT)
++            };
+             if builds >= 24 || pressure {
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::Limited));
+             } else if let Some(samples) = samples(&geometry) {
+-                work.push(SceneWork::Bottom(samples, desc.dest, extent, requested));
++                work.push(SceneWork::Bottom { samples, address: desc.dest, extent, requested, compaction });
+                 builds += 1;
+             } else {
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::GeometryRejected));
+@@ -265,7 +287,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     static DYNAMIC_LOG: AtomicU32 = AtomicU32::new(0);
+     let log = if rehydrate { &STATIC_LOG } else { &DYNAMIC_LOG };
+     if log.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_ok() {
+-        tracing::info!(rehydrate, count, parsed, have_extent, answered_extents, alias_addresses, alias_extents, tops, builds, "bvh native scene input batches");
++        tracing::info!(rehydrate, count, parsed, have_extent, answered_extents, alias_addresses, alias_extents, tops, builds, compaction_candidates, "bvh native scene input batches");
+     }
+     if work.is_empty() {
+         return;
+@@ -274,20 +296,38 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+         let mut changed = false;
+         for entry in work {
+             match entry {
+-                SceneWork::Bottom(samples, at, span, requested) => {
+-                    let targeted = requested && native_scene::take_rebuild(at);
+-                    let credit = (!rehydrate).then(|| BuildCredit::acquire(&DYNAMIC_PENDING, dynamic_limit(targeted))).flatten();
++                SceneWork::Bottom { samples, address: at, extent: span, requested, compaction } => {
++                    let mut credit = None;
++                    let mut targeted = false;
+                     let allowed = if rehydrate {
+                         let slot = STATIC_BUILDS.fetch_update(Relaxed, Relaxed, |n| (n < STATIC_BUILD_LIMIT).then_some(n + 1)).ok();
+                         if slot == Some(STATIC_BUILD_LIMIT - 1) {
+                             tracing::info!(rehydrate, budget = STATIC_BUILD_LIMIT, "bvh scene build budget reached");
+                         }
+                         slot.is_some()
+-                    } else { credit.is_some() };
++                    } else {
++                        credit = BuildCredit::acquire(&DYNAMIC_PENDING, dynamic_limit(requested || compaction));
++                        if credit.is_some() {
++                            targeted = requested && native_scene::take_rebuild(at);
++                            if !targeted && !compaction && UNSELECTED_BUILDS.fetch_update(
++                                Relaxed, Relaxed, |n| (n < UNSELECTED_BUILD_LIMIT).then_some(n + 1),
++                            ).is_err() {
++                                credit = None;
++                            }
++                        }
++                        credit.is_some()
++                    };
+                     let mut evidence = BuildEvidence::Limited;
+                     if allowed {
+                         match record(list, state, &samples, Some((at, span)), credit) {
+                             Ok(()) => {
++                                if compaction {
++                                    static COMPACTION_BUILDS: AtomicU32 = AtomicU32::new(0);
++                                    let count = COMPACTION_BUILDS.fetch_add(1, Relaxed) + 1;
++                                    if count.is_power_of_two() {
++                                        tracing::info!(count, "bvh native builds for compaction submitted");
++                                    }
++                                }
+                                 if targeted {
+                                     static TARGETED: AtomicU32 = AtomicU32::new(0);
+                                     let count = TARGETED.fetch_add(1, Relaxed) + 1;
+@@ -496,6 +536,20 @@ fn record(list: &HostList, state: &crate::draw::State, samples: &[Sample], origi
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn compaction_query_prioritizes_a_fresh_build_only() {
++        let mut raw = [0; BUILD_DESC_BYTES];
++        raw[..8].copy_from_slice(&(1u64 << 32).to_le_bytes());
++        raw[8..12].copy_from_slice(&1u32.to_le_bytes());
++        let mut desc = BuildDesc::parse(&raw).unwrap();
++        assert!(compaction_intent(&desc, Some(512)));
++        assert!(!compaction_intent(&desc, None));
++        desc.source = 1 << 32;
++        assert!(!compaction_intent(&desc, Some(512)));
++        desc.inputs.flags = super::super::PERFORM_UPDATE;
++        assert!(!compaction_intent(&desc, Some(512)));
++    }
++
+     #[test]
+     fn dynamic_credit_is_returned_once_by_completion_or_abandoned_recording() {
+         static PENDING: AtomicU32 = AtomicU32::new(0);

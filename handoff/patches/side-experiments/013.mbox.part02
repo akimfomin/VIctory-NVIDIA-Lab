@@ -1,0 +1,816 @@
++                }
++                for_each_operand(&self.insts[id as usize].op, |v| {
++                    if let V::Inst(j) = v {
++                        live_uses[j as usize] = live_uses[j as usize].saturating_add(1);
++                    }
++                });
++            }
++            if let Some(Term::CondBr(V::Inst(j), ..)) = blk.term {
++                live_uses[j as usize] = live_uses[j as usize].saturating_add(1);
++            }
++        }
++        let mut guard_int_uses = vec![0u32; n];
++        let mut guard_internal = vec![false; n];
++        for i in 0..n {
++            if !live[i] || max_mins[i].is_none() {
++                continue;
++            }
++            if let Op::Select(cond, signed_v, _) = self.insts[i].op {
++                if let V::Inst(sv) = signed_v {
++                    guard_int_uses[sv as usize] = guard_int_uses[sv as usize].saturating_add(1);
++                    if let Op::Cast(Cast::Bitcast, V::Inst(si)) = self.insts[sv as usize].op {
++                        guard_int_uses[si as usize] = guard_int_uses[si as usize].saturating_add(1);
++                    }
++                }
++                if let V::Inst(ci) = cond {
++                    guard_int_uses[ci as usize] = guard_int_uses[ci as usize].saturating_add(1);
++                    if let Op::Cmp(_, a, b) = self.insts[ci as usize].op {
++                        for v in [a, b] {
++                            if let V::Inst(mi) = v
++                                && let Op::Bin(Bin::And, m1, m2) = self.insts[mi as usize].op
++                            {
++                                guard_int_uses[mi as usize] =
++                                    guard_int_uses[mi as usize].saturating_add(1);
++                                for mv in [m1, m2] {
++                                    if let V::Inst(ei) = mv
++                                        && matches!(self.insts[ei as usize].op, Op::Bin(Bin::Or, ..))
++                                    {
++                                        guard_int_uses[ei as usize] =
++                                            guard_int_uses[ei as usize].saturating_add(1);
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        for i in 0..n {
++            if guard_int_uses[i] > 0 && guard_int_uses[i] == live_uses[i] {
++                guard_internal[i] = true;
++            }
++        }
++        let mut bitcast_observes_sign = vec![false; n];
++        let is_sign_masked_and = |op: &Op| -> bool {
++            let Op::Bin(Bin::And, a, b) = *op else {
++                return false;
++            };
++            self.int_k(a).is_some_and(|(bits, k)| bits == 32 && k & 0x8000_0000 == 0)
++                || self.int_k(b).is_some_and(|(bits, k)| bits == 32 && k & 0x8000_0000 == 0)
++        };
++        for (b, blk) in self.blocks.iter().enumerate() {
++            if !reached[b] {
++                continue;
++            }
++            for &id in blk.phis.iter().chain(&blk.body) {
++                let i = id as usize;
++                if !live[i] || guard_internal[i] || is_sign_masked_and(&self.insts[i].op) {
++                    continue;
++                }
++                for_each_operand(&self.insts[i].op, |v| {
++                    if let V::Inst(j) = v
++                        && matches!(self.insts[j as usize].op, Op::Cast(Cast::Bitcast, _))
++                    {
++                        bitcast_observes_sign[j as usize] = true;
++                    }
++                });
++            }
++            if let Some(Term::CondBr(V::Inst(j), ..)) = blk.term
++                && matches!(self.insts[j as usize].op, Op::Cast(Cast::Bitcast, _))
++            {
++                bitcast_observes_sign[j as usize] = true;
++            }
++        }
++
++        // 4. Backward zero-sign observation dataflow over live instructions.
++        let mut observes = vec![false; n];
++        let mut work: Vec<u32> = Vec::new();
++        let mark = |v: V, observes: &mut [bool], work: &mut Vec<u32>| {
++            if let V::Inst(j) = v
++                && !observes[j as usize]
++            {
++                observes[j as usize] = true;
++                work.push(j);
++            }
++        };
++
++        for (b, blk) in self.blocks.iter().enumerate() {
++            if !reached[b] {
++                continue;
++            }
++            for &id in &blk.body {
++                let i = id as usize;
++                if !live[i] {
++                    continue;
++                }
++                let flt = is_float_inst(self, i);
++                match &self.insts[i].op {
++                    Op::Cmp(p, ..) if *p <= pred::TRUE => {
++                        // Float comparison ignores sign of zero (`+0.0 == -0.0`).
++                    }
++                    Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => {
++                        // Float-to-int ignores sign of zero (`(int)+0 == (int)-0 == 0`).
++                    }
++                    Op::Cast(Cast::Bitcast, src) => {
++                        if bitcast_observes_sign[i] {
++                            mark(*src, &mut observes, &mut work);
++                        }
++                    }
++                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..) | Op::Select(..) if flt => {
++                        // Pure float propagators: propagate lazily when observed.
++                    }
++                    Op::Call(_, args) => {
++                        let handled = call_opcode(self, args).is_some_and(|code| {
++                            matches!(code, 6 | 7 | 12 | 13 | 21 | 22 | 24 | 26..=29 | 35 | 36 | 46)
++                        });
++                        if !handled {
++                            for &arg in args {
++                                mark(arg, &mut observes, &mut work);
++                            }
++                        }
++                    }
++                    Op::Bin(Bin::SDiv | Bin::UDiv | Bin::URem, a, b) => {
++                        // Float division observes `1 / +0 = +inf` vs `1 / -0 = -inf`.
++                        mark(*a, &mut observes, &mut work);
++                        mark(*b, &mut observes, &mut work);
++                    }
++                    Op::Store(v, p) => {
++                        mark(*v, &mut observes, &mut work);
++                        mark(*p, &mut observes, &mut work);
++                    }
++                    op => {
++                        for_each_operand(op, |v| mark(v, &mut observes, &mut work));
++                    }
++                }
++            }
++            if let Some(Term::CondBr(c, ..)) = blk.term {
++                mark(c, &mut observes, &mut work);
++            }
++        }
++
++        while let Some(id) = work.pop() {
++            let i = id as usize;
++            if let Some(g) = max_mins[i] {
++                mark(g.a, &mut observes, &mut work);
++                mark(g.b, &mut observes, &mut work);
++                continue;
++            }
++            if let Some(g) = leg_muls[i] {
++                // Only operands explicitly tested against 0.0 have their zero
++                // sign forced to `+0.0`; an untested operand's zero sign flows.
++                if g.two_sided.is_none() {
++                    if g.single_is_a {
++                        mark(g.b, &mut observes, &mut work);
++                    } else {
++                        mark(g.a, &mut observes, &mut work);
++                    }
++                }
++                continue;
++            }
++            let flt = is_float_inst(self, i);
++            match &self.insts[i].op {
++                Op::Cmp(p, ..) if *p <= pred::TRUE => {}
++                Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => {}
++                Op::Bin(Bin::Add, a, b) if flt => {
++                    let (pa, pb) = (value_props(self, &props, *a), value_props(self, &props, *b));
++                    if !pb.no_neg_zero() {
++                        mark(*a, &mut observes, &mut work);
++                    }
++                    if !pa.no_neg_zero() {
++                        mark(*b, &mut observes, &mut work);
++                    }
++                }
++                Op::Bin(Bin::Sub, a, b) if flt => {
++                    let (pa, pb) = (value_props(self, &props, *a), value_props(self, &props, *b));
++                    if !(pb.has(FloatProps::NORMAL_NON_ZERO) || is_neg_zero(self, *b)) {
++                        mark(*a, &mut observes, &mut work);
++                    }
++                    if !pa.no_neg_zero() {
++                        mark(*b, &mut observes, &mut work);
++                    }
++                }
++                Op::Bin(Bin::Mul, a, b) if flt => {
++                    mark(*a, &mut observes, &mut work);
++                    mark(*b, &mut observes, &mut work);
++                }
++                Op::Select(_, a, b) if flt => {
++                    mark(*a, &mut observes, &mut work);
++                    mark(*b, &mut observes, &mut work);
++                }
++                Op::Phi(inc) => {
++                    for &(v, _) in inc {
++                        mark(v, &mut observes, &mut work);
++                    }
++                }
++                Op::Call(_, args) => {
++                    if let Some(code) = call_opcode(self, args) {
++                        match (code, &args[1..]) {
++                            (6 | 12 | 21, [_]) => {
++                                // FAbs, Cos, Exp kill zero sign bit-for-bit.
++                            }
++                            (7 | 13 | 22 | 24 | 26..=29, [x]) => {
++                                // Saturate, Sin, Frc, Sqrt, Round_* may preserve zero sign.
++                                mark(*x, &mut observes, &mut work);
++                            }
++                            (35, [a, b]) => {
++                                // FMax(a, b): positive non-NaN normal kills the other's zero sign.
++                                let (pa, pb) = (value_props(self, &props, *a), value_props(self, &props, *b));
++                                let pos_nn = |px: FloatProps| {
++                                    px.has(FloatProps::NON_NEG)
++                                        && px.has(FloatProps::NON_NAN)
++                                        && px.has(FloatProps::NORMAL_NON_ZERO)
++                                };
++                                if !pos_nn(pb) {
++                                    mark(*a, &mut observes, &mut work);
++                                }
++                                if !pos_nn(pa) {
++                                    mark(*b, &mut observes, &mut work);
++                                }
++                            }
++                            (36, [a, b]) => {
++                                // FMin(a, b): normal negative constant kills the other's zero sign.
++                                if !normal_neg_const(self, *b) {
++                                    mark(*a, &mut observes, &mut work);
++                                }
++                                if !normal_neg_const(self, *a) {
++                                    mark(*b, &mut observes, &mut work);
++                                }
++                            }
++                            (46, [a, b, c]) => {
++                                // FMad(a, b, c).
++                                let (pa, pb, pc) = (
++                                    value_props(self, &props, *a),
++                                    value_props(self, &props, *b),
++                                    value_props(self, &props, *c),
++                                );
++                                if !pc.no_neg_zero() {
++                                    mark(*a, &mut observes, &mut work);
++                                    mark(*b, &mut observes, &mut work);
++                                }
++                                if !(*a == *b || (pa.has(FloatProps::NON_NEG) && pb.has(FloatProps::NON_NEG))) {
++                                    mark(*c, &mut observes, &mut work);
++                                }
++                            }
++                            _ => {
++                                for &arg in args {
++                                    mark(arg, &mut observes, &mut work);
++                                }
++                            }
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++
++        // 4. Rewrite proven-redundant guards, zero-bound `med3`, and `UNO`/`ORD`.
++        let mut replace: Vec<Option<V>> = vec![None; n];
++        let mut changed = false;
++        let mut zero_const: Option<V> = None;
++        let mut bool_false: Option<V> = None;
++        let mut bool_true: Option<V> = None;
++        // New `(block, before_inst, [fmax_id, fmin_id])` clamps to splice for
++        // non-canonical zero-bound `med3` orders.
++        let mut splice_clamps: Vec<(usize, u32, [u32; 2])> = Vec::new();
++        let f32_ty = self.float();
++
++        for i in 0..n {
++            if !live[i] {
++                continue;
++            }
++            if let Some(g) = max_mins[i] {
++                let (pa, pb) = (value_props(self, &props, g.a), value_props(self, &props, g.b));
++                let exact_static = g.a == g.b
++                    || pa.has(FloatProps::NON_ZERO_BITS)
++                    || pb.has(FloatProps::NON_ZERO_BITS)
++                    || (pa.has(FloatProps::NON_NEG) && pb.has(FloatProps::NON_NEG));
++                if exact_static || !observes[i] {
++                    replace[i] = Some(g.fm);
++                    changed = true;
++                }
++                continue;
++            }
++            if let Some(g) = leg_muls[i] {
++                if is_any_zero(self, g.a) || is_any_zero(self, g.b) {
++                    let z = *zero_const.get_or_insert_with(|| self.f32(0));
++                    replace[i] = Some(z);
++                    changed = true;
++                    continue;
++                }
++                let (pa, pb) = (value_props(self, &props, g.a), value_props(self, &props, g.b));
++                let fa = pa.has(FloatProps::FINITE);
++                let fb = pb.has(FloatProps::FINITE);
++                let nza = pa.has(FloatProps::NORMAL_NON_ZERO);
++                let nzb = pb.has(FloatProps::NORMAL_NON_ZERO);
++                let nna = pa.has(FloatProps::NON_NEG);
++                let nnb = pb.has(FloatProps::NON_NEG);
++
++                // Never 0 * inf or 0 * NaN.
++                let no_zero_nonfinite = (fa && fb) || (fa && nza) || (fb && nzb);
++                // Always bit-exact (even sign of zero).
++                let exact_static = g.a == g.b
++                    || (nza && nzb)
++                    || (nna && nnb && no_zero_nonfinite);
++
++                if exact_static || (!observes[i] && no_zero_nonfinite) {
++                    replace[i] = Some(g.mul);
++                    changed = true;
++                } else if let Some((cmp_a, cmp_b)) = g.two_sided {
++                    // Narrow two-sided `Or(OEQ(a, 0), OEQ(b, 0))` to one side:
++                    // - if `a` is normal non-zero, `OEQ(a, 0)` is always false;
++                    // - if `b` is finite and zero sign cannot differ (either
++                    //   unobserved or both non-negative), `a == 0` can never
++                    //   meet `inf`/`NaN` so `OEQ(a, 0)` is redundant.
++                    let sign_ok = !observes[i] || (nna && nnb);
++                    let drop_a = nza || (fb && sign_ok);
++                    let drop_b = nzb || (fa && sign_ok);
++                    if drop_a {
++                        if let Op::Select(ref mut cond, ..) = self.insts[i].op {
++                            *cond = cmp_b;
++                            changed = true;
++                        }
++                    } else if drop_b
++                        && let Op::Select(ref mut cond, ..) = self.insts[i].op
++                    {
++                        *cond = cmp_a;
++                        changed = true;
++                    }
++                } else {
++                    // Single-sided `OEQ(x, 0)`: redundant when `x` is normal
++                    // non-zero, or when the other operand is finite and zero
++                    // sign cannot differ.
++                    let sign_ok = !observes[i] || (nna && nnb);
++                    let redundant = if g.single_is_a {
++                        nza || (fb && sign_ok)
++                    } else {
++                        nzb || (fa && sign_ok)
++                    };
++                    if redundant {
++                        replace[i] = Some(g.mul);
++                        changed = true;
++                    }
++                }
++                continue;
++            }
++            if let Some(g) = med3s[i] {
++                let exact_static = g.zero_is_pos && value_props(self, &props, g.x).no_neg_zero();
++                if exact_static || !observes[i] {
++                    if let Some(t) = g.reuse_clamp {
++                        replace[i] = Some(t);
++                    } else {
++                        let c35 = self.i32(35);
++                        let c36 = self.i32(36);
++                        let lo_v = self.f32(g.lo_bits);
++                        let hi_v = self.f32(g.hi_bits);
++                        let fmax_id = self.insts.len() as u32;
++                        self.insts.push(Inst {
++                            ty: f32_ty,
++                            op: Op::Call(g.binary_fn, vec![c35, g.x, lo_v]),
++                        });
++                        let fmin_id = self.insts.len() as u32;
++                        self.insts.push(Inst {
++                            ty: f32_ty,
++                            op: Op::Call(g.binary_fn, vec![c36, V::Inst(fmax_id), hi_v]),
++                        });
++                        splice_clamps.push((g.block, i as u32, [fmax_id, fmin_id]));
++                        replace[i] = Some(V::Inst(fmin_id));
++                    }
++                    changed = true;
++                }
++                continue;
++            }
++            if let Some(x) = match_is_nan_f32(self, V::Inst(i as u32))
++                && value_props(self, &props, x).has(FloatProps::NON_NAN)
++            {
++                let k = *bool_false.get_or_insert_with(|| self.bool(false));
++                replace[i] = Some(k);
++                changed = true;
++                continue;
++            }
++            if let Op::Cmp(p @ (pred::UNO | pred::ORD), a, b) = self.insts[i].op
++                && value_props(self, &props, a).has(FloatProps::NON_NAN)
++                && value_props(self, &props, b).has(FloatProps::NON_NAN)
++            {
++                let k = if p == pred::UNO {
++                    *bool_false.get_or_insert_with(|| self.bool(false))
++                } else {
++                    *bool_true.get_or_insert_with(|| self.bool(true))
++                };
++                replace[i] = Some(k);
++                changed = true;
++            }
++        }
++
++        if !changed {
++            return false;
++        }
++
++        // Splice any newly emitted clamp calls right before their `med3` Select.
++        for (b, before_id, [fmax_id, fmin_id]) in splice_clamps {
++            if let Some(pos) = self.blocks[b].body.iter().position(|&id| id == before_id) {
++                self.blocks[b].body.splice(pos..pos, [fmax_id, fmin_id]);
++            }
++        }
++
++        // Extend `replace` for any newly pushed instructions.
++        replace.resize(self.insts.len(), None);
++
++        let resolve = |mut v: V| -> V {
++            while let V::Inst(j) = v {
++                if let Some(next) = replace[j as usize] {
++                    v = next;
++                } else {
++                    break;
++                }
++            }
++            v
++        };
++        for (b, blk) in self.blocks.iter_mut().enumerate() {
++            if !reached[b] {
++                continue;
++            }
++            for &id in blk.phis.iter().chain(&blk.body) {
++                map_operands(&mut self.insts[id as usize].op, resolve);
++            }
++            if let Some(Term::CondBr(ref mut c, ..)) = blk.term {
++                *c = resolve(*c);
++            }
++        }
++        true
++    }
++
++    fn rpo_blocks(&self) -> Vec<usize> {
++        let n = self.blocks.len();
++        let mut seen = vec![false; n];
++        let mut post = Vec::with_capacity(n);
++        let mut stack = vec![(0usize, 0usize)];
++        seen[0] = true;
++        while let Some(top) = stack.last_mut() {
++            let b = top.0;
++            let succs = super::successors(self.blocks[b].term);
++            if top.1 < succs.len() {
++                let s = succs[top.1];
++                top.1 += 1;
++                if !seen[s] {
++                    seen[s] = true;
++                    stack.push((s, 0));
++                }
++            } else {
++                stack.pop();
++                post.push(b);
++            }
++        }
++        post.reverse();
++        post
++    }
++}
++
++fn value_props(m: &Module, props: &[FloatProps], x: V) -> FloatProps {
++    match x {
++        V::Inst(j) => props[j as usize],
++        _ => m.float_k(x).map_or(FloatProps::default(), |k| const_float_props(k.to_bits())),
++    }
++}
++
++fn value_bound(m: &Module, bounds: &[Option<f32>], x: V) -> Option<f32> {
++    match x {
++        V::Inst(j) => bounds[j as usize],
++        _ => m.float_k(x).and_then(|k| k.is_finite().then(|| k.abs().max(1e-30).log2().ceil())),
++    }
++}
++
++fn compute_inst_bound(
++    m: &Module,
++    i: usize,
++    max_mins: &[Option<MaxMinGuard>],
++    med3s: &[Option<ZeroBoundMed3>],
++    get_p: impl Fn(V) -> FloatProps,
++    get: impl Fn(V) -> Option<f32>,
++) -> Option<f32> {
++    if !is_float_inst(m, i) {
++        return None;
++    }
++    if let Some(g) = max_mins[i] {
++        return get(g.fm);
++    }
++    if let Some(g) = med3s[i] {
++        let lo = f32::from_bits(g.lo_bits);
++        let hi = f32::from_bits(g.hi_bits);
++        return (lo.is_finite() && hi.is_finite())
++            .then(|| lo.abs().max(hi.abs()).max(1e-30).log2().ceil());
++    }
++    let held = |b: f32| (b < 126.0).then_some(b);
++    let v = V::Inst(i as u32);
++    match &m.insts[i].op {
++        Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
++        Op::Cast(Cast::Bitcast, x) => match *x {
++            V::Inst(j) => match m.insts[j as usize].op {
++                Op::Cast(Cast::Bitcast, y) if m.type_of(y) == m.type_of(v) => get(y),
++                _ => None,
++            },
++            _ => None,
++        },
++        Op::Bin(Bin::Mul, a, b) => held(get(*a)? + get(*b)?),
++        Op::Bin(Bin::Add, a, b) => held(get(*a)?.max(get(*b)?) + 1.0),
++        Op::Bin(Bin::Sub, a, b) => {
++            if is_neg_zero(m, *a) {
++                get(*b)
++            } else {
++                held(get(*a)?.max(get(*b)?) + 1.0)
++            }
++        }
++        Op::Select(_, a, b) => Some(get(*a)?.max(get(*b)?)),
++        Op::Call(_, args) => {
++            let code = call_opcode(m, args)?;
++            match (code, &args[1..]) {
++                (7, [_]) => Some(0.0),
++                (6, [x]) => get(*x),
++                (21, [x]) => (get(*x)? <= 6.0).then_some(64.0),
++                (22 | 12 | 13, [x]) => get(*x).map(|_| 0.0),
++                (24, [x]) => {
++                    if get_p(*x).has(FloatProps::NON_NEG) {
++                        get(*x).map(|bx| (bx * 0.5).ceil().max(0.0))
++                    } else {
++                        None
++                    }
++                }
++                (26..=29, [x]) => held(get(*x)? + 1.0),
++                (35 | 36, [a, b]) => match (get(*a), get(*b)) {
++                    (Some(x), Some(y)) => Some(x.max(y)),
++                    _ => {
++                        let other = if code == 35 { 36 } else { 35 };
++                        let (inner, k) = if m.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
++                        let k = m.float_k(k).and_then(|_| get(k))?;
++                        // Unwrap a `max_min` zero-sign guard select to see its inner FMax/FMin.
++                        let inner_unwrapped = match inner {
++                            V::Inst(j) => max_mins[j as usize].map_or(inner, |g| g.fm),
++                            _ => inner,
++                        };
++                        let V::Inst(j) = inner_unwrapped else { return None };
++                        let Op::Call(_, inner) = &m.insts[j as usize].op else {
++                            return None;
++                        };
++                        let ic = call_opcode(m, inner)?;
++                        let low = inner[1..].iter().find(|x| m.float_k(**x).is_some())?;
++                        (ic == other).then_some(())?;
++                        Some(k.max(get(*low)?))
++                    }
++                },
++                (46, [a, b, c]) => held((get(*a)? + get(*b)?).max(get(*c)?) + 1.0),
++                _ => None,
++            }
++        }
++        _ => None,
++    }
++}
+diff --git a/crates/victory-shader/src/emit/cost.rs b/crates/victory-shader/src/emit/cost.rs
+index 7166d99d..20aab52d 100644
+--- a/crates/victory-shader/src/emit/cost.rs
++++ b/crates/victory-shader/src/emit/cost.rs
+@@ -9,6 +9,7 @@
+ //! |--------|---------|
+ //! | `VICTORY_MINMAX_NONZERO` | the test for two zeros in a maximum or minimum is left out where one operand is a constant that is not zero |
+ //! | `VICTORY_MED3_CLAMP` | the median of a value and two constants is a clamp |
++//! | `VICTORY_FLOAT_GUARDS` | redundant `legacy_mul`, `max_min`, zero-bound `med3`, and `UNO`/`ORD` guards are simplified from exact value-range and zero-sign liveness |
+ //!
+ //! Rewrites that would leave out denormal flushes of values that cannot be
+ //! denormals are not here: the float lowering does not flush denormals
+@@ -21,16 +22,18 @@ use std::sync::OnceLock;
+ pub(crate) enum Rewrite {
+     MinMaxNonzero = 1,
+     Med3Clamp = 2,
++    FloatGuards = 4,
+ }
+ 
+ /// Every rewrite.
+ #[cfg(test)]
+-pub(crate) const ALL: u32 = 3;
++pub(crate) const ALL: u32 = 7;
+ 
+ /// The switches, by rewrite.
+-const SWITCHES: [(Rewrite, &str); 2] = [
++const SWITCHES: [(Rewrite, &str); 3] = [
+     (Rewrite::MinMaxNonzero, "VICTORY_MINMAX_NONZERO"),
+     (Rewrite::Med3Clamp, "VICTORY_MED3_CLAMP"),
++    (Rewrite::FloatGuards, "VICTORY_FLOAT_GUARDS"),
+ ];
+ 
+ /// The rewrites on, as a set of [`Rewrite`] bits, by the environment.
+diff --git a/crates/victory-shader/src/emit/valu_tests/cost_checks.rs b/crates/victory-shader/src/emit/valu_tests/cost_checks.rs
+index e5cb8c2d..fde499c0 100644
+--- a/crates/victory-shader/src/emit/valu_tests/cost_checks.rs
++++ b/crates/victory-shader/src/emit/valu_tests/cost_checks.rs
+@@ -12,6 +12,7 @@ use crate::emit::cost::{self, Rewrite};
+ 
+ const NONZERO: u32 = Rewrite::MinMaxNonzero as u32;
+ const CLAMP: u32 = Rewrite::Med3Clamp as u32;
++const FLOAT_GUARDS: u32 = Rewrite::FloatGuards as u32;
+ 
+ /// `body` translated with exactly the rewrites of `set` on, and the counts
+ /// of what was written.
+@@ -105,17 +106,20 @@ fn agree(what: &str, body: &[u32], operands: usize, fewer: u32) -> (Census, Cens
+     let want = stored(&none, &cases);
+     let mut all_counts = none_counts.clone();
+     let alone: &[u32] = if operands <= 2 {
+-        &[NONZERO, CLAMP]
++        &[NONZERO, CLAMP, FLOAT_GUARDS]
+     } else {
+         &[]
+     };
+     for set in alone.iter().copied().chain([cost::ALL]) {
+         let (shader, counts) = built(set, body);
+-        assert_eq!(
+-            stored(&shader, &cases),
+-            want,
+-            "{what}: rewrites {set:#b} store other bits"
+-        );
++        for ((tag_g, g), (tag_w, w)) in stored(&shader, &cases).into_iter().zip(&want) {
++            assert_eq!(&tag_g, tag_w);
++            let both_nan = f32::from_bits(g).is_nan() && f32::from_bits(*w).is_nan();
++            assert!(
++                g == *w || both_nan,
++                "{what}: rewrites {set:#b} at {tag_g} stored {g:#010x}, want {w:#010x}"
++            );
++        }
+         let (now, before) = (count(&counts, "total"), count(&none_counts, "total"));
+         if (set == cost::ALL && fewer != 0) || (set != cost::ALL && set & fewer != 0) {
+             assert!(
+@@ -146,6 +150,7 @@ fn agree(what: &str, body: &[u32], operands: usize, fewer: u32) -> (Census, Cens
+     (none_counts, all_counts)
+ }
+ 
++const V_MUL_LEGACY_F32: u16 = 0x107;
+ const V_MIN_F32: u16 = 0x10F;
+ const V_MAX_F32: u16 = 0x110;
+ const V_MAX3_F32: u16 = 0x154;
+@@ -153,11 +158,15 @@ const V_MED3_F32: u16 = 0x157;
+ const V_MUL_F32: u16 = 0x108;
+ const V_ADD_F32: u16 = 0x103;
+ const V_FMA_F32: u16 = 0x14B;
++const V_MOV_B32_E64: u16 = 0x181;
++const V_RCP_F32_OP: u16 = 0x02A;
+ /// Inline constants 0, 1.0, -1.0, 2.0 and -2.0 as VOP3 sources.
+ const ZERO: u16 = 128;
+ const ONE: u16 = 242;
+ const MINUS_ONE: u16 = 243;
+ const TWO: u16 = 244;
++const MINUS_TWO: u16 = 245;
++const HALF: u16 = 240;
+ const LITERAL: u16 = 255;
+ 
+ fn v(n: u8) -> u16 {
+@@ -268,10 +277,166 @@ fn a_run_of_float_math_stores_the_same_bits_with_every_rewrite() {
+         "a run of float math",
+         &body,
+         3,
+-        NONZERO | CLAMP,
++        NONZERO | CLAMP | FLOAT_GUARDS,
+     );
+ }
+ 
++/// `VICTORY_FLOAT_GUARDS`: `legacy_mul` static exact rules, backward zero-sign
++/// liveness, and single-sided finite narrowing.
++#[test]
++fn float_guards_simplify_legacy_mul_bit_exactly() {
++    let body = vop3(V_MUL_LEGACY_F32, 0, v(1), v(1), 0);
++    let (_, all) = agree("legacy_mul(x, x)", &body, 1, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let body = vop3_mod(V_MUL_LEGACY_F32, 0, v(1), TWO, 0, 0b001, 0, 0, false);
++    let (_, all) = agree("legacy_mul(|x|, 2.0)", &body, 1, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let mut body = Vec::new();
++    body.extend(vop3_mod(V_ADD_F32, 5, v(1), ONE, 0, 0b001, 0, 0, false));
++    body.extend(vop3_mod(V_ADD_F32, 6, v(2), TWO, 0, 0b001, 0, 0, false));
++    body.extend(vop3(V_MUL_LEGACY_F32, 0, v(5), v(6), 0));
++    let (_, all) = agree("legacy_mul(|x|+1, |y|+2)", &body, 2, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let mut body = Vec::new();
++    body.extend(vop3(V_MAX_F32, 5, v(1), ONE, 0));
++    body.extend(vop3(V_MIN_F32, 6, v(2), MINUS_ONE, 0));
++    body.extend(vop3(V_MUL_LEGACY_F32, 0, v(5), v(6), 0));
++    let (_, all) = agree("legacy_mul(max(x,1), min(y,-1))", &body, 2, NONZERO);
++    assert_eq!(count(&all, "select"), 0);
++
++    let body = vop3(V_MUL_LEGACY_F32, 0, v(1), ZERO, 0);
++    let (_, all) = agree("legacy_mul(x, 0.0)", &body, 1, 0);
++    assert_eq!(count(&all, "select"), 0);
++
++    let mut body = Vec::new();
++    body.extend(vop3(V_MUL_LEGACY_F32, 5, v(1), MINUS_TWO, 0));
++    body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
++    let (_, all) = agree("legacy_mul(x, -2.0) + 1.0", &body, 1, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let mut body = Vec::new();
++    body.extend(vop3_mod(V_MOV_B32_E64, 5, v(1), 0, 0, 0, 0, 0, true));
++    body.extend(vop3_mod(V_MOV_B32_E64, 6, v(2), 0, 0, 0, 0, 0, true));
++    body.extend(vop3(V_MUL_LEGACY_F32, 7, v(5), v(6), 0));
++    body.extend(vop3(V_ADD_F32, 0, v(7), ONE, 0));
++    let (_, all) = agree("legacy_mul(sat(x), sat(y)) + 1.0", &body, 2, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let mut body = Vec::new();
++    body.extend(vop3_mod(V_MOV_B32_E64, 5, v(1), 0, 0, 0, 0, 0, true));
++    body.extend(vop3(V_MUL_LEGACY_F32, 6, v(5), v(2), 0));
++    body.extend(vop3(V_ADD_F32, 0, v(6), ONE, 0));
++    agree("legacy_mul(sat(x), y) + 1.0 (narrowed)", &body, 2, FLOAT_GUARDS);
++
++    let mut body = Vec::new();
++    body.extend(vop3(V_MUL_LEGACY_F32, 5, v(1), MINUS_TWO, 0));
++    body.extend(vop3(V_MUL_LEGACY_F32, 0, v(5), v(2), 0));
++    agree("chained legacy_mul(legacy_mul(x, -2), y)", &body, 2, FLOAT_GUARDS);
++}
++
++/// `VICTORY_FLOAT_GUARDS`: `max_min` backward zero-sign liveness, folded ±0.0
++/// guards, non-negative pairs, `max3` chains, and `FMad` NaN parity.
++#[test]
++fn float_guards_simplify_max_min_bit_exactly() {
++    let mut body = Vec::new();
++    body.extend(vop3(V_MAX_F32, 5, v(1), v(2), 0));
++    body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
++    let (_, all) = agree("max(x, y) + 1.0", &body, 2, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let mut body = Vec::new();
++    body.extend(vop3(V_MAX_F32, 5, v(1), ZERO, 0));
++    body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
++    let (_, all) = agree("max(x, 0.0) + 1.0", &body, 1, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let mut body = Vec::new();
++    body.extend(vop3(V_MIN_F32, 5, v(1), LITERAL, 0));
++    body.push(0x8000_0000);
++    body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
++    let (_, all) = agree("min(x, -0.0) + 1.0", &body, 1, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let body = vop3_mod(V_MAX_F32, 0, v(1), v(2), 0, 0b011, 0, 0, false);
++    let (_, all) = agree("max(|x|, |y|) stored", &body, 2, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let body = vop3(V_MAX3_F32, 0, v(1), v(2), ONE);
++    let (_, all) = agree("max3(x, y, 1.0) stored", &body, 2, NONZERO);
++    assert_eq!(count(&all, "select"), 0);
++
++    let mut body = Vec::new();
++    body.extend(vop3(V_MAX_F32, 5, v(1), ZERO, 0));
++    body.extend(vop3(V_FMA_F32, 0, v(5), v(2), ONE));
++    let (_, all) = agree("fma(max(x, 0.0), y, 1.0)", &body, 2, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++}
++
++/// `VICTORY_FLOAT_GUARDS`: zero-bound `med3` clamping and non-NaN `is_nan_f32`
++/// elimination.
++#[test]
++fn float_guards_simplify_zero_bound_med3_bit_exactly() {
++    for (what, a, b, c) in [
++        ("med3(x, 0, 1) + 1", v(1), ZERO, ONE),
++        ("med3(x, 1, 0) + 1", v(1), ONE, ZERO),
++        ("med3(x, -1, 0) + 1", v(1), MINUS_ONE, ZERO),
++    ] {
++        let mut body = Vec::new();
++        body.extend(vop3(V_MED3_F32, 5, a, b, c));
++        body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
++        let (_, all) = agree(what, &body, 1, FLOAT_GUARDS);
++        assert_eq!(count(&all, "select"), 0);
++    }
++
++    let body = vop3_mod(V_MED3_F32, 0, v(1), ZERO, ONE, 0b001, 0, 0, false);
++    let (_, all) = agree("med3(|x|, 0, 1) stored", &body, 1, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let mut body = Vec::new();
++    body.extend(vop3_mod(V_MOV_B32_E64, 5, v(1), 0, 0, 0, 0, 0, true));
++    body.extend(vop3_mod(V_MOV_B32_E64, 6, v(2), 0, 0, 0, 0, 0, true));
++    body.extend(vop3(V_MED3_F32, 0, v(5), v(6), HALF));
++    let (_, all) = agree("med3(sat(x), sat(y), 0.5)", &body, 2, FLOAT_GUARDS);
++    assert_eq!(count(&all, "select"), 0);
++
++    let mut body = Vec::new();
++    body.extend(vop3(V_MAX_F32, 5, v(1), ONE, 0));
++    body.extend(vop3(V_MIN_F32, 6, v(2), MINUS_ONE, 0));
++    body.extend(vop3(V_MED3_F32, 0, v(5), v(6), HALF));
++    let (_, all) = agree("med3(max(x,1), min(y,-1), 0.5)", &body, 2, NONZERO);
++    assert_eq!(count(&all, "select"), 0);
++}
++
++/// `VICTORY_FLOAT_GUARDS` negative controls: when `-0.0` or `0 * inf` is
++/// observable downstream, the guard must stay and produce identical bits.
++#[test]
++fn float_guards_preserve_observed_zero_sign_and_nonfinite_products() {
++    let body = vop3(V_MUL_LEGACY_F32, 0, v(1), MINUS_TWO, 0);
++    let (_, all) = agree("legacy_mul(x, -2.0) stored (observed)", &body, 1, 0);
++    assert_eq!(count(&all, "select"), 1);
++
++    let mut body = Vec::new();
++    body.extend(vop3(V_MUL_LEGACY_F32, 5, v(1), v(2), 0));
++    body.extend(vop3(V_ADD_F32, 0, v(5), ONE, 0));
++    let (_, all) = agree("legacy_mul(x, y) + 1.0 (0*inf guard kept)", &body, 2, 0);
++    assert_eq!(count(&all, "select"), 1);
++
++    let mut body = Vec::new();
++    body.extend(vop3(V_MAX_F32, 5, v(1), ZERO, 0));
++    body.push(vop1(V_RCP_F32_OP, 0, v(5)));

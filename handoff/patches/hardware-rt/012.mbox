@@ -1,0 +1,551 @@
+From 7d528d6402e033e783ee79a473bfdddb8b95cfa2 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:48:56 +0300
+Subject: [PATCH] Guard native direct and indirect dispatches with the live
+ proof
+
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index b30511c8..d36832dd 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4720,6 +4720,23 @@ impl State {
+         });
+     }
+ 
++    fn native_draw_gate(
++        &self, p: &HostPipeline, groups: [u32; 3],
++    ) -> Option<(&'static crate::pipeline::host::RayQueryPair, std::sync::Arc<crate::dxr::native_scene::DrawGate>)> {
++        if !crate::dxr::native_scene::draw_gate_enabled() {
++            return None;
++        }
++        let stage = p.stages.first()?;
++        if stage.shader.hash != "f22a76fcb967ee59" {
++            return None;
++        }
++        let &Root::Table(table) = self.roots_ref(true).get(1)? else { return None };
++        let view = table.checked_add(48 * 4)?;
++        let pair = HostPipeline::prepare_ray_query(&stage.shader)?;
++        let gate = crate::dxr::native_scene::capture_draw_scene(view, groups)?;
++        Some((pair, gate))
++    }
++
+     /// Runs a dispatch on the host.
+     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+         // It may write the arguments a window holds clamped.
+@@ -4765,17 +4782,7 @@ impl State {
+             .flatten();
+         let threads = [x, y, z];
+         let groups = size.map_or(threads, |size| dispatch_groups(threads, size));
+-        let native = if crate::dxr::native_scene::draw_gate_enabled()
+-            && let Some(stage) = p.stages.first()
+-            && stage.shader.hash == "f22a76fcb967ee59"
+-            && let Some(&Root::Table(table)) = self.roots_ref(true).get(1)
+-            && let Some(view) = table.checked_add(48 * 4)
+-            && let Some(pair) = HostPipeline::prepare_ray_query(&stage.shader)
+-        {
+-            crate::dxr::native_scene::capture_draw_scene(list, view, groups).map(|gate| (pair, gate))
+-        } else {
+-            None
+-        };
++        let native = self.native_draw_gate(p, groups);
+         let (p, native) = match native {
+             Some((pair, gate)) if self.bind(list, &pair.original, true) =>
+                 (&pair.original, Some((pair, gate))),
+@@ -6773,6 +6780,13 @@ impl State {
+                 (bounded, 0, step, true)
+             }
+         };
++        // The native trial takes its dimensions from the same clamped GPU
++        // record. Keep count-driven and batched runs on their existing route.
++        let mut native = if kind == DISPATCH && max == 1 && count.is_none() {
++            self.native_draw_gate(p, [1; 3])
++        } else {
++            None
++        };
+         // Joined to the run before it, or weighed for the frame line
+         // (`crate::indirect::merge`).
+         use crate::indirect::merge;
+@@ -6782,7 +6796,9 @@ impl State {
+             kind,
+             pipeline: p.pso.as_raw() as usize,
+             single: max == 1 && count.is_none(),
+-            alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
++            alone: native.is_some()
++                || crate::pipeline::is_builder(self.pipeline as This)
++                || kind == MESH && mesh_test() == 2,
+             clamped,
+             epoch: list.epoch(),
+             buffer: bounded.as_raw() as usize,
+@@ -6830,7 +6846,14 @@ impl State {
+                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+                 MESH => self.prepare_for(list, false, true),
+                 DISPATCH => {
+-                    let bound = self.bind(list, p, true);
++                    let bound = if let Some((pair, _)) = native.as_ref()
++                        && self.bind(list, &pair.original, true)
++                    {
++                        true
++                    } else {
++                        native = None;
++                        self.bind(list, p, true)
++                    };
+                     if bound {
+                         note_defrag(p, None);
+                     }
+@@ -6849,7 +6872,12 @@ impl State {
+                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
+             });
+             let epoch = list.epoch();
+-            if joining && call.single && !call.alone {
++            if let Some((pair, gate)) = native {
++                list.keep(&pair.native);
++                list.keep(&pair.signature);
++                gate.record_indirect(list, pair, signature, &bounded, at);
++                gate.register(list);
++            } else if joining && call.single && !call.alone {
+                 // Held back for the next ones to join.
+                 *list.indirect_run() = Some((
+                     merge::Run::of(&call, epoch),
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 3217be93..23ee1e14 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -172,7 +172,6 @@ struct QueuedScene {
+     tlas: ID3D12Resource,
+     proof: ID3D12Resource,
+     model: (u64, ID3D12Resource, bool),
+-    producer_list: usize,
+ }
+ 
+ /// Holds the native scene and the models it references until the host
+@@ -182,6 +181,7 @@ pub(crate) struct DrawGate {
+     guest: u64,
+     scene: Arc<QueuedScene>,
+     buffer: ID3D12Resource,
++    choice: ID3D12Resource,
+     groups: [u32; 3],
+     selected: std::sync::atomic::AtomicBool,
+ }
+@@ -208,7 +208,7 @@ impl DrawGate {
+             let scene = if enable { self.scene.tlas.GetGPUVirtualAddress() } else { 0 };
+             let selected = u32::from(scene != 0);
+             let [x, y, z] = self.groups;
+-            let words = [0, 0, scene as u32, (scene >> 32) as u32, x, y, z, 0];
++            let words = [selected, 0, scene as u32, (scene >> 32) as u32, x, y, z, 0];
+             let ops = std::array::from_fn::<_, 8, _>(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                 Dest: at + 4 * i as u64,
+                 Value: words[i],
+@@ -216,23 +216,55 @@ impl DrawGate {
+             let common = D3D12_RESOURCE_STATE_COMMON;
+             let copy = D3D12_RESOURCE_STATE_COPY_DEST;
+             let predicate = D3D12_RESOURCE_STATE_PREDICATION;
+-            list.ResourceBarrier(&[transition(&self.buffer, common, copy)]);
+-            if selected != 0 {
+-                // The earlier list produced the availability word from
+-                // the original instance array. Copy it in queue order.
+-                let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+-                list.ResourceBarrier(&[transition(&self.scene.proof, common, source)]);
+-                list.WriteBufferImmediate(6, ops[2..].as_ptr(), None);
+-                list.CopyBufferRegion(&self.buffer, 0, &self.scene.proof, SINGLE_PROOF, 8);
+-                list.ResourceBarrier(&[transition(&self.scene.proof, source, common)]);
+-            } else {
+-                list.WriteBufferImmediate(ops.len() as u32, ops.as_ptr(), None);
+-            }
+-            list.ResourceBarrier(&[transition(&self.buffer, copy, predicate)]);
++            list.ResourceBarrier(&[
++                transition(&self.buffer, common, copy), transition(&self.choice, common, copy),
++            ]);
++            let choice = self.choice.GetGPUVirtualAddress();
++            let zero = [
++                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: choice, Value: 0 },
++                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: choice + 4, Value: 0 },
++            ];
++            list.WriteBufferImmediate(ops.len() as u32, ops.as_ptr(), None);
++            list.WriteBufferImmediate(zero.len() as u32, zero.as_ptr(), None);
++            list.ResourceBarrier(&[
++                transition(&self.buffer, copy, predicate), transition(&self.choice, copy, predicate),
++            ]);
+         }
+     }
+ 
+     pub(crate) fn record_dispatch(&self, list: &HostList, pair: &crate::pipeline::host::RayQueryPair) {
++        self.record_choice(list, pair, |commands| {
++            let [x, y, z] = self.groups;
++            // SAFETY: all root inputs of the original PSO are bound.
++            unsafe { commands.Dispatch(x, y, z) };
++        });
++    }
++
++    pub(crate) fn record_indirect(
++        &self, list: &HostList, pair: &crate::pipeline::host::RayQueryPair,
++        signature: &ID3D12CommandSignature, bounded: &ID3D12Resource, at: u64,
++    ) {
++        let commands = &list.list;
++        let indirect = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
++        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
++        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
++        // SAFETY: the clamp already wrote the one bound dispatch record.
++        // Both paths use its exact 12 dimension bytes.
++        unsafe {
++            commands.ResourceBarrier(&[transition(bounded, indirect, src), transition(&self.buffer, indirect, dst)]);
++            commands.CopyBufferRegion(&self.buffer, 16, bounded, at, 12);
++            commands.ResourceBarrier(&[transition(bounded, src, indirect), transition(&self.buffer, dst, indirect)]);
++        }
++        self.record_choice(list, pair, |commands| {
++            // SAFETY: the existing stock signature accepts the clamped record.
++            unsafe { commands.ExecuteIndirect(signature, 1, bounded, at, None, 0) };
++        });
++    }
++
++    fn record_choice(
++        &self, list: &HostList, pair: &crate::pipeline::host::RayQueryPair,
++        original: impl FnOnce(&ID3D12GraphicsCommandList),
++    ) {
+         let commands = &list.list;
+         static GATES: AtomicU32 = AtomicU32::new(0);
+         let n = GATES.fetch_add(1, Relaxed) + 1;
+@@ -241,23 +273,35 @@ impl DrawGate {
+         // this list. Both PSOs use the already bound shared root signature.
+         // The indirect signature sets the scene descriptor before dispatch.
+         unsafe {
+-            commands.SetPipelineState(&pair.native);
++            let predicate = D3D12_RESOURCE_STATE_PREDICATION;
++            let common = D3D12_RESOURCE_STATE_COMMON;
++            let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
++            let dst = D3D12_RESOURCE_STATE_COPY_DEST;
++            // CPU queue-order proof in buffer[0]. GPU shape proof is
++            // copied here after its producer, even within this same list.
++            commands.ResourceBarrier(&[
++                transition(&self.choice, predicate, dst), transition(&self.scene.proof, common, src),
++            ]);
+             commands.SetPredication(&self.buffer, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
++            commands.CopyBufferRegion(&self.choice, 0, &self.scene.proof, SINGLE_PROOF, 8);
++            commands.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
++            commands.ResourceBarrier(&[
++                transition(&self.choice, dst, predicate), transition(&self.scene.proof, src, common),
++            ]);
++            commands.SetPipelineState(&pair.native);
++            commands.SetPredication(&self.choice, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+             commands.ExecuteIndirect(&pair.signature, 1, &self.buffer, 8, None, 0);
+             commands.SetPipelineState(&pair.original.pso);
+-            commands.SetPredication(&self.buffer, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+-            let [x, y, z] = self.groups;
+-            commands.Dispatch(x, y, z);
++            commands.SetPredication(&self.choice, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
++            original(commands);
+             commands.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+-            let predicate = D3D12_RESOURCE_STATE_PREDICATION;
+-            let common = D3D12_RESOURCE_STATE_COMMON;
++            commands.ResourceBarrier(&[transition(&self.buffer, predicate, common)]);
+             if let Some(back) = &observation {
+-                let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+-                commands.ResourceBarrier(&[transition(&self.buffer, predicate, copy)]);
+-                commands.CopyBufferRegion(back.resource(), 0, &self.buffer, 0, 16);
+-                commands.ResourceBarrier(&[transition(&self.buffer, copy, common)]);
++                commands.ResourceBarrier(&[transition(&self.choice, predicate, src)]);
++                commands.CopyBufferRegion(back.resource(), 0, &self.choice, 0, 16);
++                commands.ResourceBarrier(&[transition(&self.choice, src, common)]);
+             } else {
+-                commands.ResourceBarrier(&[transition(&self.buffer, predicate, common)]);
++                commands.ResourceBarrier(&[transition(&self.choice, predicate, common)]);
+             }
+         }
+         if let Some(back) = observation {
+@@ -293,23 +337,16 @@ pub(crate) fn draw_gate_enabled() -> bool {
+         && enabled() && crate::host::supports_native_draw_gate())
+ }
+ 
+-pub(crate) fn capture_draw_scene(list: &HostList, view: u64, groups: [u32; 3]) -> Option<Arc<DrawGate>> {
++pub(crate) fn capture_draw_scene(view: u64, groups: [u32; 3]) -> Option<Arc<DrawGate>> {
+     if groups.contains(&0) {
+         return None;
+     }
+     let guest = scene_descriptor(view)?;
+     let scene = ledger().recorded_single.get(&guest)?.clone();
+-    if scene.producer_list == std::ptr::from_ref(list) as usize {
+-        // A prelude cannot read a result of this recording, which has not run.
+-        static SAME_LIST: AtomicU32 = AtomicU32::new(0);
+-        let n = SAME_LIST.fetch_add(1, Relaxed) + 1;
+-        if n.is_power_of_two() {
+-            tracing::info!(n, "single-scene hardware producer shares consumer list");
+-        }
+-        return None;
+-    }
+-    let buffer = host()?.uav_buffer(32)?;
+-    Some(Arc::new(DrawGate { view, guest, scene, buffer, groups, selected: false.into() }))
++    let host = host()?;
++    let buffer = host.uav_buffer(32)?;
++    let choice = host.uav_buffer(16)?;
++    Some(Arc::new(DrawGate { view, guest, scene, buffer, choice, groups, selected: false.into() }))
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -958,7 +995,7 @@ fn record_live_single(
+     list.keep(&instances);
+     list.keep(&tlas.scratch);
+     let scene = Arc::new(QueuedScene {
+-        tlas: tlas.structure, proof, model, producer_list: std::ptr::from_ref(list) as usize,
++        tlas: tlas.structure, proof, model,
+     });
+     // This map can lead or lag queue order. Every use must compare the
+     // recorded scene with the generation committed by the producer step.
+From 8fdf591aa45054f168aa8bd8237c7bf64b8d284a Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:55:26 +0300
+Subject: [PATCH] Retain native scene choices through pending direct-queue
+ submissions
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 23ee1e14..dee8b418 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -198,8 +198,8 @@ impl DrawGate {
+         })
+     }
+ 
+-    pub(crate) fn record_prelude(&self, list: &ID3D12GraphicsCommandList2) {
+-        let enable = self.selected.load(Acquire);
++    pub(crate) fn record_prelude(&self, list: &ID3D12GraphicsCommandList2, single: bool) {
++        let enable = single && self.selected.load(Acquire);
+         // SAFETY: the resources are owned by this gate through the last
+         // execution of its consumer. The fixed index and size were checked
+         // when the command signature and buffer were allocated.
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 7eb8cff4..7c342ac1 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -20,10 +20,11 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
+ use windows::Win32::UI::WindowsAndMessaging::*;
+ use windows::core::{Interface, PCWSTR, w};
+ 
+-/// The trial uses the synchronous direct queue, which records one prelude
+-/// in front of each closed list and waits before that list can be replayed.
++/// Both submission paths put this prelude directly before its consumer.
++/// Detached recordings, including their native scene leases, are kept
++/// until their last direct-queue fence.
+ pub(crate) fn supports_native_draw_gate() -> bool {
+-    if late() || two_queues::on() {
++    if two_queues::on() {
+         return false;
+     }
+     static SUPPORTED: OnceLock<bool> = OnceLock::new();
+@@ -9239,7 +9240,7 @@ impl Host {
+             firsts.push(lists.len());
+             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
+             let uploads = list.prelude_uploads(&mut batch);
+-            if let Some(prelude) = list.prelude(&uploads, this_submission) {
++            if let Some(prelude) = list.prelude(&uploads, this_submission, runs) {
+                 lists.push(Some(prelude));
+             }
+             lists.push(list.list.cast().ok());
+@@ -10703,7 +10704,9 @@ impl HostList {
+     /// `crate::texture::prelude_uploads`) are copied into their host copies
+     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
+     /// 5d6bd84).
+-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], submission: u64) -> Option<ID3D12CommandList> {
++    fn prelude(
++        &self, uploads: &[(crate::texture::PreludeUpload, bool)], submission: u64, runs: &[&HostList],
++    ) -> Option<ID3D12CommandList> {
+         const COPY_DEST: u32 = 0x400;
+         const COPY_SOURCE: u32 = 0x800;
+         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+@@ -10858,8 +10861,12 @@ impl HostList {
+                 }
+                 if !bvh_gates.is_empty() {
+                     let list2: ID3D12GraphicsCommandList2 = list.cast()?;
++                    // A title can name one recording more than once.
++                    // Its cached prelude is built again before execution,
++                    // so no single native scene selection can cover both uses.
++                    let single = runs.iter().filter(|&&other| std::ptr::eq(other, self)).take(2).count() == 1;
+                     for gate in &bvh_gates {
+-                        gate.record_prelude(&list2);
++                        gate.record_prelude(&list2, single);
+                     }
+                 }
+                 list.Close()
+From 1f317e1269ff592a8443de38830aac0cd1888677 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:08:39 +0300
+Subject: [PATCH] Resolve the latest submitted native scene for a guarded
+ traversal
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index dee8b418..5bb74de0 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -172,6 +172,7 @@ struct QueuedScene {
+     tlas: ID3D12Resource,
+     proof: ID3D12Resource,
+     model: (u64, ID3D12Resource, bool),
++    producer: usize,
+ }
+ 
+ /// Holds the native scene and the models it references until the host
+@@ -183,32 +184,36 @@ pub(crate) struct DrawGate {
+     buffer: ID3D12Resource,
+     choice: ID3D12Resource,
+     groups: [u32; 3],
+-    selected: std::sync::atomic::AtomicBool,
++    selected: Mutex<Option<Arc<QueuedScene>>>,
+ }
+ 
+ impl DrawGate {
+-    fn still_current(&self) -> bool {
++    fn current_scene(&self, consumer: usize) -> Option<Arc<QueuedScene>> {
+         if scene_descriptor(self.view) != Some(self.guest) {
+-            return false;
++            return None;
+         }
+         let state = ledger();
+-        state.submitted_single.ready(self.guest).is_some_and(|scene| {
+-            Arc::ptr_eq(scene, &self.scene)
+-                && state.bindings.still_current(std::slice::from_ref(&scene.model))
+-        })
++        let scene = state.submitted_single.ready(self.guest)?;
++        // A different scene built within this consumer list is too early
++        // for its prelude. The captured scene can be checked at the dispatch.
++        if !Arc::ptr_eq(scene, &self.scene) && scene.producer == consumer {
++            return None;
++        }
++        state.bindings.still_current(std::slice::from_ref(&scene.model)).then(|| scene.clone())
+     }
+ 
+     pub(crate) fn record_prelude(&self, list: &ID3D12GraphicsCommandList2, single: bool) {
+-        let enable = single && self.selected.load(Acquire);
++        let selected = self.selected.lock().unwrap_or_else(|e| e.into_inner());
++        let scene = single.then_some(selected.as_ref()).flatten();
++        let captured = scene.is_some_and(|scene| Arc::ptr_eq(scene, &self.scene));
+         // SAFETY: the resources are owned by this gate through the last
+         // execution of its consumer. The fixed index and size were checked
+         // when the command signature and buffer were allocated.
+         unsafe {
+             let at = self.buffer.GetGPUVirtualAddress();
+-            let scene = if enable { self.scene.tlas.GetGPUVirtualAddress() } else { 0 };
+-            let selected = u32::from(scene != 0);
++            let address = scene.map_or(0, |scene| scene.tlas.GetGPUVirtualAddress());
+             let [x, y, z] = self.groups;
+-            let words = [selected, 0, scene as u32, (scene >> 32) as u32, x, y, z, 0];
++            let words = [u32::from(captured && address != 0), 0, address as u32, (address >> 32) as u32, x, y, z, 0];
+             let ops = std::array::from_fn::<_, 8, _>(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                 Dest: at + 4 * i as u64,
+                 Value: words[i],
+@@ -225,7 +230,14 @@ impl DrawGate {
+                 D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: choice + 4, Value: 0 },
+             ];
+             list.WriteBufferImmediate(ops.len() as u32, ops.as_ptr(), None);
+-            list.WriteBufferImmediate(zero.len() as u32, zero.as_ptr(), None);
++            if let Some(late_scene) = scene.filter(|_| !captured && address != 0) {
++                let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
++                list.ResourceBarrier(&[transition(&late_scene.proof, common, source)]);
++                list.CopyBufferRegion(&self.choice, 0, &late_scene.proof, SINGLE_PROOF, 8);
++                list.ResourceBarrier(&[transition(&late_scene.proof, source, common)]);
++            } else {
++                list.WriteBufferImmediate(zero.len() as u32, zero.as_ptr(), None);
++            }
+             list.ResourceBarrier(&[
+                 transition(&self.buffer, copy, predicate), transition(&self.choice, copy, predicate),
+             ]);
+@@ -290,10 +302,14 @@ impl DrawGate {
+             ]);
+             commands.SetPipelineState(&pair.native);
+             commands.SetPredication(&self.choice, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
++            let native_time = crate::cardmeter::begin_named(commands, "native RT one-scene guarded pass");
+             commands.ExecuteIndirect(&pair.signature, 1, &self.buffer, 8, None, 0);
++            crate::cardmeter::end(commands, native_time);
+             commands.SetPipelineState(&pair.original.pso);
+             commands.SetPredication(&self.choice, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
++            let original_time = crate::cardmeter::begin_named(commands, "original RT one-scene guarded pass");
+             original(commands);
++            crate::cardmeter::end(commands, original_time);
+             commands.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+             commands.ResourceBarrier(&[transition(&self.buffer, predicate, common)]);
+             if let Some(back) = &observation {
+@@ -313,13 +329,20 @@ impl DrawGate {
+ 
+     pub(crate) fn register(self: Arc<Self>, list: &HostList) {
+         let gate = self.clone();
++        let consumer = list.list.as_raw() as usize;
+         list.defer_host(move || {
+-            let current = gate.still_current();
+-            gate.selected.store(current, Release);
+-            static LOGGED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+-            let total = LOGGED[usize::from(current)].fetch_add(1, Relaxed) + 1;
++            let scene = gate.current_scene(consumer);
++            let route = match &scene {
++                Some(scene) if Arc::ptr_eq(&gate.scene, scene) => 1,
++                Some(_) => 2,
++                None => 0,
++            };
++            *gate.selected.lock().unwrap_or_else(|e| e.into_inner()) = scene;
++            static LOGGED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
++            let total = LOGGED[route].fetch_add(1, Relaxed) + 1;
+             if total.is_power_of_two() {
+-                tracing::info!(current, total, "single-scene hardware dispatch queue choice");
++                tracing::info!(route = ["original", "captured", "late"][route], total,
++                    "single-scene hardware dispatch queue choice");
+             }
+         });
+         list.keep_bvh_draw_gate(self);
+@@ -346,7 +369,7 @@ pub(crate) fn capture_draw_scene(view: u64, groups: [u32; 3]) -> Option<Arc<Draw
+     let host = host()?;
+     let buffer = host.uav_buffer(32)?;
+     let choice = host.uav_buffer(16)?;
+-    Some(Arc::new(DrawGate { view, guest, scene, buffer, choice, groups, selected: false.into() }))
++    Some(Arc::new(DrawGate { view, guest, scene, buffer, choice, groups, selected: Mutex::new(None) }))
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -965,12 +988,16 @@ fn record_live_single(
+         ]);
+         commands.CopyBufferRegion(&proof, 0, &zero, 0, proof_bytes);
+         commands.ResourceBarrier(&[transition(&proof, dst, write)]);
++        let mark = crate::cardmeter::begin_named(&list.list, "native RT one-instance proof");
+         kernel.record_paged(&list.list, &heap.heap, &words, [
+             memory.directory, mapping.GetGPUVirtualAddress(), instances.GetGPUVirtualAddress(),
+             proof.GetGPUVirtualAddress(), requests.GetGPUVirtualAddress(),
+         ]);
++        crate::cardmeter::end(&list.list, mark);
+         commands.ResourceBarrier(&[transition(&instances, write, read)]);
++        let mark = crate::cardmeter::begin_named(&list.list, "native RT one-instance TLAS build");
+         let tlas = TopLevel::record(&device, &commands, instances.GetGPUVirtualAddress(), 1, 0);
++        crate::cardmeter::end(&list.list, mark);
+         commands.ResourceBarrier(&[
+             crate::indirect::uav_barrier(), transition(&proof, write, common),
+             transition(&instances, read, common), transition(&requests, write, common),
+@@ -995,7 +1022,7 @@ fn record_live_single(
+     list.keep(&instances);
+     list.keep(&tlas.scratch);
+     let scene = Arc::new(QueuedScene {
+-        tlas: tlas.structure, proof, model,
++        tlas: tlas.structure, proof, model, producer: list.list.as_raw() as usize,
+     });
+     // This map can lead or lag queue order. Every use must compare the
+     // recorded scene with the generation committed by the producer step.
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 2763dc3f..bd453684 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -471,6 +471,7 @@ pub(crate) struct RayQueryPair {
+     pub(crate) original: HostPipeline,
+     pub(crate) native: ID3D12PipelineState,
+     pub(crate) signature: ID3D12CommandSignature,
++    #[cfg(test)]
+     pub(crate) scene_param: u32,
+ }
+ 
+@@ -561,7 +562,11 @@ impl HostPipeline {
+                     .inspect_err(|error| tracing::info!(%error, "hardware ray query command signature unavailable"))
+                     .ok()?;
+                 tracing::info!(views = 1, scene_param, "hardware ray query pipeline prepared");
+-                Some(RayQueryPair { original, native, signature: signature?, scene_param })
++                Some(RayQueryPair {
++                    original, native, signature: signature?,
++                    #[cfg(test)]
++                    scene_param,
++                })
+             }));
+             match result {
+                 Ok(pipeline) => pipeline,

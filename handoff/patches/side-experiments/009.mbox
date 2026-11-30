@@ -1,0 +1,594 @@
+From ee2241b2259d015e26ea0462261540a2dbe7f997 Mon Sep 17 00:00:00 2001
+From: FIocker <4461558+FIocker@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:24:58 +0100
+Subject: [PATCH] Keep folded EXEC branches converged across scalar mask
+ restores
+
+Detect scalar writes that can reactivate lanes, including saved masks and whole-quad expansion. Cover the production folded path with a synthetic skip-and-restore shader.
+
+Co-Authored-By: Codex <contributor@users.noreply.github.com>
+(cherry picked from commit e89a50085b71e1c60da3397e0a4fe9ceea05f938)
+(cherry picked from commit 723050235ccea31e92ba4b42687ea777b417abd9)
+(cherry picked from commit d0856370ae021b35069e2899583a970d9bf9f941)
+(cherry picked from commit beb3b869c2068cb39d1c9627f42f70b0c05d5d49)
+
+diff --git a/crates/victory-shader/src/emit/folded_tests.rs b/crates/victory-shader/src/emit/folded_tests.rs
+index dc63d212..9bb2735c 100644
+--- a/crates/victory-shader/src/emit/folded_tests.rs
++++ b/crates/victory-shader/src/emit/folded_tests.rs
+@@ -1144,3 +1144,41 @@ fn emit_strict_prefers_exact_wave32_over_fold_and_defers_over_255_vgpr_fold() {
+         "program whose folded form exceeds 255 host regs should not eagerly fold ahead of local waves"
+     );
+ }
++
++/// An EXEC skip is taken by the console wave. A nonempty mask must reach
++/// its body, which restores EXEC before writing to all 64 lanes.
++fn restore_saved_exec_shader() -> HostShader {
++    let mut c = Code::default();
++    c.a.vop1("v_mov_b32", 2, int(100));
++    c.a.sop1("s_mov_b64", 12, sgpr(EXEC));
++    c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
++    c.branch("s_cbranch_execz", "skip");
++    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
++    c.a.vop1("v_mov_b32", 2, int(200));
++    c.label("skip");
++    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
++    c.vop2("v_lshlrev_b32", 5, int(2), 0);
++    c.store(2, 5, 0);
++
++    let program = native(&c.words(), 64, 0);
++    assert!(super::widens_exec(&program));
++    let container = crate::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
++    super::folded(&container, &program, false).expect("production folded lowering")
++}
++
++#[test]
++fn restore_saved_exec_lowers_with_wave_wide_control() {
++    let mut shader = restore_saved_exec_shader();
++    if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        validator.validate(&mut shader.dxil).expect("valid folded DXIL");
++    }
++}
++
++#[test]
++fn restore_saved_exec_reactivates_skipped_lanes() {
++    let shader = restore_saved_exec_shader();
++    for (active, expected) in [(0, 100), (1, 200), (33, 200), (64, 200)] {
++        let Some(out) = run(&shader, &[active], 64) else { return };
++        assert_eq!(out, vec![expected; 64], "guest EXEC had {active} active lanes");
++    }
++}
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 2370e0c6..9abf43dc 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -1364,18 +1364,22 @@ pub(crate) fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) ->
+     (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
+ }
+ 
+-/// Whether the console code sets EXEC to every lane (`s_or_saveexec_b64 s[0:1], -1`,
+-/// `s_mov_b64 exec, -1`): lanes that left come back.
++/// A scalar write to EXEC can reactivate lanes that took an EXEC branch.
++/// The two save forms below only intersect the current mask.
+ fn widens_exec(native: &NativeProgram) -> bool {
+-    use crate::gfx10::{Fields, Operand};
++    use crate::gfx10::Fields;
++    use crate::ir::Reg;
++
+     let code = native.patched_code();
+     let Ok(list) = crate::gfx10::decode(&code) else { return false };
+-    list.iter().any(|i| {
+-        let Some(name) = i.name() else { return false };
+-        let Fields::Sop { dst, src, .. } = i.fields(true) else { return false };
+-        // (-1 is the inline constant 193)
+-        src.iter().any(|s| matches!(s, Operand::Const(193)))
+-            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
++    list.iter().any(|inst| {
++        if !matches!(inst.fields(true), Fields::Sop { .. })
++            || matches!(inst.name(), Some("s_and_saveexec_b64" | "s_andn1_saveexec_b64"))
++        {
++            return false;
++        }
++        ir::machine_effects(inst, true, native.vgprs)
++            .is_some_and(|(_, writes)| writes.contains(&Reg::S(126)) || writes.contains(&Reg::S(127)))
+     })
+ }
+ 
+@@ -1469,7 +1473,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
+     // branches wave-wide. So does one whose lanes would decide them on conditions over both
+     // halves' compares too large to follow.
+     let st = if widens_exec(native) {
+-        wide_exec("EXEC set to every lane again")
++        wide_exec("scalar instructions can reactivate EXEC lanes")
+     } else {
+         match structure::structure(&p) {
+             Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_exec("lane conditions too large"),
+From 4ff217df2fecdd7d555db9fab0bd760df36475b4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Peter=20Gro=C3=9Fmann?= <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:08:21 +0100
+Subject: [PATCH] Shaders: a folded program reads the joins of its lane masks
+
+A folded wave64 compute program asks which half holds the first lane
+wherever the console reads one (`s_cmp_lg_u32 E.lo, 0`), so it reads its
+EXEC pair as a number. Where that pair came through a join that only a
+loop header's join reads, the join was not marked as read and its
+incoming masks became zero without a word (the shortcut
+VICTORY_STRICT_JOINS names). From the second iteration on the read then
+said "no lane in the lower half", took the upper half's first lane, and
+with no lane there a stale value.
+
+In `ptfx_CS_lightAtlas_Sprite` (2561af9577c47289) the counter of the
+loop over the light mask's words is read that way: in every wave of 32
+sprites or fewer it never moved, the loop ran to the iteration limit
+(4,096) with a light's whole body in each round, 60-80 ms of the card a
+dispatch, and its lanes left without their store, so the title asked
+for the same sprites again in every frame.
+
+In folded programs the joins of lane masks are now read too, whatever
+the switch: a mask has a DXIL form, the ballot of its lanes. Other
+joins keep the shortcut.
+
+Of the title's 26,084 programs 18 come out otherwise, all folded: the
+particles' light atlas (2), the shadow masks (6), the water's volume
+light (4), the scattering gather (2) and the particle updates (4). All
+26,084 still translate.
+
+RTX 5090, Series X profile, 2560x1440, DLSS Quality, 32-lane waves, on
+a deck at night facing a house: the card's time in the title's lists
+40-77 ms a frame before, 22.5 ms after; the frame 78-112 ms before,
+65-75 ms after (diagnostics build).
+
+(cherry picked from commit bd9ffc513c7479393119abb816ebb133b46952db)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 6c2ce871..9bc362f7 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -13941,7 +13941,19 @@ impl<'a> Lower<'a> {
+         // lowered they keep drawing with that zero.
+         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
+-        let mut work: Vec<Value> = if strict {
++        // A folded program (`crate::fold`) reads its EXEC pair as a number wherever the console
++        // reads a first lane (`s_cmp_lg_u32 E.lo, 0`: which half holds the first lane). Where
++        // that pair comes through a join that only a loop header's join reads, the zero above
++        // said "no lane in the lower half" from the second iteration on: the read took the
++        // upper half's first lane, and with no lane there a stale one. A word loop's counter
++        // read so never moved (`ptfx_CS_lightAtlas_Sprite`: every wave of 32 sprites or fewer
++        // ran to the iteration limit, 60-80 ms of the card each, and its lanes left without
++        // their store). So there the joins of lane masks are read too, whatever the switch:
++        // a mask has a DXIL form, the ballot of its lanes. (18 of the title's programs come
++        // out otherwise: the particles' light atlas, the shadow masks, the water's volume
++        // light, the scattering gather and the particle updates; all 26,084 still translate.)
++        let folded = FOLDED.get();
++        let mut work: Vec<Value> = if strict || folded {
+             self.read_phis.iter().copied().collect()
+         } else {
+             Vec::new()
+@@ -13951,7 +13963,8 @@ impl<'a> Lower<'a> {
+                 continue;
+             };
+             for &a in &p.blocks[b].phis[i].args {
+-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
++                let taken = strict || st.masks.contains_key(&a) || st.highs.contains_key(&a);
++                if taken && self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                     work.push(a);
+                 }
+             }
+From 8e1e7108aa2c1da8e90f8ac636c0385ebf25cb08 Mon Sep 17 00:00:00 2001
+From: ghptc <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:05:51 -0300
+Subject: [PATCH] GPU: attribute timed pipeline rebinds on a command list
+
+Retain a PSO and its root signature once per list while recording every opted-in pipeline transition. An A to B to A bind sequence used to leave the final A span attributed to B.
+
+(cherry picked from commit bb36c21d37cc94dfedfdec9a26d297d84fefe8e0)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 7699afba..229c0cbb 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10894,9 +10894,21 @@ impl HostList {
+         }
+     }
+ 
+-    /// Notes a pipeline the list binds.
+-    pub(crate) fn used_pipeline(&self, name: &str) {
+-        {
++    /// Keeps a bound pipeline and its root signature until reset. The list
++    /// summary counts distinct names, while the opt-in meter times each bind.
++    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
++        let first = {
++            let mut deferred = self.deferred();
++            let first = deferred.bound.insert(pso.as_raw() as usize);
++            if first {
++                deferred.kept.push(pso.clone().into());
++                if deferred.bound.insert(root.as_raw() as usize) {
++                    deferred.kept.push(root.clone().into());
++                }
++            }
++            first
++        };
++        if first {
+             let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+             if !pipelines.contains(name) {
+                 pipelines.insert(name.to_owned());
+@@ -10909,23 +10921,6 @@ impl HostList {
+         }
+     }
+ 
+-    /// The list binds a pipeline: it and its root signature are kept until
+-    /// the list is reset, and its name noted, the first time only (a kept
+-    /// object's address names no other).
+-    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+-        {
+-            let mut deferred = self.deferred();
+-            if !deferred.bound.insert(pso.as_raw() as usize) {
+-                return;
+-            }
+-            deferred.kept.push(pso.clone().into());
+-            if deferred.bound.insert(root.as_raw() as usize) {
+-                deferred.kept.push(root.clone().into());
+-            }
+-        }
+-        self.used_pipeline(name);
+-    }
+-
+     #[cfg(test)]
+     pub(crate) fn kept_len(&self) -> usize {
+         self.deferred().kept.len()
+From 627415333465da421a3d421ccf7073c326e55d3f Mon Sep 17 00:00:00 2001
+From: Travis Johnson <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:54:05 -0800
+Subject: [PATCH] shadow: credit free texture-pool space in window_room_for up
+ to real budget margin
+
+(cherry picked from commit 081f13b46062e117b142da79cf95860a8a144051)
+
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index f601b7d8..616d28ce 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -897,6 +897,33 @@ fn windows_own() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
+ }
+ 
++/// Whether a window of `size` bytes fits under `window_line` and `room_line`
++/// with `used` bytes of `budget` in use and `free_in_texture_blocks` bytes
++/// lying free inside committed texture-pool blocks (`crate::pool::texture_room`).
++///
++/// `resource::room` credits `free_in_texture_blocks` when admitting textures up
++/// to `room_line`, while guarding against allocations within 256 MiB of `budget`
++/// (`VICTORY_ROOM_REAL`). Weighing raw `used` here let textures fill the card
++/// past `window_line` as idle windows were swept, permanently locking new
++/// windows out of VRAM (`CopyVRAM` fell from 5,234 MB to 2,395 MB over 12 min
++/// on an RTX 5080 16 GB).
++fn window_fits_in_vram(
++    budget: u64,
++    used: u64,
++    free_in_texture_blocks: u64,
++    size: u64,
++    line: u64,
++    room_line: u64,
++) -> bool {
++    const REAL_MARGIN: u64 = 256 << 20;
++    let effective = if used.saturating_add(size) < budget.saturating_sub(REAL_MARGIN) {
++        used.saturating_sub(free_in_texture_blocks)
++    } else {
++        used
++    };
++    effective.saturating_add(size) <= line.min(room_line)
++}
++
+ /// [`window_card_for`] in the card's own memory.
+ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+     let most = window_card_most();
+@@ -910,19 +937,19 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+     // Windows stay under their line ([`window_line`]: a share of the budget by the card's
+     // size, less the room kept) and never pass the texture line either.
+     let memory = host.video_memory();
+-    if let Some([budget, used, ..]) = memory
+-        && (used + size
+-            > window_line(
+-                budget,
+-                window_card_percent(budget),
+-                card_room_kept() + crate::resource::targets_room_kept(memory),
+-                crate::resource::room_line(budget),
+-            )
+-            || !crate::resource::card_copy_fits(budget, used, size))
+-    {
+-        WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+-        WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
+-        return None;
++    if let Some([budget, used, ..]) = memory {
++        let room_line = crate::resource::room_line(budget);
++        let line = window_line(
++            budget,
++            window_card_percent(budget),
++            card_room_kept() + crate::resource::targets_room_kept(memory),
++            room_line,
++        );
++        if !window_fits_in_vram(budget, used, crate::pool::texture_room(), size, line, room_line) {
++            WINDOW_ROOM_REFUSED[0].fetch_add(1, Ordering::Relaxed);
++            WINDOW_ROOM_REFUSED[1].fetch_add(size, Ordering::Relaxed);
++            return None;
++        }
+     }
+     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+@@ -9512,6 +9539,23 @@ mod window_tests {
+         assert_eq!(window_line(b, 60, GIB, ANY), b / 100 * 60);
+     }
+ 
++    #[test]
++    fn window_fits_in_vram_credits_texture_pool_until_real_budget_margin() {
++        use super::window_fits_in_vram;
++        const MIB: u64 = 1 << 20;
++        let budget = 15235 * MIB;
++        let line = 12916 * MIB;
++        let room_line = 14016 * MIB;
++        // Raw usage (13,300 MiB) is past `line` (12,916 MiB), but 417 MiB lies free
++        // inside texture pool blocks (`effective = 12,883 MiB`) and we are well
++        // below `budget - 256 MiB` (14,979 MiB): a 16 MiB window fits.
++        assert!(window_fits_in_vram(budget, 13300 * MIB, 417 * MIB, 16 * MIB, line, room_line));
++        // Without free texture-pool space, 13,300 MiB exceeds `line`.
++        assert!(!window_fits_in_vram(budget, 13300 * MIB, 0, 16 * MIB, line, room_line));
++        // Within 256 MiB of `budget`, free space in texture blocks is not credited.
++        assert!(!window_fits_in_vram(budget, 15000 * MIB, 3000 * MIB, 16 * MIB, room_line, room_line));
++    }
++
+     /// An ask that may take any window takes the longest that holds all of
+     /// it, and none that holds only a part.
+     #[test]
+From cf333b57e8f0453a468091e3a405a863fd09a5be Mon Sep 17 00:00:00 2001
+From: ghptc <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:49:12 -0300
+Subject: [PATCH] Limit descriptor heap sync to the host-visible title slots
+
+(cherry picked from commit 3d80405b9f39d5e3b3580b64bec8c519e4d3926a)
+(cherry picked from commit b88fc3d8eb7920f51c7e4610549c05b659930652)
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 0ecb97c6..e3646df6 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -650,6 +650,7 @@ pub(crate) fn sync_heaps() {
+         // Capped host heaps have no counterparts for the title slots reserved
+         // for per-draw tables; raw writes there must not be mirrored.
+         let mirrored_count = heap.desc.count.min(host.count());
++        let mirror_end = start + u64::from(mirrored_count) * step;
+         // The records of some frames ago that no draw read through a table
+         // since: a shader may pick them by index.
+         let before = host.copied_before(frame);
+@@ -684,13 +685,20 @@ pub(crate) fn sync_heaps() {
+             spent[0] += since(began);
+             for (first, n) in crate::heap_hooks::take(start).unwrap_or_default() {
+                 let from = start as usize + first as usize * step as usize;
+-                parts.push((from, from + n as usize * step as usize));
++                if from < mirror_end as usize {
++                    parts.push((from, (from + n as usize * step as usize).min(mirror_end as usize)));
++                }
+             }
+         } else {
+             let began = std::time::Instant::now();
+-            let taken = written.take(start as usize, end as usize);
++            let watch_end = mirror_watch_end(start as usize, mirror_end as usize, end as usize);
++            let taken = written.take(start as usize, watch_end);
+             spent[0] += since(began);
+             for (range_from, range_end) in taken {
++                let range_end = range_end.min(mirror_end as usize);
++                if range_from >= range_end {
++                    continue;
++                }
+                 let mut page = range_from & !(crate::watch::PAGE - 1);
+                 while page < range_end {
+                     parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
+@@ -1028,6 +1036,16 @@ pub(crate) fn sync_line(frames: f64) {
+     );
+ }
+ 
++/// Take the full last tracked page so its change can be acknowledged, even
++/// when only its first few descriptor slots have host counterparts.
++#[cfg(windows)]
++fn mirror_watch_end(start: usize, mirror_end: usize, heap_end: usize) -> usize {
++    if start == mirror_end {
++        return start;
++    }
++    mirror_end.checked_next_multiple_of(crate::watch::PAGE).unwrap_or(heap_end).min(heap_end)
++}
++
+ /// Title descriptor slots in a changed byte range that have host counterparts.
+ /// `range_end` is exclusive.
+ #[cfg(windows)]
+@@ -2878,6 +2896,48 @@ mod tests {
+         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+     }
+ 
++    #[cfg(windows)]
++    #[test]
++    fn capped_mirror_acknowledges_the_boundary_page_without_consuming_another_readers_writes() {
++        use crate::watch::{PAGE, track};
++        use windows_sys::Win32::System::Memory::{
++            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEM_WRITE_WATCH, PAGE_READWRITE, VirtualAlloc, VirtualFree,
++        };
++
++        // SAFETY: private test allocation with write tracking enabled.
++        let base = unsafe {
++            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
++        } as usize;
++        assert_ne!(base, 0);
++        let start = base + 32;
++        let end = base + 4 * PAGE;
++        let mirror_end = base + PAGE + 32;
++        let take_end = mirror_watch_end(start, mirror_end, end);
++        assert_eq!(take_end, base + 2 * PAGE);
++        assert_eq!(mirror_watch_end(start, start, end), start);
++        assert_eq!(mirror_watch_end(start, end - 32, end - 32), end - 32);
++        let mirror = track(start, end - start, false).unwrap();
++        let other = track(start, end - start, false).unwrap();
++        for addr in [start, mirror_end - 1, end - 1] {
++            // SAFETY: each address belongs to the allocation above.
++            unsafe { (addr as *mut u8).write_volatile(1) };
++        }
++        let first = mirror.take(start, take_end);
++        assert!(first.iter().any(|&(a, b)| a < mirror_end && mirror_end <= b));
++        assert!(first.iter().all(|&(_, b)| b <= take_end));
++        assert!(mirror.take(start, take_end).is_empty());
++        let independent = other.take(start, end);
++        for addr in [start, mirror_end - 1, end - 1] {
++            assert!(independent.iter().any(|&(a, b)| a <= addr && addr < b));
++        }
++        // SAFETY: still committed; a later write to the last mirrored slot must reach the mirror.
++        unsafe { ((mirror_end - 1) as *mut u8).write_volatile(2) };
++        let next = mirror.take(start, take_end);
++        assert!(next.iter().any(|&(a, b)| a < mirror_end && mirror_end <= b));
++        // SAFETY: release the private test allocation.
++        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
++    }
++
+     #[cfg(windows)]
+     #[test]
+     fn raw_heap_sync_stops_before_dynamic_host_slots() {
+From 3477cf17d46d7d835e3d08205a8e0e115e3bda39 Mon Sep 17 00:00:00 2001
+From: ghptc <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:54:29 -0300
+Subject: [PATCH] Use the Win32 write-watch allocation flag in the descriptor
+ test
+
+(cherry picked from commit c656340916068fa35b9b06af6552dafaf199a1e1)
+(cherry picked from commit bbbacb49bc9d2e41a4b1e26a83ec8545aa423f2a)
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index e3646df6..36e94f51 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -2901,9 +2901,10 @@ mod tests {
+     fn capped_mirror_acknowledges_the_boundary_page_without_consuming_another_readers_writes() {
+         use crate::watch::{PAGE, track};
+         use windows_sys::Win32::System::Memory::{
+-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEM_WRITE_WATCH, PAGE_READWRITE, VirtualAlloc, VirtualFree,
++            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+         };
+ 
++        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+         // SAFETY: private test allocation with write tracking enabled.
+         let base = unsafe {
+             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+From 3efddaaffcb49fb40f8d39c0196f92cc0bbfc4bf Mon Sep 17 00:00:00 2001
+From: Travis Johnson <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:50:32 -0800
+Subject: [PATCH] port: keep VICTORY_PORT_CONSTANTS off by default across GPU
+ generations
+
+(cherry picked from commit f0d8c170ddc90112bc397432bb688e70eb6f871f)
+
+diff --git a/crates/victory-gpu/src/port.rs b/crates/victory-gpu/src/port.rs
+index 05440f30..75471f68 100644
+--- a/crates/victory-gpu/src/port.rs
++++ b/crates/victory-gpu/src/port.rs
+@@ -72,6 +72,13 @@ const MOST: u64 = 512 << 20;
+ /// and windows of title memory in the title's 32-bit graphics memory, view
+ /// memory that is one stretch of a section, used in place); unset or
+ /// anything else: off, everything as before.
++///
++/// Even on Ada (48 MB L2) and Blackwell (64 MB L2, RTX 5080 Laptop GPU),
++/// opening the title's 174 MB 32-bit ring buffer in place pins it in
++/// system RAM (`D3D12_MEMORY_POOL_L0`) over PCIe while shaders read ~40 GB
++/// a frame from it across 230+ lists (`cardmeter` GPU time 136-178 ms/frame
++/// with port #1 on vs. 17.7-26.7 ms/frame with its host copy in local VRAM),
++/// and `victory_hle::modules::xmem::port_on` already defaults unset to off.
+ fn parse_mode(raw: Option<&str>) -> Option<bool> {
+     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+         Some("1" | "true" | "on") => Some(true),
+@@ -80,26 +87,8 @@ fn parse_mode(raw: Option<&str>) -> Option<bool> {
+     }
+ }
+ 
+-fn is_ampere_adapter_name(name: &str) -> bool {
+-    let lower = name.to_ascii_lowercase();
+-    if lower.contains("rtx 30") || lower.contains("cmp ") || lower.contains("a100") || lower.contains("a40") || lower.contains("a6000") || lower.contains("a10") {
+-        return true;
+-    }
+-    if lower.contains("nvidia") {
+-        for token in ["ga102", "ga103", "ga104", "ga106", "ga107"] {
+-            if lower.contains(token) {
+-                return true;
+-            }
+-        }
+-    }
+-    false
+-}
+-
+-fn resolve_port_mode(raw: Option<&str>, adapter_name: Option<&str>) -> bool {
+-    match parse_mode(raw) {
+-        Some(explicit) => explicit,
+-        None => !adapter_name.is_some_and(is_ampere_adapter_name),
+-    }
++fn resolve_port_mode(raw: Option<&str>, _adapter_name: Option<&str>) -> bool {
++    parse_mode(raw).unwrap_or(false)
+ }
+ 
+ pub(crate) fn on() -> bool {
+@@ -107,8 +96,7 @@ pub(crate) fn on() -> bool {
+     // Read once, here: the switch of renderer port #1.
+     *ON.get_or_init(|| {
+         let raw = std::env::var("VICTORY_PORT_CONSTANTS").ok();
+-        let adapter_name = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name);
+-        resolve_port_mode(raw.as_deref(), adapter_name.as_deref())
++        resolve_port_mode(raw.as_deref(), None)
+     })
+ }
+ 
+@@ -452,11 +440,13 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn resolve_port_mode_disables_default_on_ampere_but_honors_explicit_override() {
++    fn resolve_port_mode_defaults_off_across_generations_and_honors_explicit_override() {
+         assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 3090")));
+-        assert!(!resolve_port_mode(Some("auto"), Some("NVIDIA GeForce RTX 3060 Ti")));
++        assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 4090")));
++        assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 5080 Laptop GPU")));
++        assert!(!resolve_port_mode(Some("auto"), Some("NVIDIA GeForce RTX 5080 Laptop GPU")));
+         assert!(resolve_port_mode(Some("1"), Some("NVIDIA GeForce RTX 3090")));
++        assert!(resolve_port_mode(Some("1"), Some("NVIDIA GeForce RTX 5080 Laptop GPU")));
+         assert!(!resolve_port_mode(Some("0"), Some("NVIDIA GeForce RTX 4090")));
+-        assert!(resolve_port_mode(None, Some("NVIDIA GeForce RTX 4090")));
+     }
+ }
+\ No newline at end of file
+From 52eb4f8c5590d5c55e97c0574c027e256d00d1da Mon Sep 17 00:00:00 2001
+From: ghptc <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:07:17 -0300
+Subject: [PATCH] Limit split write-watch probes to their merged page range
+
+(cherry picked from commit b57c6d2927a7be7680e11c3d19c4a0d690702e01)
+(cherry picked from commit 3a9bb049c6d25eec00789f300a2f2b0c0e8782bd)
+
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 18b26ed9..cfc7bdff 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -1129,13 +1129,17 @@ fn ask_rest(ranges: &[(usize, usize)]) {
+             added.push((first, last));
+             continue;
+         }
+-        // Not one write-watched reservation: ask each piece on its own.
+-        for &(a, b) in pieces.iter().filter(|&&(a, b)| first <= a && b <= last) {
+-            if !added.iter().any(|&(x, y)| x <= a && b <= y)
+-                && let Some(pages) = kernel_written(a, b)
+-            {
++        // Pieces are sorted by start and the merged groups are disjoint.
++        // Within this group, an earlier successful probe covers a piece
++        // exactly when its end reaches the end of that piece.
++        let begin = pieces.partition_point(|&(a, _)| a < first);
++        let end = begin + pieces[begin..].partition_point(|&(a, _)| a < last);
++        let mut covered_to = first;
++        for &(a, b) in &pieces[begin..end] {
++            if covered_to < b && let Some(pages) = kernel_written(a, b) {
+                 written.extend(pages);
+                 added.push((a, b));
++                covered_to = b;
+             }
+         }
+     }

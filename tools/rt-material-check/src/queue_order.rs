@@ -22,7 +22,49 @@ impl Recording {
     }
 }
 
-pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool) -> Result<()> {
+const ARGUMENT_WORDS: usize = 6;
+
+fn ray_arguments(device: &ID3D12Device5, root: &ID3D12RootSignature) -> Result<ID3D12CommandSignature> {
+    let arguments = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: 0 },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: (ARGUMENT_WORDS * size_of::<u32>()) as u32,
+        NumArgumentDescs: arguments.len() as u32,
+        pArgumentDescs: arguments.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature = None;
+    // SAFETY: the descriptor slices remain live through the call. Root
+    // parameter 0 is the ray scene's root SRV, followed by three group counts.
+    unsafe { device.CreateCommandSignature(&desc, root, &mut signature)?; }
+    signature.ok_or_else(|| "No indirect command signature".into())
+}
+
+fn write_arguments(resource: &ID3D12Resource, scene: &ID3D12Resource, groups: u32) -> Result<()> {
+    let gpu = address(scene);
+    let args = [gpu as u32, (gpu >> 32) as u32, groups, 1, 1, 0];
+    let mut mapped = null_mut();
+    let empty = D3D12_RANGE { Begin: 0, End: 0 };
+    let bytes = size_of_val(&args);
+    let written = D3D12_RANGE { Begin: 0, End: bytes };
+    // SAFETY: the caller allocated a fresh upload buffer of the exact
+    // stride. The GPU will not read it until submission after this write.
+    unsafe {
+        resource.Map(0, Some(&empty), Some(&mut mapped))?;
+        copy_nonoverlapping(args.as_ptr().cast::<u8>(), mapped.cast::<u8>(), bytes);
+        resource.Unmap(0, Some(&written));
+    }
+    Ok(())
+}
+
+pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, indirect: bool) -> Result<()> {
     let mut device: Option<ID3D12Device5> = None;
     // SAFETY: the COM out parameter matches the requested device type.
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device)?; }
@@ -31,6 +73,7 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool) 
     // SAFETY: the serialized signature bytes remain live through creation.
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &root_blob)? };
     let pipeline = compute_pipeline(&device, &root, &std::fs::read(shader_path)?)?;
+    let signature = indirect.then(|| ray_arguments(&device, &root)).transpose()?;
     let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
     let compute = D3D12_COMMAND_LIST_TYPE_COMPUTE;
     // SAFETY: these queues and fences use supported settings on the same device.
@@ -77,20 +120,30 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool) 
         let list = &trace.list;
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let result = buffer(&device, answer_bytes, D3D12_HEAP_TYPE_DEFAULT, uav)?;
+        let args = indirect.then(|| upload(&device, &[0u32; ARGUMENT_WORDS])).transpose()?;
         // SAFETY: the queue wait orders the selected scene's build. Root
         // views remain live and each copy writes a separate readback slice.
         unsafe {
             list.SetPipelineState(&pipeline);
             list.SetComputeRootSignature(&root);
-            list.SetComputeRootShaderResourceView(0, address(&scene.structure));
             list.SetComputeRootShaderResourceView(1, address(&probes));
             list.SetComputeRootUnorderedAccessView(2, address(&result));
-            list.Dispatch(inputs.len() as u32, 1, 1);
+            if let Some((signature, args)) = signature.as_ref().zip(args.as_ref()) {
+                list.ExecuteIndirect(signature, 1, args, 0, None, 0);
+            } else {
+                list.SetComputeRootShaderResourceView(0, address(&scene.structure));
+                list.Dispatch(inputs.len() as u32, 1, 1);
+            }
             transition(list, &result, uav, D3D12_RESOURCE_STATE_COPY_SOURCE);
             list.CopyBufferRegion(&readback, i as u64 * answer_bytes, &result, 0, answer_bytes);
         }
         let commands = trace.close()?;
-        dispatches.push((result, trace, commands));
+        dispatches.push((result, trace, commands, args, generation));
+    }
+    for (_, _, _, args, generation) in &dispatches {
+        if let Some(args) = args {
+            write_arguments(args, &generations[*generation].2.structure, inputs.len() as u32)?;
+        }
     }
 
     // SAFETY: all command lists have closed and match their queue types.
@@ -127,6 +180,7 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool) 
     if mismatches != 0 {
         return Err(format!("{mismatches} GPU results differed in queue order").into());
     }
-    println!("{} exact GPU results across three fenced scene generations on two queues", answers.len());
+    let path = if indirect { "late-bound indirect" } else { "direct" };
+    println!("{} exact GPU results across three fenced scene generations on two queues ({path})", answers.len());
     Ok(())
 }

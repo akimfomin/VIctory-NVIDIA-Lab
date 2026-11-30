@@ -426,8 +426,10 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [_, root, shader] => run(Path::new(root), Path::new(shader), false),
         [_, root, shader, mode] if mode == "refit" => run(Path::new(root), Path::new(shader), true),
-        [_, root, shader, mode] if mode == "queue" || mode == "queue-stale" => {
-            queue_order::run(Path::new(root), Path::new(shader), mode == "queue-stale")
+        [_, root, shader, mode] if matches!(mode.to_str(), Some("queue" | "queue-stale" | "queue-indirect" | "queue-indirect-stale")) => {
+            let stale = mode == "queue-stale" || mode == "queue-indirect-stale";
+            let indirect = mode == "queue-indirect" || mode == "queue-indirect-stale";
+            queue_order::run(Path::new(root), Path::new(shader), stale, indirect)
         }
         _ => Err("usage: bvh64-native-check ROOT_SIGNATURE SHADER [refit|queue]".into()),
     }

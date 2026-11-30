@@ -2,11 +2,12 @@ param(
     [string]$Dxc = 'dxc.exe',
     [string]$Dxv = 'dxv.exe',
     [switch]$Refit,
-    [switch]$QueueOrder
+    [switch]$QueueOrder,
+    [switch]$LateBinding
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Refit -and $QueueOrder) { throw 'Choose only one scenario' }
+if ($Refit -and ($QueueOrder -or $LateBinding)) { throw 'Choose only one scenario' }
 $PSNativeCommandUseErrorActionPreference = $false
 $root = $PSScriptRoot
 $target = Join-Path $root '../../target/rt-material-check'
@@ -36,8 +37,9 @@ if ($Refit) {
     $scenario = @('refit')
     $expectedMismatches = 3
 }
-if ($QueueOrder) {
-    $scenario = @('queue')
+if ($QueueOrder -or $LateBinding) {
+    $queueMode = if ($LateBinding) { 'queue-indirect' } else { 'queue' }
+    $scenario = @($queueMode)
     $expectedMismatches = 3
 }
 & $probe $signature (Join-Path $shaderDirectory 'material.dxil') @scenario
@@ -49,8 +51,8 @@ if ($LASTEXITCODE -eq 0 -or ($negative -join [Environment]::NewLine) -notmatch "
     throw "The negative control did not report $expectedMismatches material mismatches"
 }
 Write-Output "Negative control detected $expectedMismatches missing material acceptances."
-if ($QueueOrder) {
-    $stale = & $probe $signature (Join-Path $shaderDirectory 'material.dxil') 'queue-stale' 2>&1
+if ($QueueOrder -or $LateBinding) {
+    $stale = & $probe $signature (Join-Path $shaderDirectory 'material.dxil') "$queueMode-stale" 2>&1
     if ($LASTEXITCODE -eq 0 -or ($stale -join [Environment]::NewLine) -notmatch '\b2 GPU results differed in queue order\b') {
         $stale
         throw 'The stale scene control did not find two mismatches'

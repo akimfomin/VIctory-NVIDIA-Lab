@@ -1,0 +1,791 @@
++                // `s_cmp_lt_i32 dw0, 0` / `s_cmp_ge_i32 dw0, 0` / `s_cmp_gt_i32 0, dw0` -> bit 31 (`0x80`)!
++                "s_cmp_lt_i32" | "s_cmp_ge_i32"
++                    if src.len() >= 2
++                        && read_op(inst, &src[0]) == Some(dw0)
++                        && const_u32(&src[1]) == Some(0) =>
++                {
++                    mask = Some(InstanceMask::Const(0x80));
++                    break 'mask_search;
++                }
++                "s_cmp_gt_i32" | "s_cmp_le_i32"
++                    if src.len() >= 2
++                        && const_u32(&src[0]) == Some(0)
++                        && read_op(inst, &src[1]) == Some(dw0) =>
++                {
++                    mask = Some(InstanceMask::Const(0x80));
++                    break 'mask_search;
++                }
++                // `s_lshr_b32 dst, dw0, shift` where `shift in 24..=31` (e.g. `s_lshr_b32 s0, s0, 30; s_and_b32 s0, 1, s0`)!
++                "s_lshr_b32"
++                    if src.len() >= 2
++                        && read_op(inst, &src[0]) == Some(dw0)
++                        && const_u32(&src[1]).is_some_and(|s| (24..=31).contains(&s)) =>
++                {
++                    let shift = const_u32(&src[1]).unwrap();
++                    let mut m = 1u32 << (shift - 24);
++                    // Check if shifted value is masked by a multi-bit constant (e.g. `s_and_b32 ..., k`)!
++                    if let Some(w) = primary_write(inst)
++                        && let Some(wuses) = ir.inst_uses.get(&w)
++                    {
++                        for &wu in wuses {
++                            let wui = ir.inst(wu);
++                            if wui.name() == "s_and_b32"
++                                && let Fields::Sop { src: ws, .. } = &wui.fields
++                                && ws.len() >= 2
++                                && let Some(k) = const_u32(&ws[0]).or_else(|| const_u32(&ws[1]))
++                            {
++                                m = (k << (shift - 24)) & 0xff;
++                                break;
++                            }
++                        }
++                    }
++                    if m != 0 {
++                        mask = Some(InstanceMask::Const(m as u8));
++                        break 'mask_search;
++                    }
++                }
++                "s_bfe_u32" if src.len() >= 2 && read_op(inst, &src[0]) == Some(dw0) => {
++                    if let Some(imm) = const_u32(&src[1]) {
++                        let off = imm & 0x1f;
++                        let width = (imm >> 16) & 0x7f;
++                        if off >= 24 && (1..=8).contains(&width) {
++                            let m = (((1u32 << width) - 1) << (off - 24)) & 0xff;
++                            if m != 0 {
++                                mask = Some(InstanceMask::Const(m as u8));
++                                break 'mask_search;
++                            }
++                        }
++                    }
++                }
++                "s_bitcmp1_b32" if src.len() >= 2 && read_op(inst, &src[0]) == Some(dw0) => {
++                    if let Some(bit) = const_u32(&src[1])
++                        && (24..=31).contains(&bit)
++                    {
++                        mask = Some(InstanceMask::Const(1u8 << (bit - 24)));
++                        break 'mask_search;
++                    }
++                }
++                "s_cmp_lt_u32" if src.len() >= 2 && read_op(inst, &src[1]) == Some(dw0) => {
++                    let k_opt = const_u32(&src[0])
++                        .or_else(|| read_op(inst, &src[0]).and_then(|x| ir.const_val(x)));
++                    if let Some(k) = k_opt
++                        && k >= 0x00ff_ffff
++                        && k.wrapping_add(1).is_power_of_two()
++                    {
++                        let m = ((!k) >> 24) as u8;
++                        if m != 0 {
++                            mask = Some(InstanceMask::Const(m));
++                            break 'mask_search;
++                        }
++                    }
++                }
++                "s_cmp_gt_u32" if src.len() >= 2 && read_op(inst, &src[0]) == Some(dw0) => {
++                    let k_opt = const_u32(&src[1])
++                        .or_else(|| read_op(inst, &src[1]).and_then(|x| ir.const_val(x)));
++                    if let Some(k) = k_opt
++                        && k >= 0x00ff_ffff
++                        && k.wrapping_add(1).is_power_of_two()
++                    {
++                        let m = ((!k) >> 24) as u8;
++                        if m != 0 {
++                            mask = Some(InstanceMask::Const(m));
++                            break 'mask_search;
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++    }
++    let mask = mask.ok_or("cannot determine scalar instance mask in bvh32 outer loop")?;
++    let (cull_flags, opacity_flags, dyn_ray_flags, flags_bfi_val) =
++        extract_cull_opacity_from_bfi60(ir, outer_blocks)?;
++
++    Ok(InstanceBlockInfo {
++        mask,
++        cull_flags,
++        opacity_flags,
++        dyn_ray_flags,
++        flags_bfi_val,
++    })
++}
++
++/// Shared Step 6b: extracts cull & opacity flags (plus optional dynamic `RayFlags`)
++/// from `v_bfi_b32 ..., 60, ...`.
++fn extract_cull_opacity_from_bfi60(
++    ir: &IrIndex<'_>,
++    loop_blocks: &HashSet<usize>,
++) -> Result<(u32, u32, Option<Value>, Value), String> {
++    let mut bfi_site = None;
++    for &b in loop_blocks {
++        for (i, inst) in ir.p.blocks[b].insts.iter().enumerate() {
++            if inst.name() == "v_bfi_b32"
++                && let Fields::Valu(v) = &inst.fields
++                && v.src.len() >= 3
++                && const_u32(&v.src[0]) == Some(60)
++            {
++                bfi_site = Some((b, i));
++                break;
++            }
++        }
++    }
++    let bfi_site = bfi_site.ok_or("cannot find v_bfi_b32(..., 60, ...) in instance block")?;
++    let bfi_inst = ir.inst(bfi_site);
++    let Fields::Valu(bfi_v) = &bfi_inst.fields else {
++        unreachable!()
++    };
++    let flags_bfi_val = primary_write(bfi_inst).ok_or("missing bfi dst")?;
++    let shl2_val = read_op(bfi_inst, &bfi_v.src[1]).ok_or("missing bfi src1")?;
++    let shl2_site = *ir.def_inst.get(&shl2_val).ok_or("no def for bfi src1")?;
++    let shl2_inst = ir.inst(shl2_site);
++    if shl2_inst.name() != "v_lshlrev_b32" {
++        return Err(format!("expected v_lshlrev_b32 feeding bfi 60, got {}", shl2_inst.name()));
++    }
++    let Fields::Valu(shl2_v) = &shl2_inst.fields else {
++        unreachable!()
++    };
++    let packed_val = read_op(shl2_inst, &shl2_v.src[1]).ok_or("missing shl2 src1")?;
++    let packed_site = *ir.def_inst.get(&packed_val).ok_or("no def for packed flags")?;
++    let packed_inst = ir.inst(packed_site);
++
++    // `packed_inst` is `v_and_or_b32 dst, cull_val, 3, opacity_op`
++    // OR `v_or_b32 dst, opacity_op, v_and_b32(3, cull_val)`.
++    let (cull_val, opacity_op) = match (packed_inst.name(), &packed_inst.fields) {
++        ("v_and_or_b32", Fields::Valu(v)) if v.src.len() >= 3 && const_u32(&v.src[1]) == Some(3) => {
++            (read_op(packed_inst, &v.src[0]).ok_or("missing and_or src0")?, v.src[2])
++        }
++        ("v_or_b32", Fields::Valu(v)) if v.src.len() >= 2 => {
++            // Find which arm is `v_and_b32(..., 3, cull_val)`.
++            let mut found = None;
++            for (a, b) in [(0, 1), (1, 0)] {
++                if let Some(av) = read_op(packed_inst, &v.src[a])
++                    && let Some(&and_site) = ir.def_inst.get(&av)
++                    && ir.inst(and_site).name() == "v_and_b32"
++                    && let Fields::Valu(av2) = &ir.inst(and_site).fields
++                    && av2.src.len() >= 2
++                {
++                    if const_u32(&av2.src[0]) == Some(3)
++                        && let Some(cv) = read_op(ir.inst(and_site), &av2.src[1])
++                    {
++                        found = Some((cv, v.src[b]));
++                    } else if const_u32(&av2.src[1]) == Some(3)
++                        && let Some(cv) = read_op(ir.inst(and_site), &av2.src[0])
++                    {
++                        found = Some((cv, v.src[b]));
++                    }
++                }
++            }
++            found.ok_or("cannot parse v_or_b32 opacity/cull pattern")?
++        }
++        _ => return Err(format!("unexpected packed flags op: {}", packed_inst.name())),
++    };
++
++    let mut dyn_ray_flags = None;
++    let opacity_flags = if let Some(c) = const_u32(&opacity_op) {
++        match c {
++            0 => ray_flag::NONE,
++            4 => ray_flag::FORCE_OPAQUE,
++            8 => ray_flag::FORCE_NON_OPAQUE,
++            other => return Err(format!("unknown constant opacity bits {other}")),
++        }
++    } else {
++        // Check if `opacity_op` comes from `v_cndmask_b32(inst_op, v_and_b32(12, v_lshlrev_b32(2, dyn_flags)), _)`
++        // (dynamic `RayFlags` passed to `TraceRayInline`, e.g. `CS_RTShadowTrace32HQ`!).
++        if let Some(ov) = read_op(packed_inst, &opacity_op)
++            && let Some(&cm_site) = ir.def_inst.get(&ov)
++            && ir.inst(cm_site).name() == "v_cndmask_b32"
++            && let Fields::Valu(cm_v) = &ir.inst(cm_site).fields
++            && cm_v.src.len() >= 2
++        {
++            for op in [&cm_v.src[0], &cm_v.src[1]] {
++                if let Some(av) = read_op(ir.inst(cm_site), op)
++                    && let Some(&asite) = ir.def_inst.get(&av)
++                    && ir.inst(asite).name() == "v_and_b32"
++                    && let Fields::Valu(av2) = &ir.inst(asite).fields
++                    && av2.src.len() >= 2
++                {
++                    let inner = if const_u32(&av2.src[0]) == Some(12) {
++                        read_op(ir.inst(asite), &av2.src[1])
++                    } else if const_u32(&av2.src[1]) == Some(12) {
++                        read_op(ir.inst(asite), &av2.src[0])
++                    } else {
++                        None
++                    };
++                    if let Some(shv) = inner
++                        && let Some(&ssite) = ir.def_inst.get(&shv)
++                        && ir.inst(ssite).name() == "v_lshlrev_b32"
++                        && let Fields::Valu(sv2) = &ir.inst(ssite).fields
++                        && sv2.src.len() >= 2
++                        && const_u32(&sv2.src[0]) == Some(2)
++                        && let Some(df) = read_op(ir.inst(ssite), &sv2.src[1])
++                        && !ir.def_block.get(&df).is_some_and(|b| loop_blocks.contains(b))
++                    {
++                        dyn_ray_flags = Some(df);
++                    }
++                }
++            }
++        }
++        // Register from `v_and_b32`/`s_and_b32 ..., 12, byte3(inst_dw1)` -> respect instance/geom flags!
++        ray_flag::NONE
++    };
++
++    // `cull_val` comes from `v_mul_i32_i24 dst, K, inst_cull` (or dynamic cull when `dyn_ray_flags` is set).
++    let cull_site = *ir.def_inst.get(&cull_val).ok_or("no def for cull_val")?;
++    let cull_inst = ir.inst(cull_site);
++    if cull_inst.name() != "v_mul_i32_i24" {
++        return Err(format!("expected v_mul_i32_i24 for cull, got {}", cull_inst.name()));
++    }
++    let Fields::Valu(cv) = &cull_inst.fields else {
++        unreachable!()
++    };
++    let cull_flags = if let Some(k) = const_u32(&cv.src[0]).or_else(|| const_u32(&cv.src[1])) {
++        match k as i32 {
++            0 => ray_flag::NONE,
++            1 => ray_flag::CULL_BACK_FACING_TRIANGLES,
++            -1 => ray_flag::CULL_FRONT_FACING_TRIANGLES,
++            other => return Err(format!("unexpected cull multiplier {other}")),
++        }
++    } else if dyn_ray_flags.is_some() {
++        // Dynamic cull bits are already carried in `dyn_ray_flags` passed to `TraceRayInline`!
++        ray_flag::NONE
++    } else {
++        // Check for dynamic cull dir `v_max_i32(-1, v_bfe_i32(dyn_flags, 4, 2))`
++        // (e.g. `CS_RTDistantLODLightShadow`)!
++        let mut dyn_cull_flags = None;
++        for op in [&cv.src[0], &cv.src[1]] {
++            if let Some(mv) = read_op(cull_inst, op)
++                && let Some(&msite) = ir.def_inst.get(&mv)
++                && ir.inst(msite).name() == "v_max_i32"
++                && let Fields::Valu(mv2) = &ir.inst(msite).fields
++                && mv2.src.len() >= 2
++            {
++                let inner = if const_u32(&mv2.src[0]) == Some(u32::MAX) {
++                    read_op(ir.inst(msite), &mv2.src[1])
++                } else if const_u32(&mv2.src[1]) == Some(u32::MAX) {
++                    read_op(ir.inst(msite), &mv2.src[0])
++                } else {
++                    None
++                };
++                if let Some(bv) = inner
++                    && let Some(&bsite) = ir.def_inst.get(&bv)
++                    && ir.inst(bsite).name() == "v_bfe_i32"
++                    && let Fields::Valu(bv2) = &ir.inst(bsite).fields
++                    && bv2.src.len() >= 3
++                    && const_u32(&bv2.src[1]) == Some(4)
++                    && const_u32(&bv2.src[2]) == Some(2)
++                    && let Some(df) = read_op(ir.inst(bsite), &bv2.src[0])
++                    && !ir.def_block.get(&df).is_some_and(|b| loop_blocks.contains(b))
++                {
++                    dyn_cull_flags = Some(df);
++                }
++            }
++        }
++        if let Some(df) = dyn_cull_flags {
++            dyn_ray_flags = Some(df);
++            ray_flag::NONE
++        } else {
++            return Err("dynamic cull multiplier not yet supported".to_owned());
++        }
++    };
++
++    Ok((cull_flags, opacity_flags, dyn_ray_flags, flags_bfi_val))
++}
++
++// ---------------------------------------------------------------------------
++// Step 7: Triangle Hit Block & Optional Non-Opaque Candidate Callback
++// ---------------------------------------------------------------------------
++
++struct TriHitInfo {
++    tmin: TMin,
++    accept_first_hit: bool,
++    cull_non_opaque: bool,
++    cull_opaque: bool,
++    hit_tri_phi: Option<Value>,
++    hit_inst_phi: Option<Value>,
++    hit_u_phi: Option<Value>,
++    hit_v_phi: Option<Value>,
++    hit_ff_phi: Option<Value>,
++    callback: Option<Callback>,
++    /// `v_flags` header PHI (if any).
++    flags_phi: Option<Value>,
++    /// Blocks in `loop_blocks` where committed hit values or user callback state
++    /// can be written (`tri_block`, `search_blk`, `tri_merge_block`, `cb_blocks`).
++    /// Any live-out defined strictly outside these blocks is provably BVH-internal
++    /// traversal scratch (e.g. wave stack / box sort temporaries reused as
++    /// uninitialized register slots by a post-loop array).
++    hit_and_cb_blocks: HashSet<usize>,
++}
++
++#[allow(clippy::too_many_arguments)]
++fn find_triangle_hit_info(
++    parts: &Parts<'_>,
++    ir: &IrIndex<'_>,
++    header: usize,
++    _latch: usize,
++    loop_blocks: &HashSet<usize>,
++    bvh_res: [Value; 4],
++    tmax_phi: Option<Value>,
++    leaf: &LeafFetchInfo,
++    inst_info: &InstanceBlockInfo,
++) -> Result<TriHitInfo, String> {
++    let p = parts.p;
++    let st = parts.st;
++
++    // 7a. Find `v_rcp_f32 v_inv_d, denom` inside `loop_blocks` (expanding `bvh_res[0..4]`
++    //     forward through non-header merge PHIs, since the box branch may clobber the same VGPRs!).
++    let num_vals = expand_forward_in_loop(ir, bvh_res[0], header, loop_blocks);
++    let denom_vals = expand_forward_in_loop(ir, bvh_res[1], header, loop_blocks);
++    let u_num_vals = expand_forward_in_loop(ir, bvh_res[2], header, loop_blocks);
++    let v_num_vals = expand_forward_in_loop(ir, bvh_res[3], header, loop_blocks);
++    let rcp_site = denom_vals
++        .iter()
++        .find_map(|dv| {
++            ir.inst_uses.get(dv).and_then(|uses| {
++                uses.iter()
++                    .copied()
++                    .find(|&s| loop_blocks.contains(&s.0) && ir.inst(s).name() == "v_rcp_f32")
++            })
++        })
++        .ok_or("cannot find v_rcp_f32 of bvh denom in triangle block")?;
++    let tri_block = rcp_site.0;
++    let rcp_inst = ir.inst(rcp_site);
++    let inv_d = primary_write(rcp_inst).ok_or("missing rcp dst")?;
++
++    // Find `v_t = v_mul[_legacy]_f32(inv_d, bvh_res[0])` in `tri_block`.
++    let mut v_t = None;
++    let mut flags_vals_roots: Vec<Value> = Vec::new();
++    let mut flags_phi = None;
++    for (ii, inst) in p.blocks[tri_block].insts.iter().enumerate() {
++        let name = inst.name();
++        if matches!(name, "v_mul_legacy_f32" | "v_mul_f32")
++            && let Fields::Valu(v) = &inst.fields
++            && v.src.len() >= 2
++        {
++            let a = read_op(inst, &v.src[0]);
++            let b = read_op(inst, &v.src[1]);
++            if (a == Some(inv_d) && b.is_some_and(|x| num_vals.contains(&x)))
++                || (b == Some(inv_d) && a.is_some_and(|x| num_vals.contains(&x)))
++            {
++                v_t = primary_write(inst);
++            }
++        }
++        // Also find `v_bfe_i32 ..., v_flags, 2, 2` to identify `v_flags` and `flags_phi`!
++        if name == "v_bfe_i32"
++            && let Fields::Valu(v) = &inst.fields
++            && v.src.len() >= 3
++            && const_u32(&v.src[1]) == Some(2)
++            && const_u32(&v.src[2]) == Some(2)
++            && let Some(fv) = read_op(inst, &v.src[0])
++        {
++            flags_vals_roots.push(fv);
++            flags_phi = ir.trace_to_header_phi(fv, header, loop_blocks);
++            if let Some(fp) = flags_phi {
++                flags_vals_roots.push(fp);
++            }
++            let _ = ii;
++        }
++    }
++    let v_t = v_t.ok_or("cannot find t = inv_d * num in triangle block")?;
++    flags_vals_roots.push(inst_info.flags_bfi_val);
++
++    // 7b. Extract `tmin` and `tmax_in_tri` from comparisons against `v_t` in `tri_block`.
++    let is_tmax_val = |tv: Value| {
++        tmax_phi.is_some() && ir.trace_to_header_phi(tv, header, loop_blocks) == tmax_phi
++    };
++    let mut tmin = None;
++    let mut tmax_in_tri = None;
++    for inst in &p.blocks[tri_block].insts {
++        let name = inst.name();
++        if !name.starts_with("v_cmp_") || !name.ends_with("_f32") {
++            continue;
++        }
++        let Fields::Valu(v) = &inst.fields else {
++            continue;
++        };
++        if v.src.len() < 2 {
++            continue;
++        }
++        let s0 = read_op(inst, &v.src[0]);
++        let s1 = read_op(inst, &v.src[1]);
++        match name {
++            // `0 > t` (miss if negative) -> tmin = 0.0; OR `tmax > t` -> record tmax_in_tri!
++            "v_cmp_gt_f32" if s1 == Some(v_t) => {
++                if const_u32(&v.src[0]) == Some(0) {
++                    tmin = Some(TMin::Zero);
++                } else if let Some(tv) = s0
++                    && is_tmax_val(tv)
++                {
++                    tmax_in_tri = Some(tv);
++                }
++            }
++            // `0 <= t` (hit if non-negative) -> tmin = 0.0
++            "v_cmp_le_f32" if const_u32(&v.src[0]) == Some(0) && s1 == Some(v_t) => {
++                tmin = Some(TMin::Zero);
++            }
++            // `t < tmax` (hit if closer) OR `t < tmin` (miss if below tmin)
++            "v_cmp_lt_f32" if s0 == Some(v_t) => {
++                if let Some(tv) = s1 {
++                    if is_tmax_val(tv) {
++                        tmax_in_tri = Some(tv);
++                    } else if !ir.def_block.get(&tv).is_some_and(|b| loop_blocks.contains(b)) {
++                        tmin = Some(TMin::Value(tv));
++                    }
++                } else if const_u32(&v.src[1]) == Some(0) {
++                    tmin = Some(TMin::Zero);
++                }
++            }
++            // `t >= tmin` (hit if >= tmin) or `t >= tmax` (miss if >= tmax)
++            "v_cmp_ge_f32" if s0 == Some(v_t) => {
++                if let Some(tv) = s1 {
++                    if is_tmax_val(tv) {
++                        tmax_in_tri = Some(tv);
++                    } else if !ir.def_block.get(&tv).is_some_and(|b| loop_blocks.contains(b)) {
++                        tmin = Some(TMin::Value(tv));
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++    let tmin = tmin.ok_or("cannot determine TMin in triangle block")?;
++
++    // 7c. Check if there is a non-opaque check `v_cmpx_ne_u32 exec, 1, v_opaque`
++    //     in `tri_block` or its immediate accepted-hit successor `tri_accept_block`!
++    //     First find `tri_accept_block` (if `tri_block` branches on `s_cbranch_execz`
++    //     for `t in [tmin, tmax] && !culled`).
++    let tri_accept_block = match st.exits[tri_block] {
++        LaneExit::Branch { taken, not_taken, .. } => {
++            // Look for which successor computes `v_and_or_b32 ..., 1, ...` or `v_cmp_lt_f32 0, inv_d`
++            // (and is NOT the box-node block `v_and_b32 ..., 14, ...`).
++            let is_accept = |b: usize| {
++                loop_blocks.contains(&b)
++                    && p.blocks[b].insts.iter().any(|inst| {
++                        inst.name() == "v_cmpx_ne_u32"
++                            || (inst.name() == "v_cmp_lt_f32"
++                                && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2 && read_op(inst, &v.src[1]) == Some(inv_d)))
++                            || (matches!(inst.name(), "v_mul_f32" | "v_mul_legacy_f32")
++                                && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2
++                                    && (read_op(inst, &v.src[0]) == Some(inv_d)
++                                        || read_op(inst, &v.src[1]) == Some(inv_d))))
++                            || (inst.name() == "v_mov_b32"
++                                && matches!(&inst.fields, Fields::Valu(v) if v.src.len() == 1 && read_op(inst, &v.src[0]) == Some(v_t)))
++                    })
++            };
++            if is_accept(not_taken) {
++                Some(not_taken)
++            } else if is_accept(taken) {
++                Some(taken)
++            } else {
++                None
++            }
++        }
++        _ => None,
++    };
++
++    // Look for `v_cmpx_ne_u32 exec..., 1, v_opaque` in `tri_accept_block` (or `tri_block`).
++    let search_blk = tri_accept_block.unwrap_or(tri_block);
++    let nonop_idx = p.blocks[search_blk].insts.iter().position(|inst| {
++        inst.name() == "v_cmpx_ne_u32"
++            && matches!(&inst.fields, Fields::Valu(v) if v.src.len() >= 2 && const_u32(&v.src[0]) == Some(1))
++    });
++
++    // Helper: identify `cand_u`, `cand_v`, `cand_ff` computed in `search_blk` (before `nonop_idx` or whole block).
++    let scan_end = nonop_idx.unwrap_or(p.blocks[search_blk].insts.len());
++    let mut cand_u = None;
++    let mut cand_v = None;
++    let mut cand_ff = None;
++    let mut opaque_sets_state_zero = false;
++    for inst in &p.blocks[search_blk].insts[..scan_end] {
++        let name = inst.name();
++        if matches!(name, "v_mul_legacy_f32" | "v_mul_f32")
++            && let Fields::Valu(v) = &inst.fields
++            && v.src.len() >= 2
++        {
++            let a = read_op(inst, &v.src[0]);
++            let b = read_op(inst, &v.src[1]);
++            if (a == Some(inv_d) && b.is_some_and(|x| u_num_vals.contains(&x)))
++                || (b == Some(inv_d) && a.is_some_and(|x| u_num_vals.contains(&x)))
++            {
++                cand_u = primary_write(inst);
++            } else if (a == Some(inv_d) && b.is_some_and(|x| v_num_vals.contains(&x)))
++                || (b == Some(inv_d) && a.is_some_and(|x| v_num_vals.contains(&x)))
++            {
++                cand_v = primary_write(inst);
++            }
++        }
++        if name == "v_xor_b32"
++            && let Fields::Valu(v) = &inst.fields
++            && v.src.len() >= 2
++        {
++            // Check if one input is `v_cndmask_b32(..., 0xff, 0xfe, ...)`!
++            let is_fe_ff = |op: &Operand| {
++                read_op(inst, op)
++                    .and_then(|val| ir.def_inst.get(&val).copied())
++                    .is_some_and(|s| {
++                        let di = ir.inst(s);
++                        di.name() == "v_cndmask_b32"
++                            && matches!(&di.fields, Fields::Valu(dv) if dv.src.len() >= 2
++                                && (const_u32(&dv.src[0]) == Some(0xff)
++                                    || const_u32(&dv.src[1]) == Some(0xff)))
++                    })
++            };
++            if is_fe_ff(&v.src[0]) || is_fe_ff(&v.src[1]) {
++                cand_ff = primary_write(inst);
++            }
++        }
++        // Check for `v_cndmask_b32 v_state, 0, 3, miss` OR `v_cndmask_b32 v_state, 3, 0, hit`
++        // (in opaque-only `tri_block`) feeding the latch state check!
++        if name == "v_cndmask_b32"
++            && let Fields::Valu(v) = &inst.fields
++            && v.src.len() >= 2
++            && ((const_u32(&v.src[0]) == Some(0) && const_u32(&v.src[1]) == Some(3))
++                || (const_u32(&v.src[0]) == Some(3) && const_u32(&v.src[1]) == Some(0)))
++            && let Some(w) = primary_write(inst)
++            && feeds_latch_state_check(ir, w, loop_blocks)
++        {
++            opaque_sets_state_zero = true;
++        }
++    }
++    if let Some(ni) = nonop_idx
++        && ni > 0
++    {
++        // Check last few instructions before `v_cmpx_ne_u32` for `v_mov_b32 v_state, 0`
++        // where `v_state` is later compared against 3 (`v_cmp[x]_ne_u32 ..., 3, v_state`)!
++        for inst in &p.blocks[search_blk].insts[ni.saturating_sub(4)..ni] {
++            if inst.name() == "v_mov_b32"
++                && let Fields::Valu(v) = &inst.fields
++                && v.src.len() == 1
++                && const_u32(&v.src[0]) == Some(0)
++                && let Some(w) = primary_write(inst)
++                && feeds_latch_state_check(ir, w, loop_blocks)
++            {
++                opaque_sets_state_zero = true;
++            }
++        }
++    }
++
++    // 7d. If NO non-opaque callback (`nonop_idx.is_none()`):
++    //     Detect `RAY_FLAG_CULL_NON_OPAQUE` / `CULL_OPAQUE` (when `tri_block` is
++    //     pre-filtered by `v_and_or_b32(..., tri_dw12, 1, ...) == 1` as in
++    //     `CS_ComputeClosestDepth`), and trace which header PHIs are updated!
++    if nonop_idx.is_none() {
++        let mut cull_non_opaque = false;
++        let mut cull_opaque = false;
++        let check_blks: Vec<usize> = std::iter::once(tri_block)
++            .chain(p.blocks[tri_block].preds.iter().copied().filter(|pr| loop_blocks.contains(pr)))
++            .collect();
++        for cb in check_blks {
++            for inst in &p.blocks[cb].insts {
++                if inst.name() == "v_and_or_b32"
++                    && let Fields::Valu(v) = &inst.fields
++                    && v.src.len() >= 3
++                    && const_u32(&v.src[1]) == Some(1)
++                    && read_op(inst, &v.src[0]).is_some_and(|x| leaf.tri_dw12_vals.contains(&x))
++                    && let Some(op_v) = primary_write(inst)
++                    && let Some(uses) = ir.inst_uses.get(&op_v)
++                {
++                    for &u in uses {
++                        if u.0 != cb {
++                            continue;
++                        }
++                        let ui = ir.inst(u);
++                        if let Fields::Valu(uv) = &ui.fields
++                            && uv.src.len() >= 2
++                            && (const_u32(&uv.src[0]) == Some(1) || const_u32(&uv.src[1]) == Some(1))
++                        {
++                            if matches!(ui.name(), "v_cmp_eq_u32" | "v_cmpx_eq_u32") {
++                                cull_non_opaque = true;
++                            } else if matches!(ui.name(), "v_cmp_ne_u32" | "v_cmpx_ne_u32") {
++                                cull_opaque = true;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        let mut hit_tri_phi = None;
++        let mut hit_inst_phi = None;
++        let mut hit_u_phi = None;
++        let mut hit_v_phi = None;
++        let mut hit_ff_phi = None;
++
++        for inst in &p.blocks[search_blk].insts {
++            let Some(w) = primary_write(inst) else { continue };
++            let target_phi = find_updated_header_phi(ir, w, header, loop_blocks);
++            let Some(phi_v) = target_phi else { continue };
++            if tmax_phi == Some(phi_v) {
++                continue;
++            }
++            // Check what value `inst` assigns to `phi_v` on hit!
++            let assigned = match (inst.name(), &inst.fields) {
++                ("v_mov_b32", Fields::Valu(v)) if v.src.len() == 1 => read_op(inst, &v.src[0]),
++                ("v_cndmask_b32", Fields::Valu(v)) if v.src.len() >= 2 => {
++                    let s0 = read_op(inst, &v.src[0]);
++                    let s1 = read_op(inst, &v.src[1]);
++                    if s0.and_then(|x| ir.trace_to_header_phi(x, header, loop_blocks)) == Some(phi_v) {
++                        s1
++                    } else {
++                        s0
++                    }
++                }
++                _ => Some(w),
++            };
++            let Some(a) = assigned else { continue };
++            if leaf.cur_tri_vals.contains(&a) || leaf.cur_tri_vals.contains(&ir.strip_mov(a)) {
++                hit_tri_phi = Some(phi_v);
++            } else if leaf.cur_inst_vals.contains(&a) || leaf.cur_inst_vals.contains(&ir.strip_mov(a)) {
++                hit_inst_phi = Some(phi_v);
++            } else if cand_u.is_some_and(|u| a == u || w == u) {
++                hit_u_phi = Some(phi_v);
++            } else if cand_v.is_some_and(|vv| a == vv || w == vv) {
++                hit_v_phi = Some(phi_v);
++            } else if cand_ff.is_some_and(|ff| a == ff || w == ff) {
++                hit_ff_phi = Some(phi_v);
++            }
++        }
++
++        let mut hit_and_cb_blocks = HashSet::from([tri_block, search_blk]);
++        if let Some(ab) = tri_accept_block {
++            hit_and_cb_blocks.insert(ab);
++        }
++        return Ok(TriHitInfo {
++            tmin,
++            accept_first_hit: opaque_sets_state_zero,
++            cull_non_opaque,
++            cull_opaque,
++            hit_tri_phi,
++            hit_inst_phi,
++            hit_u_phi,
++            hit_v_phi,
++            hit_ff_phi,
++            callback: None,
++            flags_phi,
++            hit_and_cb_blocks,
++        });
++    }
++
++    // 7e. Non-opaque callback exists at `(search_blk, ni)`!
++    let ni = nonop_idx.unwrap();
++    let (cb_kind, tri_merge_block, cb_inst_sites) =
++        extract_callback_region(p, st, ir, search_blk, ni, loop_blocks)?;
++
++    // Determine committed hit PHIs updated at `tri_merge_block` (right after `s_mov_b32/64 exec, saved`!).
++    let mut hit_tri_phi = None;
++    let mut hit_inst_phi = None;
++    let mut hit_u_phi = None;
++    let mut hit_v_phi = None;
++    let mut hit_ff_phi = None;
++
++    // Look at `v_mov_b32` writes in `tri_merge_block` (after the inline callback end, or whole block).
++    let merge_start = match &cb_kind {
++        CallbackKind::Blocks { .. } => 0,
++        CallbackKind::Inline { end, .. } => *end,
++    };
++
++    // Also inspect the `v_cndmask_b32` instructions at the tail of the callback
++    // (selecting between `old_committed` and `cand_*` based on commit mask!)!
++    let mut commit_decision = None;
++    let mut abort_on_commit = false;
++
++    // Gather all values defined in `cb_inst_sites` that select `v_t` vs `tmax_old`!
++    let tmax_old = tmax_in_tri.or(tmax_phi).unwrap_or(v_t);
++    let mut committed_tri_old = None;
++    let mut committed_inst_old = None;
++    let mut committed_u_old = None;
++    let mut committed_v_old = None;
++    let mut committed_ff_old = None;
++
++    // Identify `v_cndmask_b32` at the end of callback that feeds `tmax_phi`!
++    for &site in cb_inst_sites.iter().rev() {
++        let inst = ir.inst(site);
++        if inst.name() != "v_cndmask_b32" {
++            continue;
++        }
++        let Fields::Valu(v) = &inst.fields else {
++            continue;
++        };
++        if v.src.len() < 3 {
++            continue;
++        }
++        let Some(w) = primary_write(inst) else { continue };
++        let s0 = read_op(inst, &v.src[0]);
++        let s1 = read_op(inst, &v.src[1]);
++        let Some(mask_val) = read_op(inst, &v.src[2]) else { continue };
++
++        // Check if this `cndmask` selects `v_t` vs `tmax_old`!
++        let s0_is_t = s0 == Some(v_t);
++        let s1_is_t = s1 == Some(v_t);
++        let s0_is_old = s0.is_some_and(|x| x == tmax_old || is_tmax_val(x));
++        let s1_is_old = s1.is_some_and(|x| x == tmax_old || is_tmax_val(x));
++        if (s1_is_t && s0_is_old) || (s0_is_t && s1_is_old) {
++            let invert = s0_is_t;
++            commit_decision = Some(CommitDecision::Mask { mask_val, invert });
++            break;
++        }
++        let _ = w;
++    }
++
++    // If no `cndmask` selected `v_t`, check if `v_t` flows unconditionally to `tmax_phi` (Always) or never (Never).
++    let commit_decision = match commit_decision {
++        Some(d) => d,
++        None => {
++            // Check if any instruction in `tri_merge_block[merge_start..]` copies `v_t` to `tmax_phi`.
++            let direct_t = p.blocks[tri_merge_block].insts[merge_start..]
++                .iter()
++                .any(|inst| {
++                    inst.name() == "v_mov_b32"
++                        && matches!(&inst.fields, Fields::Valu(v) if v.src.len() == 1 && read_op(inst, &v.src[0]) == Some(v_t))
++                });
++            if direct_t {
++                CommitDecision::Always
++            } else {
++                CommitDecision::Never
++            }
++        }
++    };
++
++    // Check `cndmask` instructions using the same `commit_decision` mask to identify
++    // `hit_tri_phi`, `hit_inst_phi`, `hit_u_phi`, `hit_v_phi`, `hit_ff_phi`, AND `abort_on_commit`!
++    if let CommitDecision::Mask { mask_val, invert } = commit_decision {
++        for &site in &cb_inst_sites {
++            let inst = ir.inst(site);
++            if inst.name() != "v_cndmask_b32" {
++                continue;
++            }
++            let Fields::Valu(v) = &inst.fields else { continue };
++            if v.src.len() < 3 || read_op(inst, &v.src[2]) != Some(mask_val) {
++                continue;
++            }
++            let Some(w) = primary_write(inst) else { continue };
++            let (old_op, new_op) = if !invert {
++                (&v.src[0], &v.src[1])
++            } else {
++                (&v.src[1], &v.src[0])
++            };
++            // Check `v_cndmask_b32 v_state, 3, 0, mask` (abort on commit!).
++            if const_u32(old_op) == Some(3) && const_u32(new_op) == Some(0) {
++                abort_on_commit = true;
++                continue;
++            }
++            let Some(old_v) = read_op(inst, old_op) else { continue };
++            let Some(new_v) = read_op(inst, new_op) else { continue };
++            let Some(phi_v) = ir.trace_to_header_phi(old_v, header, loop_blocks) else {
++                continue;
++            };
++            if tmax_phi == Some(phi_v) {
++                continue;
++            }
++            let new_stripped = ir.strip_mov(new_v);
++            if leaf.cur_tri_vals.contains(&new_v) || leaf.cur_tri_vals.contains(&new_stripped) {
++                hit_tri_phi = Some(phi_v);
++                committed_tri_old = Some(old_v);
++            } else if leaf.cur_inst_vals.contains(&new_v) || leaf.cur_inst_vals.contains(&new_stripped) {
++                hit_inst_phi = Some(phi_v);
++                committed_inst_old = Some(old_v);
++            } else if cand_u.is_some_and(|u| new_v == u || new_stripped == u) {
++                hit_u_phi = Some(phi_v);
++                committed_u_old = Some(old_v);
++            } else if cand_v.is_some_and(|vv| new_v == vv || new_stripped == vv) {
++                hit_v_phi = Some(phi_v);
++                committed_v_old = Some(old_v);

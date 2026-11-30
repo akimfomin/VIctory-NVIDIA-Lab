@@ -39,7 +39,7 @@ jobs:
             test "$(git rev-parse 'HEAD^{tree}')" = "$expected"
             git rm --cached -r --ignore-unmatch -- .github/workflows crates/victory-formats/src/bcpack-tables.bin >&2
             notice="$(git hash-object -w "$review/docs/SOURCE.md")"
-            authors="$(git hash-object -w "$review/AUTHORS.json")"
+            authors="$(tr -d '\r' < "$review/AUTHORS.json" | git hash-object -w --stdin)"
             git update-index --add --cacheinfo "100644,$notice,PORTBRIDGE-SOURCE.md"
             git update-index --add --cacheinfo "100644,$authors,PORTBRIDGE-AUTHORS.json"
             if git ls-files | grep -Ei '\.(bin|dll|exe|xvc|zip|7z|rpf|pdb|dat|pfx|pem|mp4|png|jpe?g)$'; then
@@ -68,4 +68,21 @@ jobs:
           set -euo pipefail
           authorization="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::$authorization"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $authorization" push --atomic https://github.com/akimfomin/VIctory-NVIDIA-Lab.git refs/heads/stable/control refs/heads/experiment/hardware-rt
+          destination=https://github.com/akimfomin/VIctory-NVIDIA-Lab.git
+          unpublished=()
+          for ref in refs/heads/stable/control refs/heads/experiment/hardware-rt; do
+            remote="$(git ls-remote --heads "$destination" "$ref")"
+            if test -z "$remote"; then
+              unpublished+=("$ref")
+              continue
+            fi
+            git fetch --depth=1 "$destination" "$ref"
+            if ! git diff --exit-code --stat "$ref^{tree}" 'FETCH_HEAD^{tree}'; then
+              echo "::error::Published $ref differs from the reviewed source tree. Use a new reviewed source revision for an intentional update."
+              exit 1
+            fi
+            echo "$ref already matches the reviewed source tree"
+          done
+          if (("${#unpublished[@]}")); then
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $authorization" push --atomic "$destination" "${unpublished[@]}"
+          fi

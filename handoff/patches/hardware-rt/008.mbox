@@ -1,0 +1,645 @@
+From f5fd390cd01340bb1c06ef6e3f928a1b7b7d6022 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:23:06 +0300
+Subject: [PATCH] Read the shader fingerprint source root from the running
+ Cargo build
+
+
+diff --git a/crates/victory-shader/build.rs b/crates/victory-shader/build.rs
+index b1021250..e1c76d27 100644
+--- a/crates/victory-shader/build.rs
++++ b/crates/victory-shader/build.rs
+@@ -32,7 +32,9 @@ fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
+ }
+ 
+ fn main() {
+-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
++    // Cargo may reuse the build-script binary across worktrees sharing a target.
++    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
++    let src = Path::new(&manifest).join("src");
+     println!("cargo:rerun-if-changed=src");
+     println!("cargo:rerun-if-changed=Cargo.toml");
+     let mut list = Vec::new();
+From 36c22ca35a24da5d3e09dc4a5412892baa10eb4b Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:23:07 +0300
+Subject: [PATCH] Keep RayQuery translation opt-in and preserve stock geometry
+ inputs
+
+
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 366f5d06..fa20f32a 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -579,9 +579,7 @@ impl HostPipeline {
+                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
+                             || slot == victory_shader::emit::SLOT_MEMORY
+-                            // (a hardware ray tracing structure, `VICTORY_HW_RT`)
+-                            || (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+-                                .contains(&slot)
++                            || t.ray_queries.tlas_srvs.iter().any(|&(native_slot, _, _)| native_slot == slot)
+                     };
+                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                         // A one-view table: the view's size bounds the
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 8d2fe93c..3a6c65b2 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -168,11 +168,6 @@ fn build() -> [u8; 32] {
+         if victory_shader::emit::constants_raw() {
+             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+         }
+-        // Hardware ray tracing (`VICTORY_HW_RT=1`): traversal loops lifted to
+-        // `RayQuery`. Only when on, as above.
+-        if victory_shader::emit::hw_rt() {
+-            bytes.extend_from_slice(b"VICTORY_HW_RT=1\0");
+-        }
+         bytes
+     });
+     let mut hash = blake3::Hasher::new();
+@@ -1006,8 +1001,6 @@ mod tests {
+             "VICTORY_RDNA_FLOAT",
+             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
+             "VICTORY_PORT_CBV",
+-            // Hardware ray tracing: keyed only when on, as VICTORY_PORT_CBV.
+-            "VICTORY_HW_RT",
+         ];
+         // What it says or writes out beside a translation, the host it is told
+         // of (`host_settings` holds what it learns of it), where its tools are,
+@@ -1016,6 +1009,7 @@ mod tests {
+             "VICTORY_WAVE_WHY",
+             "VICTORY_HW_RT_WHY",
+             "VICTORY_KNOWN_SHADERS",
++            "VICTORY_RT_TEST_FILTER",
+             "VICTORY_FOLD_DUMP",
+             "VICTORY_DESC_WHY",
+             "VICTORY_EMIT_DUMP",
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 4b2851bd..c2a2a618 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -157,6 +157,15 @@ fn counted_in_threads(parts: &Parts) -> bool {
+ /// past the thread count (early return when safe, else `partial_active`).
+ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+     let plan = rayquery::analyze(parts);
++    if plan.uses_synthetic_attributes() {
++        let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
++        l.ray_queries = super::RayQueries {
++            found: plan.found,
++            why: Some("lift requires synthetic triangle or geometry attributes".to_owned()),
++            ..Default::default()
++        };
++        return Ok(l);
++    }
+     if !plan.is_active() {
+         let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
+         l.ray_queries = plan.counts();
+@@ -198,7 +207,11 @@ fn lower_with(parts: &Parts, counted: bool, plan: rayquery::Plan) -> Result<Lowe
+                     });
+                 }
+                 if lift {
+-                    plan = Some(rayquery::analyze(parts));
++                    let next = rayquery::analyze(parts);
++                    if next.uses_synthetic_attributes() {
++                        return Err(ShaderError::Unsupported { offset: 0, what: "lift requires synthetic geometry on retry" });
++                    }
++                    plan = Some(next);
+                 }
+             }
+             Err(Stop::Fail(e)) => return Err(e),
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 5376299c..36d38385 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -286,25 +286,30 @@ thread_local! {
+     pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+ }
+ 
+-/// `VICTORY_HW_RT=1` (off by default; being measured): hardware ray tracing.
+-/// The console's traversal loops of the title's ray-tracing compute programs
+-/// (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are lifted
+-/// to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
+-/// (`lower/rayquery.rs`); a loop that is not keeps the software traversal
+-/// (`intersect.rs`). The host builds the acceleration structures from the
+-/// title's `XboxBvhBuilder` calls (`victory-gpu` `hwrt.rs`) and reads this
+-/// same variable (`victory_gpu::hwrt::requested`). Not with
+-/// `VICTORY_BVH_BUILDER=1` (the host keeps hardware RT and says so). Part of
+-/// the translation: the shader cache keys on it. (Ported from
+-/// Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c/61e389e0; original by dakisback2
+-/// 85b0b11b, ecc49d5b and 72f8316a.)
+-pub fn hw_rt() -> bool {
++thread_local! {
++    static RAY_QUERY_TRANSLATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++fn hw_rt() -> bool {
+     #[cfg(test)]
+     if let Some(on) = TEST_HW_RT.get() {
+         return on;
+     }
+-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
++    RAY_QUERY_TRANSLATION.get()
++}
++
++/// Produces a separate RayQuery candidate. The caller must verify scene and
++/// shader parity before use and keep the original translation for fallback.
++pub fn translate_ray_queries(container: &[u8]) -> Result<HostShader, ShaderError> {
++    struct Restore(bool);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            RAY_QUERY_TRANSLATION.set(self.0);
++        }
++    }
++
++    let _restore = Restore(RAY_QUERY_TRANSLATION.replace(true));
++    translate(container)
+ }
+ 
+ /// What became of a compute program's ray queries with [`hw_rt`].
+diff --git a/crates/victory-shader/src/emit/rayquery.rs b/crates/victory-shader/src/emit/rayquery.rs
+index 47fb3265..452646fd 100644
+--- a/crates/victory-shader/src/emit/rayquery.rs
++++ b/crates/victory-shader/src/emit/rayquery.rs
+@@ -340,6 +340,12 @@ impl Plan {
+         !self.query_list.is_empty()
+     }
+ 
++    pub(super) fn uses_synthetic_attributes(&self) -> bool {
++        self.attr_loads.values().any(|load| {
++            matches!(load.kind, AttrKind::SynthTriVertex(_) | AttrKind::ConstU32(_))
++        })
++    }
++
+     /// The counters of this plan.
+     pub(super) fn counts(&self) -> super::super::RayQueries {
+         super::super::RayQueries {
+diff --git a/crates/victory-shader/src/emit/rayquery_tests.rs b/crates/victory-shader/src/emit/rayquery_tests.rs
+index e8a8d4f3..8d4cf1bf 100644
+--- a/crates/victory-shader/src/emit/rayquery_tests.rs
++++ b/crates/victory-shader/src/emit/rayquery_tests.rs
+@@ -205,8 +205,12 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
+         return;
+     };
+     let bytes = std::fs::read(&path).expect("the shader cache");
+-    let _g = HwRt::on(true);
+-    let mut v = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
++    let _wave = HwRt(None, lower::TEST_HOST_WAVE.replace(Some(32)));
++    let filter = std::env::var("VICTORY_RT_TEST_FILTER").unwrap_or_default();
++    let selected: Vec<_> = filter.split(',').filter(|item| !item.is_empty()).collect();
++    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
++        .expect("the official DXIL validator");
++    let mut checked = std::collections::HashSet::new();
+     let (mut programs, mut whole, mut partly, mut none, mut failed, mut invalid) = (0, 0, 0, 0, 0, 0);
+     let (mut found, mut lifted) = ([0u32; 2], [0u32; 2]);
+     let mut reasons: std::collections::BTreeMap<String, u32> = Default::default();
+@@ -217,6 +221,10 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
+         pos += 37;
+         let Some(container) = bytes.get(pos..pos + len) else { break };
+         pos += len;
++        let short: String = hash.iter().map(|b| format!("{b:02x}")).collect();
++        if !selected.is_empty() && !selected.contains(&short.as_str()) {
++            continue;
++        }
+         let Ok(c) = crate::dxbc::Container::parse(container) else { continue };
+         let Some(part) = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC)) else {
+             continue;
+@@ -230,9 +238,11 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
+         if !walks {
+             continue;
+         }
++        if !checked.insert(short.clone()) {
++            continue;
++        }
+         programs += 1;
+-        let short: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+-        match super::translate(container) {
++        match super::translate_ray_queries(container) {
+             Ok(mut hs) => {
+                 let rq = &hs.ray_queries;
+                 for k in 0..2 {
+@@ -248,10 +258,14 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
+                     (n, m) if n == m => whole += 1,
+                     _ => partly += 1,
+                 }
+-                eprintln!("{short} lifted {n} of {m} (bvh64 {}/{}, bvh32 {}/{}) {:?}", rq.lifted[0], rq.found[0], rq.lifted[1], rq.found[1], rq.why);
+-                if n > 0
+-                    && let Some(v) = v.as_mut()
+-                    && let Err(e) = v.validate(&mut hs.dxil)
++                eprintln!("{short} lifted {n} of {m} (bvh64 {}/{}, bvh32 {}/{}) {:?} scenes={:?}",
++                    rq.lifted[0], rq.found[0], rq.lifted[1], rq.found[1], rq.why, rq.tlas_srvs);
++                if n == 0 && m != 0 {
++                    let original = super::translate(container).expect("stock traversal translates");
++                    assert_eq!(original.dxil, hs.dxil, "fallback differs for {short}");
++                    assert!(rq.tlas_srvs.is_empty());
++                }
++                if n > 0 && let Err(e) = validator.validate(&mut hs.dxil)
+                 {
+                     invalid += 1;
+                     eprintln!("  {short} does not validate: {e}");
+@@ -270,5 +284,6 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
+     for (why, n) in &reasons {
+         eprintln!("  {n:5} {why}");
+     }
++    assert!(selected.iter().all(|&hash| checked.contains(hash)), "every requested ray shader is present");
+     assert_eq!(invalid, 0, "every lifted program validates");
+ }
+From d9386fa55584988f2b4cf6a157a8646783289f59 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:05:54 +0300
+Subject: [PATCH] Correlate native scene generations with the hot trace passes
+
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 8f75aa02..492677b0 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -5897,6 +5897,15 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
+     (address != 0).then_some(address)
+ }
+ 
++pub(crate) fn acceleration_structure_address(view: &View) -> Option<u64> {
++    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
++    match view {
++        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => view_address(view),
++        View::Placed(false, _, desc) if desc[1] == STRUCTURE => view_address(view),
++        _ => None,
++    }
++}
++
+ pub(super) fn placed_shape_address_code(unordered: bool, resource: &[u32; 14], rest: &[u32; 14]) -> u64 {
+     const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+     if !unordered && rest[1] == STRUCTURE {
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index bcfd2180..b7e651f5 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2385,6 +2385,33 @@ impl State {
+         }
+     }
+ 
++    fn audit_title_scene(&self, list: &HostList, stage: &crate::pipeline::host::Stage) {
++        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++        let pass = match stage.shader.hash.as_str() {
++            "f22a76fcb967ee59" => 0,
++            "6d7fe7745ab9c6d8" => 1,
++            _ => return,
++        };
++        let frame = crate::frame::current();
++        static NEXT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++        if NEXT[pass].fetch_update(Relaxed, Relaxed, |next| (frame >= next).then_some(frame.saturating_add(96))).is_err() {
++            return;
++        }
++        let mut views = std::collections::BTreeMap::new();
++        for word in &stage.translated().host.user_data {
++            if word.root != RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
++                continue;
++            }
++            if let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(word.slot))
++                && let Some(view) = crate::descriptor::view(table + u64::from(word.dword) * 4)
++                && let Some(address) = crate::descriptor::host::acceleration_structure_address(&view)
++            {
++                views.insert((word.slot, word.dword), address);
++            }
++        }
++        crate::dxr::native_scene::audit_title_scene(list, pass as u32, views.into_values().collect());
++    }
++
+     /// For a shader that reads title memory by address
+     /// ([`crate::memory`]): its directory, fault notes and view slots,
+     /// with the pages made ready of the root views the list has set and of
+@@ -2781,6 +2808,9 @@ impl State {
+                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                     return false;
+                 };
++                if compute && crate::dxr::native_scene::enabled() {
++                    self.audit_title_scene(list, stage);
++                }
+                 Some(ready)
+             } else {
+                 None
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index a405c2f1..70c27064 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -171,6 +171,19 @@ pub(crate) fn enabled() -> bool {
+     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_BVH_NATIVE_SCENE").is_some_and(|v| v == "1"))
+ }
+ 
++pub(crate) fn audit_title_scene(list: &HostList, pass: u32, addresses: Vec<u64>) {
++    list.defer_host(move || {
++        let mut masks = Vec::with_capacity(addresses.len());
++        let state = ledger();
++        for &address in &addresses {
++            masks.push(state.scenes.ready(address).and_then(|scene| {
++                state.bindings.still_current(&scene.models).then_some(scene.opaque_mask)
++            }));
++        }
++        tracing::info!(pass, views = addresses.len(), ready_masks = ?masks, "bvh title pass scene bindings");
++    });
++}
++
+ pub(super) fn allocation_epoch() -> u64 {
+     ledger().allocation_epochs.capture()
+ }
+From 11ec3434eac03c25a638ae805b59db9ca616da7f Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:16:11 +0300
+Subject: [PATCH] Trace live RayQuery inputs by their exact title scene
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 70c27064..9c2be987 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -17,6 +17,7 @@ use windows::core::Interface;
+ const MAX_BINDINGS: usize = 4096;
+ const MAX_INSTANCES: u32 = 65_535;
+ const MAX_CHECKS: u32 = 16;
++const MAX_SCENE_TAGS: usize = 256;
+ const MIN_MODELS: u32 = 384;
+ const FRAME_SPACING: u64 = 32;
+ const STARTUP_CHECKS: u32 = 4;
+@@ -110,6 +111,8 @@ struct Ledger {
+     scenes: Bindings<NativeScene>,
+     copy_origins: HashMap<u64, CopyOrigin>,
+     build_origins: HashMap<u64, BuildEvidence>,
++    scene_tags: HashMap<u64, u16>,
++    title_scene_addresses: [Vec<u64>; 2],
+ }
+ 
+ #[derive(Clone)]
+@@ -132,6 +135,19 @@ pub(super) enum BuildEvidence {
+ }
+ 
+ impl Ledger {
++    /// Run-local labels correlate observations without recording addresses.
++    fn scene_tag(&mut self, at: u64) -> Option<u16> {
++        if let Some(&tag) = self.scene_tags.get(&at) {
++            return Some(tag);
++        }
++        if self.scene_tags.len() >= MAX_SCENE_TAGS {
++            return None;
++        }
++        let tag = (self.scene_tags.len() + 1) as u16;
++        self.scene_tags.insert(at, tag);
++        Some(tag)
++    }
++
+     fn note_build(&mut self, at: u64, evidence: BuildEvidence) {
+         if self.build_origins.len() < MAX_BUILD_ORIGINS || self.build_origins.contains_key(&at) {
+             self.build_origins.insert(at, evidence);
+@@ -160,6 +176,7 @@ static LEDGER: LazyLock<Mutex<Ledger>> =
+         generation: 0, allocation_epochs: AllocationEpochs::default(),
+         bindings: Bindings::new(), scenes: Bindings::new(), copy_origins: HashMap::new(),
+         build_origins: HashMap::new(),
++        scene_tags: HashMap::new(), title_scene_addresses: Default::default(),
+     }));
+ 
+ fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
+@@ -173,14 +190,22 @@ pub(crate) fn enabled() -> bool {
+ 
+ pub(crate) fn audit_title_scene(list: &HostList, pass: u32, addresses: Vec<u64>) {
+     list.defer_host(move || {
+-        let mut masks = Vec::with_capacity(addresses.len());
+-        let state = ledger();
++        let mut state = ledger();
++        let mut scene_views = Vec::with_capacity(addresses.len());
+         for &address in &addresses {
+-            masks.push(state.scenes.ready(address).and_then(|scene| {
+-                state.bindings.still_current(&scene.models).then_some(scene.opaque_mask)
+-            }));
++            let tag = state.scene_tag(address);
++            let status = match state.scenes.ready(address) {
++                Some(scene) if state.bindings.still_current(&scene.models) => ("current", scene.opaque_mask),
++                Some(_) => ("stale", 0),
++                None if state.scenes.contains(address) => ("pending", 0),
++                None => ("absent", 0),
++            };
++            scene_views.push((tag, status.0, status.1));
++        }
++        tracing::info!(pass, views = ?scene_views, "bvh title pass scene bindings");
++        if let Some(views) = state.title_scene_addresses.get_mut(pass as usize) {
++            views.clone_from(&addresses);
+         }
+-        tracing::info!(pass, views = addresses.len(), ready_masks = ?masks, "bvh title pass scene bindings");
+     });
+ }
+ 
+@@ -559,20 +584,29 @@ pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs,
+     if models < MIN_MODELS {
+         return false;
+     }
+-    if !CADENCE.lock().unwrap_or_else(|e| e.into_inner()).allow(
+-        crate::frame::current(), models, LAST_PUBLISHED.load(Relaxed),
+-    ) {
+-        return false;
+-    }
+-    let (generation, exact_ranges, entries) = {
+-        let state = ledger();
++    let (generation, exact_ranges, entries, scene_tag) = {
++        let mut state = ledger();
++        let mut watched = state.title_scene_addresses.iter().flatten().peekable();
++        let focused = watched.peek().is_some();
++        let watched_here = watched.any(|&at| at == destination.0);
++        if focused && !watched_here {
++            return false;
++        }
++        if !CADENCE.lock().unwrap_or_else(|e| e.into_inner()).allow(
++            crate::frame::current(), models, LAST_PUBLISHED.load(Relaxed),
++        ) {
++            return false;
++        }
+         let entries = state.bindings.snapshot_with_proof();
+         if entries.is_empty() {
+             return false;
+         }
+-        (state.generation, state.bindings.exact_len(), entries)
++        let tag = state.scene_tag(destination.0);
++        tracing::info!(scene_tag = ?tag, watched_here, instances = input.count,
++            "bvh target scene sample recorded");
++        (state.generation, state.bindings.exact_len(), entries, tag)
+     };
+-    match record_scene(list, state, input, range, generation, exact_ranges, entries, destination) {
++    match record_scene(list, state, input, range, generation, exact_ranges, entries, destination, scene_tag) {
+         Some(()) => true,
+         None => {
+             tracing::info!("bvh native scene could not prepare GPU resources");
+@@ -585,6 +619,7 @@ fn record_scene(
+     list: &HostList, state: &crate::draw::State, input: Inputs, range: (u64, u64),
+     generation: u64, exact_ranges: usize, entries: Vec<(u64, ID3D12Resource, bool)>,
+     destination: (u64, Extent, u64),
++    scene_tag: Option<u16>,
+ ) -> Option<()> {
+     let heap = view_heap(state)?;
+     let host = host()?;
+@@ -814,11 +849,11 @@ fn record_scene(
+                 // SAFETY: the verified entry owns this D3D12 buffer and
+                 // keeps it alive through the address query.
+                 let live = unsafe { current.tlas.GetGPUVirtualAddress() } != 0;
+-                tracing::info!(live, allowed_mask = current.mask, allowed_opaque_mask = current.opaque_mask,
++                tracing::info!(scene_tag = ?scene_tag, live, allowed_mask = current.mask, allowed_opaque_mask = current.opaque_mask,
+                     models = current.models.len(), "bvh private scene generation published");
+             }
+         }
+-        tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
++        tracing::info!(scene_tag = ?scene_tag, instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
+             used_models, changed_models, used_changes = used_changes.unwrap_or(u32::MAX),
+             header_unavailable, header_invalid, header_packed, header_expanded, header_live_updateable,
+             header_zero, header_other_type, header_size, header_updatable, header_compressed, header_kdop, header_remap, header_layout,
+From f8bd785f9f536172556586c0d88c7b0eb4201dfb Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:34:08 +0300
+Subject: [PATCH] Prepare separate RTX and original compute pipelines
+
+
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index fd41ce0f..459fe582 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -241,6 +241,41 @@ impl Shader {
+             .clone()
+     }
+ 
++    /// Build a separately named compute variant from the same shader.
++    /// Geometry and other guest resources still use the original interface.
++    fn ray_query_variant(&self) -> Result<Option<Arc<Self>>, String> {
++        let Some(stock) = self.translated() else { return Ok(None) };
++        let candidate = victory_shader::emit::translate_ray_queries(&self.container).map_err(|e| e.to_string())?;
++        let rays = &candidate.ray_queries;
++        if candidate.stage != victory_shader::HwStage::Cs || rays.tlas_srvs.is_empty()
++            || rays.found() == 0 || rays.lifted() != rays.found()
++        {
++            return Ok(None);
++        }
++        let tables = crate::draw::TablePlan::new(&stock.used, &candidate.root_indexed_views);
++        let translated = Translated {
++            host: candidate,
++            mesh_requires_link: false,
++            threads: stock.threads,
++            used: stock.used.clone(),
++            tables,
++            stores: stock.stores,
++            stores_by_address: stock.stores_by_address,
++            writes: stock.writes,
++            picks: Default::default(),
++        };
++        Ok(Some(Arc::new(Self {
++            stage: self.stage,
++            hash: format!("{}-ray-query", self.hash),
++            container: self.container.clone(),
++            ambient: self.ambient,
++            mirror: self.mirror,
++            translated: OnceLock::from(Some(translated)),
++            masked: false,
++            masked_twin: OnceLock::new(),
++        })))
++    }
++
+     /// The console programs of the container; `None` if they are not known.
+     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
+         use victory_shader::{Container, FourCC};
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index fa20f32a..fffce377 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -468,6 +468,48 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
+ }
+ 
+ impl HostPipeline {
++    /// Compile the native PSO next to the original. The next step is to
++    /// connect this candidate to queue-ordered scene validation.
++    pub(super) fn prepare_ray_query(stock: &Shader) -> Option<&'static Self> {
++        if stock.stage != "compute" || stock.hash != "f22a76fcb967ee59" {
++            return None;
++        }
++        static VARIANT: std::sync::OnceLock<Option<HostPipeline>> = std::sync::OnceLock::new();
++        VARIANT.get_or_init(|| {
++            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                let host = host()?;
++                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
++                // SAFETY: the versioned query writes exactly this data structure.
++                unsafe {
++                    host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5,
++                        (&raw mut options).cast(), size_of_val(&options) as u32)
++                }.ok()?;
++                if options.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 {
++                    return None;
++                }
++                let variant = match stock.ray_query_variant() {
++                    Ok(Some(variant)) => variant,
++                    Ok(None) => return None,
++                    Err(error) => {
++                        tracing::info!(%error, "hardware ray query variant could not translate");
++                        return None;
++                    }
++                };
++                let hardware = Self::new(&[variant], None)?;
++                let scene_views = &hardware.stages.first()?.translated().host.ray_queries.tlas_srvs;
++                tracing::info!(views = scene_views.len(), "hardware ray query pipeline prepared");
++                Some(hardware)
++            }));
++            match result {
++                Ok(pipeline) => pipeline,
++                Err(_) => {
++                    tracing::warn!("hardware ray query pipeline preparation panicked");
++                    None
++                }
++            }
++        }).as_ref()
++    }
++
+     /// A host pipeline for vertex and pixel shaders with the graphics
+     /// state `g`, or for one compute shader.
+     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+@@ -3050,3 +3092,33 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires RTX hardware and a local title shader cache"]
++fn ray_query_candidate_and_stock_create_distinct_compute_pipelines() {
++    use std::io::{Read, Seek, SeekFrom};
++
++    let path = std::env::var_os("VICTORY_KNOWN_SHADERS").expect("the private local shader cache path");
++    let mut file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
++    let mut header = [0u8; 37];
++    let mut container = None;
++    while file.read_exact(&mut header).is_ok() {
++        let len = u32::from_le_bytes(header[33..37].try_into().unwrap());
++        if header[1..9] == [0xf2, 0x2a, 0x76, 0xfc, 0xb9, 0x67, 0xee, 0x59] {
++            let mut bytes = vec![0; len as usize];
++            file.read_exact(&mut bytes).unwrap();
++            container = Some(bytes);
++            break;
++        }
++        file.seek(SeekFrom::Current(i64::from(len))).unwrap();
++    }
++    let shader = super::shader("compute", &container.expect("the hot shader in the private cache"));
++    let stock = HostPipeline::new(std::slice::from_ref(&shader), None).expect("the original compute PSO");
++    let native = HostPipeline::prepare_ray_query(&shader).expect("the RTX compute PSO");
++    assert_ne!(stock.pso, native.pso);
++    assert!(stock.stages[0].translated().host.ray_queries.tlas_srvs.is_empty());
++    let ray = &native.stages[0];
++    assert_eq!(ray.translated().host.ray_queries.tlas_srvs, [(230, 1, 8), (231, 1, 24), (232, 1, 48)]);
++    assert!(ray.root_srvs.iter().filter(|binding| (230..=232).contains(&binding.slot)).count() == 3);
++}
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 39eb67c1..4de1edc9 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -393,6 +393,11 @@ impl Pending {
+             let began = Instant::now();
+             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
++            if made.is_some() && crate::dxr::native_scene::enabled()
++                && let [stock] = self.shaders.as_slice()
++            {
++                HostPipeline::prepare_ray_query(stock);
++            }
+             made
+         });
+     }

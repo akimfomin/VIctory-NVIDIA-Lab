@@ -1,0 +1,602 @@
+From 89dcff470b65a5a4eaf07e7d4a42ae2040590190 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:20:25 +0300
+Subject: [PATCH] Check the native BLAS slots referenced by the submitted scene
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index e673de6a..8604af40 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -435,13 +435,16 @@ fn record_scene(
+         }
+     }).as_ref()?;
+     let (mapping, mapped) = list.upload(host, entries.len() as u64 * 16)?;
+-    let (zero, clear) = list.upload(host, 48)?;
++    let usage_words = entries.len().div_ceil(64);
++    let usage_bytes = (usage_words * 8) as u64;
++    let status_bytes = 48 + usage_bytes;
++    let (zero, clear) = list.upload(host, status_bytes)?;
+     let output = host.uav_buffer(range.1)?;
+-    let status = host.uav_buffer(48)?;
++    let status = host.uav_buffer(status_bytes)?;
+     let request_capacity = REQUESTS_PER_SCENE.min(input.count as usize);
+     let request_bytes = request_capacity as u64 * 8;
+     let requests = host.uav_buffer(request_bytes)?;
+-    let back = crate::texback::take_read_back(host, 16 + request_bytes)?;
++    let back = crate::texback::take_read_back(host, 16 + request_bytes + usage_bytes)?;
+     let header_back = crate::texback::take_read_back(host, 16)?;
+     let header_reasons_back = crate::texback::take_read_back(host, 16)?;
+     let mut read_ranges = Vec::with_capacity(entries.len() + 1);
+@@ -470,12 +473,12 @@ fn record_scene(
+             mapped.add(i * 16).cast::<[u64; 2]>().write_unaligned([*guest, address]);
+             list.keep(blas);
+         }
+-        clear.write_bytes(0, 48);
++        clear.write_bytes(0, status_bytes as usize);
+         l.ResourceBarrier(&[
+             crate::indirect::uav_barrier(), transition(&status, common, dst), transition(&output, common, uav),
+             transition(&requests, common, uav),
+         ]);
+-        l.CopyBufferRegion(&status, 0, &zero, 0, 48);
++        l.CopyBufferRegion(&status, 0, &zero, 0, status_bytes);
+         l.ResourceBarrier(&[transition(&status, dst, uav)]);
+         let rebind_time = crate::cardmeter::begin_named(l, "native RT instance rebind and header check");
+         kernel.record_paged(l, &heap.heap, &words, [
+@@ -496,6 +499,7 @@ fn record_scene(
+         l.ResourceBarrier(&[transition(&status, uav, src), transition(&requests, uav, src)]);
+         l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
+         l.CopyBufferRegion(back.resource(), 16, &requests, 0, request_bytes);
++        l.CopyBufferRegion(back.resource(), 16 + request_bytes, &status, 48, usage_bytes);
+         l.CopyBufferRegion(header_back.resource(), 0, &status, 16, 16);
+         l.CopyBufferRegion(header_reasons_back.resource(), 0, &status, 32, 16);
+         l.ResourceBarrier(&[transition(&status, src, common), transition(&requests, src, common), transition(&output, shader_read, common)]);
+@@ -504,20 +508,29 @@ fn record_scene(
+     list.keep(&output);
+     list.keep(&status);
+     list.keep(&requests);
+-    // A copy or new build may have replaced an address between recording
+-    // and submission. The diagnostic build remains private in that case.
++    // A change between recording and submission only matters if the GPU
++    // read an instance that used the changed slot. Keep both bitsets in
++    // the mapping's recorded order.
+     let issued = Arc::new(AtomicU8::new(0));
++    let changed_slots = Arc::new(OnceLock::new());
+     let mapped_models = entries.len();
+     let submit = issued.clone();
++    let changed_at_submit = changed_slots.clone();
+     list.defer_host(move || {
+-        let current = {
+-            let state = ledger();
+-            state.generation == generation || state.bindings.still_current(&entries)
+-        };
+-        let want = if current { 1 } else { 2 };
+-        if submit.compare_exchange(0, want, AcqRel, Acquire).is_err() {
++        if submit.compare_exchange(0, 1, AcqRel, Acquire).is_err() {
+             submit.store(2, Release);
++            return;
++        }
++        let mut changed = vec![0u64; usage_words];
++        let state = ledger();
++        if state.generation != generation {
++            for (slot, entry) in entries.iter().enumerate() {
++                if !state.bindings.still_current(std::slice::from_ref(entry)) {
++                    changed[slot / 64] |= 1 << (slot % 64);
++                }
++            }
+         }
++        let _ = changed_at_submit.set(changed);
+     });
+     let header_counts = Arc::new(OnceLock::new());
+     let counts = header_counts.clone();
+@@ -529,8 +542,12 @@ fn record_scene(
+     list.defer_bvh_status(header_reasons_back, move |a, b, c| {
+         let _ = reasons.set([a, b, c as u32, (c >> 32) as u32]);
+     });
+-    list.defer_bvh_requests(back, request_capacity, move |missing, counters, native_bytes, requests| {
+-        let stale = issued.swap(2, AcqRel) != 1;
++    list.defer_bvh_requests(back, request_capacity, usage_words, move |missing, counters, native_bytes, requests, used| {
++        let changed = changed_slots.get();
++        let used_changes = changed.and_then(|changed| used_slot_changes(changed, used));
++        let stale = issued.swap(2, AcqRel) != 1 || used_changes != Some(0);
++        let used_models: u32 = used.iter().map(|word| word.count_ones()).sum();
++        let changed_models: u32 = changed.map_or(0, |words| words.iter().map(|word| word.count_ones()).sum());
+         let instances = input.count;
+         let matched = counters & 0xffff;
+         let unverified = counters >> 16;
+@@ -565,15 +582,17 @@ fn record_scene(
+             rebuild_sources.extend_from_slice(requests);
+             REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember(crate::frame::current(), &rebuild_sources);
+         }
+-        let &(header_unavailable, header_invalid, header_packed, header_expanded) =
++        let &(header_unavailable, header_invalid, header_packed, expanded) =
+             header_counts.get().unwrap_or(&(0, 0, 0, 0));
++        let (header_expanded, header_live_updateable) = (expanded & 0xffff, expanded >> 16);
+         let [a, b, c, d] = header_reasons.get().copied().unwrap_or([0; 4]);
+         let (header_zero, header_other_type) = (a & 0xffff, a >> 16);
+         let (header_size, header_updatable) = (b & 0xffff, b >> 16);
+         let (header_compressed, header_kdop) = (c & 0xffff, c >> 16);
+         let (header_remap, header_layout) = (d & 0xffff, d >> 16);
+         tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
+-            header_unavailable, header_invalid, header_packed, header_expanded,
++            used_models, changed_models, used_changes = used_changes.unwrap_or(u32::MAX),
++            header_unavailable, header_invalid, header_packed, header_expanded, header_live_updateable,
+             header_zero, header_other_type, header_size, header_updatable, header_compressed, header_kdop, header_remap, header_layout,
+             sampled_ready = sampled.ready, sampled_pending = sampled.pending,
+             sampled_interior = sampled.interior, sampled_absent = sampled.absent, sampled_copy_destination,
+@@ -586,10 +605,21 @@ fn record_scene(
+     Some(())
+ }
+ 
++fn used_slot_changes(changed: &[u64], used: &[u64]) -> Option<u32> {
++    (changed.len() == used.len()).then(|| changed.iter().zip(used).map(|(a, b)| (a & b).count_ones()).sum())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn only_changed_slots_read_by_the_gpu_make_a_snapshot_stale() {
++        assert_eq!(used_slot_changes(&[0b1000, 0b0010], &[0b0011, 0b0100]), Some(0));
++        assert_eq!(used_slot_changes(&[0b1000, 0b0010], &[0b1011, 0b0110]), Some(2));
++        assert_eq!(used_slot_changes(&[0, 0], &[0]), None);
++    }
++
+     #[test]
+     fn only_bounded_contiguous_gpu_instance_arrays_are_read() {
+         let valid = Inputs { top: true, flags: 0, count: 5, pointers: false, descs: 0x1_0000_ffd0 };
+diff --git a/crates/victory-gpu/src/dxr/rebind_instances.hlsl b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+index 51ee9159..3a165305 100644
+--- a/crates/victory-gpu/src/dxr/rebind_instances.hlsl
++++ b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+@@ -54,9 +54,10 @@ bool load_guest(uint offset, out uint4 value)
+ #if DXR_HEADER_CENSUS
+ // Count header observations for provisional references. This never changes
+ // the accepted range or whether a scene can be used by the renderer.
+-uint header_class(uint2 address, out uint reason)
++uint header_class(uint2 address, out uint reason, out bool updatable)
+ {
+     reason = 0;
++    updatable = false;
+     uint4 first;
+     if (!load_guest_at(address, 0, first))
+         return 0;
+@@ -73,10 +74,7 @@ uint header_class(uint2 address, out uint reason)
+         reason = 2;
+         return 1;
+     }
+-    if ((flags & 0x00040000u) != 0) {
+-        reason = 3;
+-        return 1;
+-    }
++    updatable = (flags & 0x00040000u) != 0;
+     if ((flags & 0x00010000u) != 0) {
+         reason = 4;
+         return 1;
+@@ -85,8 +83,13 @@ uint header_class(uint2 address, out uint reason)
+         reason = 5;
+         return 1;
+     }
+-    if ((flags & 0x01000000u) != 0)
++    if ((flags & 0x01000000u) != 0) {
++        if (updatable) {
++            reason = 3;
++            return 1;
++        }
+         return 2;
++    }
+ 
+     uint4 layout, terminal;
+     if (!load_guest_at(address, 32, layout) || !load_guest_at(address, 48, terminal))
+@@ -116,10 +119,11 @@ bool less_address(uint2 a, uint2 b)
+     return a.y < b.y || (a.y == b.y && a.x < b.x);
+ }
+ 
+-bool rebind(uint2 guest, out uint2 host, out bool unverified)
++bool rebind(uint2 guest, out uint2 host, out bool unverified, out uint slot)
+ {
+     host = uint2(0, 0);
+     unverified = false;
++    slot = 0;
+     if (all(guest == 0))
+         return true;
+     uint first = 0;
+@@ -135,6 +139,7 @@ bool rebind(uint2 guest, out uint2 host, out bool unverified)
+             if (all(entry.zw == 0) || (entry.z & 255) != 0)
+                 return false;
+             host = entry.zw;
++            slot = row;
+             return true;
+         }
+         if (less_address(entry.xy, guest))
+@@ -174,7 +179,8 @@ void main(uint3 thread : SV_DispatchThreadID)
+ #endif
+     uint2 native_address;
+     bool unverified;
+-    bool matched = rebind(tail.zw, native_address, unverified);
++    uint slot;
++    bool matched = rebind(tail.zw, native_address, unverified, slot);
+     if (!valid) {
+         x = uint4(0x3f800000,0,0,0);
+         y = uint4(0,0x3f800000,0,0);
+@@ -198,10 +204,13 @@ void main(uint3 thread : SV_DispatchThreadID)
+         // With at most 65,535 instances the two counters fit without carry.
+         status.InterlockedAdd(4, 1 + (uint(unverified) << 16), previous);
+ #if DXR_HEADER_CENSUS
++        status.InterlockedOr(48 + 4 * (slot >> 5), 1u << (slot & 31), previous);
+         if (unverified) {
+             uint reason;
+-            uint kind = header_class(tail.zw, reason);
+-            status.InterlockedAdd(16 + 4 * kind, 1, previous);
++            bool updatable;
++            uint kind = header_class(tail.zw, reason, updatable);
++            uint count = 1 + (uint(kind == 3 && updatable) << 16);
++            status.InterlockedAdd(16 + 4 * kind, count, previous);
+             if (kind == 1)
+                 status.InterlockedAdd(32 + 4 * (reason >> 1), 1u << (16 * (reason & 1)), previous);
+         }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 81962b12..4e52a6b6 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -3817,7 +3817,7 @@ struct Deferred {
+     /// memory they go to, the bytes of a row, the rows, the title's row
+     /// pitch.
+     backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
+-    bvh_status: Vec<(crate::texback::ReadBack, usize, Box<dyn Fn(u32, u32, u64, &[u64]) + Send + Sync>)>,
++    bvh_status: Vec<(crate::texback::ReadBack, usize, usize, Box<dyn Fn(u32, u32, u64, &[u64], &[u64]) + Send + Sync>)>,
+     /// Title textures of the kinds copied back ([`crate::texback`]) that
+     /// the list's shaders write, copied when the list closes.
+     back_wanted: Vec<crate::texback::Target>,
+@@ -6726,15 +6726,24 @@ pub(crate) fn walls_trace() -> bool {
+ /// without it, so the title read a buffer nobody wrote, as before read-backs
+ /// were made (the exposure metering's two small float targets, every frame).
+ fn read_backs(list: &HostList) {
+-    for (buffer, maximum_requests, completed) in &list.deferred().bvh_status {
+-        // SAFETY: the probe owns the sixteen-byte header through this
+-        // flight. Every request below the reported limit was written.
+-        let status = unsafe { buffer.data().cast::<u32>().read_unaligned() };
+-        let matched = unsafe { buffer.data().add(4).cast::<u32>().read_unaligned() };
+-        let native_bytes = unsafe { buffer.data().add(8).cast::<u64>().read_unaligned() };
+-        let count = (status as usize).min(*maximum_requests).min(buffer.capacity().saturating_sub(16) as usize / 8);
+-        let requests = unsafe { std::slice::from_raw_parts(buffer.data().add(16).cast::<u64>(), count) };
+-        completed(status, matched, native_bytes, requests);
++    for (buffer, maximum_requests, usage_words, completed) in &list.deferred().bvh_status {
++        let available_words = buffer.capacity().saturating_sub(16) as usize / 8;
++        if buffer.capacity() < 16 || maximum_requests.saturating_add(*usage_words) > available_words {
++            continue;
++        }
++        // SAFETY: this flight completed and owns the aligned readback
++        // for the header, requested addresses and optional slot bitset.
++        // The producer cleared the bitset and wrote the counted requests.
++        unsafe {
++            let data = buffer.data();
++            let status = data.cast::<u32>().read_unaligned();
++            let matched = data.add(4).cast::<u32>().read_unaligned();
++            let native_bytes = data.add(8).cast::<u64>().read_unaligned();
++            let payload = data.add(16).cast::<u64>();
++            let requests = std::slice::from_raw_parts(payload, (status as usize).min(*maximum_requests));
++            let usage = std::slice::from_raw_parts(payload.add(*maximum_requests), *usage_words);
++            completed(status, matched, native_bytes, requests, usage);
++        }
+     }
+     // Textures shaders wrote that the title reads on the CPU
+     // ([`crate::texback`]).
+@@ -11138,14 +11147,14 @@ impl HostList {
+     pub(crate) fn defer_bvh_status(
+         &self, buffer: crate::texback::ReadBack, completed: impl Fn(u32, u32, u64) + Send + Sync + 'static,
+     ) {
+-        self.defer_bvh_requests(buffer, 0, move |status, matched, bytes, _| completed(status, matched, bytes));
++        self.defer_bvh_requests(buffer, 0, 0, move |status, matched, bytes, _, _| completed(status, matched, bytes));
+     }
+ 
+     pub(crate) fn defer_bvh_requests(
+-        &self, buffer: crate::texback::ReadBack, max_requests: usize,
+-        completed: impl Fn(u32, u32, u64, &[u64]) + Send + Sync + 'static,
++        &self, buffer: crate::texback::ReadBack, max_requests: usize, usage_words: usize,
++        completed: impl Fn(u32, u32, u64, &[u64], &[u64]) + Send + Sync + 'static,
+     ) {
+-        self.deferred().bvh_status.push((buffer, max_requests, Box::new(completed)));
++        self.deferred().bvh_status.push((buffer, max_requests, usage_words, Box::new(completed)));
+     }
+ 
+     #[cfg(test)]
+From 926d00b374f319a9d0c05e1ae147ea5146bfd7bc Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:40:22 +0300
+Subject: [PATCH] Prove compacted native bindings in GPU copy order
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 90b3ff03..2b38c3aa 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -41,6 +41,7 @@ impl AllocationEpochs {
+ }
+ 
+ pub(super) struct Pending<Resource>(Weak<OnceLock<Resource>>);
++pub(super) struct CompactPending(Weak<()>);
+ 
+ impl<Resource> Pending<Resource> {
+     pub(super) fn publish(&self, native: Resource) -> bool {
+@@ -53,6 +54,7 @@ struct Entry<Resource> {
+     confirmed_bytes: Option<u64>,
+     copy_bound: Option<u64>,
+     native: Arc<OnceLock<Resource>>,
++    compact: Option<Arc<()>>,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -102,7 +104,7 @@ impl<Resource: Clone> Bindings<Resource> {
+         let pending = Pending(Arc::downgrade(&native));
+         let confirmed_bytes = if let Extent::Confirmed(bytes) = extent { Some(bytes) } else { None };
+         let copy_bound = if let Extent::CopyBound(bytes) = extent { Some(bytes) } else { None };
+-        self.entries.insert(guest, Entry { end, confirmed_bytes, copy_bound, native });
++        self.entries.insert(guest, Entry { end, confirmed_bytes, copy_bound, native, compact: None });
+         Some(pending)
+     }
+ 
+@@ -126,7 +128,7 @@ impl<Resource: Clone> Bindings<Resource> {
+             && let Some(end) = destination.checked_add(bytes).filter(|&end| end <= 1 << 40)
+         {
+             self.entries.insert(destination, Entry {
+-                end, confirmed_bytes: Some(bytes), copy_bound: None, native,
++                end, confirmed_bytes: Some(bytes), copy_bound: None, native, compact: None,
+             });
+             return true;
+         }
+@@ -144,12 +146,49 @@ impl<Resource: Clone> Bindings<Resource> {
+         let Some(end) = destination.checked_add(bytes).filter(|&end| end <= 1 << 40) else { return false };
+         self.forget_range(destination, bytes);
+         if self.entries.len() < capacity && let Some((native, confirmed_bytes)) = producer {
+-            self.entries.insert(destination, Entry { end, confirmed_bytes, copy_bound: None, native });
++            self.entries.insert(destination, Entry { end, confirmed_bytes, copy_bound: None, native, compact: None });
+             return true;
+         }
+         false
+     }
+ 
++    /// The typed compact may use at most the measured source allocation.
++    /// Hold that conservative range until the GPU gives the exact size.
++    /// If the upper bound overlaps another binding, leave it provisional.
++    pub(super) fn prepare_compact_extent(&mut self, destination: u64, source: u64) -> Option<CompactPending> {
++        let producer = self.entries.get(&source)?;
++        let bound = producer.copy_bound.or(producer.confirmed_bytes)?;
++        let end = destination.checked_add(bound).filter(|&end| end <= 1 << 40)?;
++        let alias = self.entries.get(&destination)?;
++        if alias.confirmed_bytes.is_some() || !Arc::ptr_eq(&producer.native, &alias.native)
++            || self.entries.range(..destination).next_back().is_some_and(|(_, before)| before.end > destination)
++            || self.entries.range((std::ops::Bound::Excluded(destination), std::ops::Bound::Excluded(end))).next().is_some()
++        {
++            return None;
++        }
++        let token = Arc::new(());
++        let pending = CompactPending(Arc::downgrade(&token));
++        let alias = self.entries.get_mut(&destination)?;
++        alias.end = end;
++        alias.compact = Some(token);
++        Some(pending)
++    }
++
++    /// A later write invalidates the reservation across its full bound.
++    /// An older copy sharing the same native resource cannot finish it.
++    pub(super) fn confirm_compact_extent(&mut self, destination: u64, pending: &CompactPending, bytes: u64) -> bool {
++        let Some(entry) = self.entries.get_mut(&destination) else { return false };
++        if bytes < 128 || !bytes.is_multiple_of(64) || bytes > entry.end - destination
++            || !entry.compact.as_ref().is_some_and(|token| pending.0.ptr_eq(&Arc::downgrade(token)))
++        {
++            return false;
++        }
++        entry.end = destination + bytes;
++        entry.confirmed_bytes = Some(bytes);
++        entry.compact = None;
++        true
++    }
++
+     pub(super) fn forget_range(&mut self, start: u64, bytes: u64) {
+         if bytes == 0 {
+             return;
+@@ -257,6 +296,25 @@ mod tests {
+     use super::*;
+     use std::sync::Arc;
+ 
++    #[test]
++    fn compact_proofs_expire_on_overlap_or_destination_reuse() {
++        let source = 0x1_0000_1000;
++        let copy = source + 4096;
++        let mut table = Bindings::new();
++        assert!(table.reserve(source, Extent::Confirmed(1024)).unwrap().publish(1));
++        assert!(table.copy_structure(copy, source, true, 8));
++        let first = table.prepare_compact_extent(copy, source).unwrap();
++        assert!(!table.confirm_compact_extent(copy, &first, 1088));
++        table.forget_range(copy + 640, 64);
++        assert!(!table.confirm_compact_extent(copy, &first, 512));
++        assert!(table.copy_structure(copy, source, true, 8));
++        let latest = table.prepare_compact_extent(copy, source).unwrap();
++        assert!(!table.confirm_compact_extent(copy, &first, 512));
++        assert!(table.confirm_compact_extent(copy, &latest, 512));
++        assert_eq!(table.span(copy), Some(512));
++        assert_eq!(table.exact_len(), 2);
++    }
++
+     #[test]
+     fn retirement_rejects_old_recordings_only_for_affected_ranges() {
+         let mut epochs = AllocationEpochs::default();
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 8604af40..adf15414 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -3,7 +3,8 @@
+ //! entire pass and the native shader binding is available.
+ 
+ use super::instance_commands::InstanceRebinder;
+-use super::native_bindings::{AllocationEpochs, Bindings, Extent, Pending};
++use super::gpu_commands::PagedDecoder;
++use super::native_bindings::{AllocationEpochs, Bindings, CompactPending, Extent, Pending};
+ use super::native_tlas::TopLevel;
+ use super::Inputs;
+ use crate::host::{HostList, host, transition};
+@@ -236,6 +237,61 @@ pub(crate) fn copy_addresses(list: Option<&HostList>, to: u64, from: u64, bytes:
+     }
+ }
+ 
++fn compact_readback(list: &HostList, state: &crate::draw::State, destination: u64) -> Option<crate::texback::ReadBack> {
++    const MAX_CHECKS: u32 = 128;
++    static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
++    if ATTEMPTS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_CHECKS).then_some(n + 1)).is_err() {
++        return None;
++    }
++    let host = host()?;
++    let heap = view_heap(state)?;
++    static KERNEL: OnceLock<Option<PagedDecoder>> = OnceLock::new();
++    let kernel = KERNEL.get_or_init(|| {
++        let source = concat!("#define DXR_INSTANCE_PAGED 1\n#define DXR_HEADER_CENSUS 1\n", include_str!("rebind_instances.hlsl"));
++        match crate::hlsl::dxc_compile_for("bvh compact extent after copy", source, "inspect_compact", "cs_6_6")
++            .and_then(|code| PagedDecoder::new(&host.device, &code))
++        {
++            Ok(kernel) => Some(kernel),
++            Err(error) => {
++                tracing::warn!(%error, "bvh copy extent pipeline unavailable");
++                None
++            }
++        }
++    }).as_ref()?;
++    let memory = crate::memory::ready(
++        list, heap, crate::memory::Sources::Ranges(&[(destination, 64)]), &[], &[], crate::memory::Use::Reads, None,
++    )?;
++    let status = host.uav_buffer(16)?;
++    let back = crate::texback::take_read_back(host, 16)?;
++    let words = [
++        0, 0, destination as u32, (destination >> 32) as u32,
++        memory.base, memory.copy_count, victory_shader::emit::MEMORY_PAGES, 0,
++    ];
++    let l = &list.list;
++    let common = D3D12_RESOURCE_STATE_COMMON;
++    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    // SAFETY: the header read follows the original copy in the same list.
++    // The pipeline checks the page and output addresses are kept through
++    // the readback. The kernel writes all sixteen bytes.
++    unsafe {
++        l.ResourceBarrier(&[crate::indirect::uav_barrier(), transition(&status, common, uav)]);
++        l.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
++        l.SetComputeRootSignature(&kernel.root);
++        l.SetPipelineState(&kernel.pipeline);
++        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
++        l.SetComputeRootShaderResourceView(1, memory.directory);
++        l.SetComputeRootUnorderedAccessView(2, status.GetGPUVirtualAddress());
++        l.Dispatch(1, 1, 1);
++        l.ResourceBarrier(&[transition(&status, uav, source)]);
++        l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
++        l.ResourceBarrier(&[transition(&status, source, common)]);
++    }
++    list.keep(&status);
++    list.keep(&heap.heap);
++    Some(back)
++}
++
+ /// Track clone and compaction only in the private native scene. An unknown
+ /// compacted extent remains provisional and blocks full-scene acceptance.
+ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u64, mode: u32) {
+@@ -244,10 +300,17 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+         return;
+     }
+     let epoch = allocation_epoch();
+-    crate::list::external(this, Box::new(move |list, _| {
++    crate::list::external(this, Box::new(move |list, draw| {
++        let readback = (mode == 1).then(|| compact_readback(list, draw, to)).flatten();
++        let proof = readback.as_ref().map(|_| Arc::new(Mutex::new(Flight::<CompactPending>::Unsent)));
++        let submitted_proof = proof.clone();
+         list.defer_host(move || {
+             static COPIES: AtomicU32 = AtomicU32::new(0);
+             static MAPPED_SOURCES: AtomicU32 = AtomicU32::new(0);
++            let mut flight = submitted_proof.as_ref().map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
++            let first = flight.as_deref_mut().is_some_and(|phase| {
++                matches!(std::mem::replace(phase, Flight::Used), Flight::Unsent)
++            });
+             let (aliased, missing_source, unique) = {
+                 let mut state = ledger();
+                 let span = state.bindings.span(from).unwrap_or(Extent::AddressOnly.bytes());
+@@ -261,6 +324,11 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+                 let missing_source = !state.bindings.contains(from);
+                 let before = state.bindings.len();
+                 let aliased = state.bindings.copy_structure(to, from, mode == 1, MAX_BINDINGS);
++                if aliased && first
++                    && let Some(phase) = flight.as_deref_mut()
++                {
++                    *phase = Flight::Sent(state.bindings.prepare_compact_extent(to, from));
++                }
+                 if state.copy_origins.len() < MAX_COPY_DESTINATIONS || state.copy_origins.contains_key(&to) {
+                     let source_build = state.build_origins.get(&from).copied();
+                     state.copy_origins.insert(to, CopyOrigin { source: from, aliased, source_build });
+@@ -284,6 +352,23 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+                 tracing::info!(copies, mapped_sources, unique, "bvh builder structure copies");
+             }
+         });
++        if let (Some(back), Some(proof)) = (readback, proof) {
++            list.defer_bvh_status(back, move |kind, bytes, details| {
++                let phase = std::mem::replace(&mut *proof.lock().unwrap_or_else(|e| e.into_inner()), Flight::Used);
++                let had_ticket = matches!(&phase, Flight::Sent(Some(_)));
++                let mut confirmed = false;
++                if kind == 3 && let Flight::Sent(Some(ticket)) = phase {
++                    let mut state = ledger();
++                    confirmed = state.bindings.confirm_compact_extent(to, &ticket, u64::from(bytes));
++                    if confirmed {
++                        state.generation = state.generation.wrapping_add(1);
++                    }
++                }
++                tracing::info!(kind, bytes, reason = details as u32, updateable = (details >> 32) != 0,
++                    had_ticket, confirmed, "bvh compact destination read after copy");
++            });
++            return true;
++        }
+         false
+     }));
+ }
+@@ -310,9 +395,9 @@ fn forget_with_evidence(list: &HostList, at: u64, bytes: u64, evidence: Option<B
+     });
+ }
+ 
+-enum Flight {
++enum Flight<T> {
+     Unsent,
+-    Sent(Option<Pending<ID3D12Resource>>),
++    Sent(Option<T>),
+     Used,
+ }
+ 
+@@ -322,7 +407,7 @@ pub(super) fn prepare_bottom(
+     list: &HostList, at: u64, extent: Extent, epoch: u64, resource: ID3D12Resource,
+ ) -> impl Fn(u32, u32, u64) + Send + Sync + 'static {
+     let bytes = extent.bytes();
+-    let flight = Arc::new(Mutex::new(Flight::Unsent));
++    let flight = Arc::new(Mutex::new(Flight::<Pending<ID3D12Resource>>::Unsent));
+     let sent = flight.clone();
+     list.defer_host(move || {
+         let mut phase = sent.lock().unwrap_or_else(|e| e.into_inner());
+diff --git a/crates/victory-gpu/src/dxr/rebind_instances.hlsl b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+index 3a165305..e4472acb 100644
+--- a/crates/victory-gpu/src/dxr/rebind_instances.hlsl
++++ b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+@@ -111,6 +111,20 @@ uint header_class(uint2 address, out uint reason, out bool updatable)
+     reason = 7;
+     return valid ? 3 : 1;
+ }
++
++[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=8,b0), SRV(t0), UAV(u1)")]
++[numthreads(1, 1, 1)]
++void inspect_compact()
++{
++    uint reason;
++    bool updatable;
++    uint kind = header_class(guest_instances, reason, updatable);
++    uint4 first;
++    uint bytes = 0;
++    if (kind == 3 && load_guest_at(guest_instances, 0, first))
++        bytes = (first.y + 1) * 64;
++    status.Store4(0, uint4(kind, bytes, reason, uint(updatable)));
++}
+ #endif
+ #endif
+ 

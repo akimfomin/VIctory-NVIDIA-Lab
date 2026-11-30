@@ -1,0 +1,612 @@
+From 6049996f8fac9077be0b8dd0f5eb6d5b2e26479e Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:27:23 +0300
+Subject: [PATCH] Reuse native BLAS scratch inside one command recording
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 23d5e892..382e578f 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -477,10 +477,22 @@ fn record(
+         }
+         crate::cardmeter::end(l, decode_time);
+         let build_time = crate::cardmeter::begin_named(l, "native RT BLAS build");
+-        let completion = match BottomLevel::record(&device, &native_list, &descs, Some(status.GetGPUVirtualAddress() + 8)) {
++        let postbuild = Some(status.GetGPUVirtualAddress() + 8);
++        // The global UAV barrier above orders this scratch use after all
++        // earlier builds in the same recording.
++        let build = if origin.is_some() {
++            BottomLevel::record_with_scratch(&device, &native_list, &descs, postbuild, |required| {
++                list.bvh_scratch(required, |capacity| super::native_blas::buffer(&device, capacity, uav))
++            })
++        } else {
++            BottomLevel::record(&device, &native_list, &descs, postbuild)
++        };
++        let completion = match build {
+             Ok(bottom) => {
+                 list.keep(&bottom.structure);
+-                list.keep(&bottom.scratch);
++                if origin.is_none() {
++                    list.keep(&bottom.scratch);
++                }
+                 origin.map(|(at, span, epoch)| super::native_scene::prepare_bottom(list, at, span, epoch, bottom.structure))
+             }
+             Err(error) => {
+diff --git a/crates/victory-gpu/src/dxr/native_blas.rs b/crates/victory-gpu/src/dxr/native_blas.rs
+index a96f40ec..ec0d9058 100644
+--- a/crates/victory-gpu/src/dxr/native_blas.rs
++++ b/crates/victory-gpu/src/dxr/native_blas.rs
+@@ -58,6 +58,22 @@ impl BottomLevel {
+         list: &ID3D12GraphicsCommandList4,
+         geometry: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+         current_size: Option<u64>,
++    ) -> Result<Self> {
++        // SAFETY: same input and lifetime requirements as record; this call
++        // uses a new device-local scratch buffer for the build.
++        unsafe { Self::record_with_scratch(device, list, geometry, current_size, |bytes| {
++            buffer(device, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
++        }) }
++    }
++
++    /// Same requirements as `record`. The supplier returns enough scratch
++    /// in UAV state, ordered after any prior use in this list.
++    pub(super) unsafe fn record_with_scratch(
++        device: &ID3D12Device5,
++        list: &ID3D12GraphicsCommandList4,
++        geometry: &[D3D12_RAYTRACING_GEOMETRY_DESC],
++        current_size: Option<u64>,
++        scratch_buffer: impl FnOnce(u64) -> Result<ID3D12Resource>,
+     ) -> Result<Self> {
+         if geometry.is_empty() || geometry.len() > u32::MAX as usize {
+             return Err(E_INVALIDARG.into());
+@@ -75,7 +91,7 @@ impl BottomLevel {
+             return Err(E_INVALIDARG.into());
+         }
+         let structure = buffer(device, sizes.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+-        let scratch = buffer(device, sizes.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
++        let scratch = scratch_buffer(sizes.ScratchDataSizeInBytes)?;
+         let postbuild = current_size.map(|destination| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+             DestBuffer: destination,
+             InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index e5a0944b..ed1aed2c 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -3819,6 +3819,9 @@ struct Deferred {
+     backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
+     bvh_status: Vec<(crate::texback::ReadBack, usize, usize, Box<dyn Fn(u32, u32, u64, &[u64], &[u64]) + Send + Sync>)>,
+     bvh_compacts: Vec<crate::dxr::native_scene::CompactCheck>,
++    /// Scratch buffers in ascending capacity. Recorded builds may still
++    /// name the smaller ones after this list grows its capacity.
++    bvh_scratch: Vec<(ID3D12Resource, u64)>,
+     /// Title textures of the kinds copied back ([`crate::texback`]) that
+     /// the list's shaders write, copied when the list closes.
+     back_wanted: Vec<crate::texback::Target>,
+@@ -3890,6 +3893,7 @@ impl Deferred {
+         self.backs.clear();
+         self.bvh_status.clear();
+         self.bvh_compacts.clear();
++        self.bvh_scratch.clear();
+         self.back_wanted.clear();
+         self.texture_backs.clear();
+         self.budget_zeroed = false;
+@@ -11160,6 +11164,29 @@ impl HostList {
+         self.deferred().bvh_compacts.push(check);
+     }
+ 
++    pub(crate) fn bvh_scratch(
++        &self, required: u64, allocate: impl FnOnce(u64) -> windows::core::Result<ID3D12Resource>,
++    ) -> windows::core::Result<ID3D12Resource> {
++        use std::sync::atomic::AtomicU64;
++        static ALLOCATED: AtomicU64 = AtomicU64::new(0);
++        static REUSED: AtomicU64 = AtomicU64::new(0);
++        let mut deferred = self.deferred();
++        if let Some((resource, capacity)) = deferred.bvh_scratch.last()
++            && *capacity >= required
++        {
++            let reused = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
++            if reused.is_power_of_two() {
++                tracing::info!(reused, allocated = ALLOCATED.load(Ordering::Relaxed), "bvh native scratch reuse");
++            }
++            return Ok(resource.clone());
++        }
++        let capacity = required.checked_next_power_of_two().unwrap_or(required);
++        let resource = allocate(capacity)?;
++        ALLOCATED.fetch_add(1, Ordering::Relaxed);
++        deferred.bvh_scratch.push((resource.clone(), capacity));
++        Ok(resource)
++    }
++
+     pub(crate) fn defer_bvh_requests(
+         &self, buffer: crate::texback::ReadBack, max_requests: usize, usage_words: usize,
+         completed: impl Fn(u32, u32, u64, &[u64], &[u64]) + Send + Sync + 'static,
+From cd20c65cd32875568693fe0c3cc4f4352b781f11 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:32:20 +0300
+Subject: [PATCH] Audit actual ray masks and classify missing scene keys
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 0529116c..0edf8398 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -667,8 +667,8 @@ fn record_scene(
+     });
+     let masks = Arc::new(OnceLock::new());
+     let masks_read = masks.clone();
+-    list.defer_bvh_status(mask_back, move |missing, unverified, _| {
+-        let _ = masks_read.set((missing, unverified));
++    list.defer_bvh_status(mask_back, move |missing, unverified, key_counts| {
++        let _ = masks_read.set((missing, unverified, key_counts));
+     });
+     list.defer_bvh_requests(back, request_capacity, usage_words, move |missing, counters, native_bytes, requests, used| {
+         let changed = changed_slots.get();
+@@ -721,12 +721,15 @@ fn record_scene(
+         let (header_size, header_updatable) = (b & 0xffff, b >> 16);
+         let (header_compressed, header_kdop) = (c & 0xffff, c >> 16);
+         let (header_remap, header_layout) = (d & 0xffff, d >> 16);
+-        let (missing_mask, unverified_mask) = masks.get().copied().unwrap_or((255, 255));
++        let (missing_mask, unverified_mask, key_counts) = masks.get().copied().unwrap_or((255, 255, 0));
++        let (missing_aligned, missing_unreadable, missing_unaligned, missing_wide) = (
++            key_counts as u16, (key_counts >> 16) as u16, (key_counts >> 32) as u16, (key_counts >> 48) as u16,
++        );
+         tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
+             used_models, changed_models, used_changes = used_changes.unwrap_or(u32::MAX),
+             header_unavailable, header_invalid, header_packed, header_expanded, header_live_updateable,
+             header_zero, header_other_type, header_size, header_updatable, header_compressed, header_kdop, header_remap, header_layout,
+-            missing_mask, unverified_mask,
++            missing_mask, unverified_mask, missing_aligned, missing_unreadable, missing_unaligned, missing_wide,
+             sampled_ready = sampled.ready, sampled_pending = sampled.pending,
+             sampled_interior = sampled.interior, sampled_absent = sampled.absent, sampled_copy_destination,
+             sampled_copy_aliased, sampled_copy_sources_missing,
+diff --git a/crates/victory-gpu/src/dxr/rebind_instances.hlsl b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+index 7bcb69bf..f2a45aec 100644
+--- a/crates/victory-gpu/src/dxr/rebind_instances.hlsl
++++ b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+@@ -219,6 +219,16 @@ void main(uint3 thread : SV_DispatchThreadID)
+ #if DXR_MASK_CENSUS
+         if (instance_mask != 0)
+             status.InterlockedOr(mask_offset, instance_mask, previous);
++        // Two 16-bit counts per word. Each instance contributes to at most
++        // one count and the descriptor count cannot exceed 65,535.
++        if (!valid)
++            status.InterlockedAdd(mask_offset + 8, 1u << 16, previous);
++        else if (tail.w > 255u)
++            status.InterlockedAdd(mask_offset + 12, 1u << 16, previous);
++        else if ((tail.z & 255u) != 0)
++            status.InterlockedAdd(mask_offset + 12, 1, previous);
++        else
++            status.InterlockedAdd(mask_offset + 8, 1, previous);
+ #endif
+ #if DXR_INSTANCE_PAGED
+         if (previous < request_capacity) {
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index fd41ce0f..62777549 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -117,11 +117,20 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+         .get_or_insert_with(HashMap::new)
+         .entry(*full.as_bytes())
+         .or_insert_with(|| {
++            let hash = full.to_hex()[..16].to_owned();
++            if stage == "compute" && matches!(hash.as_str(), "f22a76fcb967ee59" | "6d7fe7745ab9c6d8")
++                && let Some(dir) = std::env::var_os("VICTORY_RT_MASK_CAPTURE_DIR")
++            {
++                let dir = std::path::PathBuf::from(dir);
++                if let Err(error) = std::fs::write(dir.join(format!("{hash}.cdxil")), bytes) {
++                    tracing::warn!(%error, %hash, "could not save shader for local RT mask audit");
++                }
++            }
+             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+             Arc::new(Shader {
+                 stage,
+-                hash: full.to_hex()[..16].to_owned(),
++                hash,
+                 container: bytes.to_vec(),
+                 #[cfg(windows)]
+                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+From 60d670e41a0eb392bcc7d71907f4ad8a8ca4e355 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:57:26 +0300
+Subject: [PATCH] Rebuild typed compaction sources with explicit update size
+ queries
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index ba62b4dd..b7acd45b 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -127,7 +127,7 @@ enum SceneWork {
+         address: u64,
+         extent: Extent,
+         requested: bool,
+-        compaction: bool,
++        compaction: Option<Compaction>,
+     },
+     Top(Inputs, u64, Extent),
+     Forget(u64, u64, super::native_scene::BuildEvidence),
+@@ -138,20 +138,32 @@ enum SceneWork {
+ // a larger burst of compactable sources before readback frees credits.
+ const COMPACTION_IN_FLIGHT: u32 = 384;
+ static COMPACTION_PENDING: AtomicU32 = AtomicU32::new(0);
++static COMPACTION_UPDATES_PENDING: AtomicU32 = AtomicU32::new(0);
++
++#[derive(Clone, Copy)]
++enum Compaction {
++    Fresh,
++    Update,
++}
+ 
+ struct CopyBuildCredit {
++    pending: &'static AtomicU32,
+     returned: AtomicBool,
+ }
+ 
+ impl CopyBuildCredit {
+-    fn acquire() -> Option<Self> {
+-        COMPACTION_PENDING.fetch_update(Relaxed, Relaxed, |n| (n < COMPACTION_IN_FLIGHT).then_some(n + 1)).ok()?;
+-        Some(Self { returned: AtomicBool::new(false) })
++    fn acquire(kind: Compaction) -> Option<Self> {
++        let (pending, limit) = match kind {
++            Compaction::Fresh => (&COMPACTION_PENDING, COMPACTION_IN_FLIGHT),
++            Compaction::Update => (&COMPACTION_UPDATES_PENDING, 64),
++        };
++        pending.fetch_update(Relaxed, Relaxed, |n| (n < limit).then_some(n + 1)).ok()?;
++        Some(Self { pending, returned: AtomicBool::new(false) })
+     }
+ 
+     fn finish(&self) {
+         if !self.returned.swap(true, Relaxed) {
+-            COMPACTION_PENDING.fetch_sub(1, Relaxed);
++            self.pending.fetch_sub(1, Relaxed);
+         }
+     }
+ }
+@@ -162,8 +174,13 @@ impl Drop for CopyBuildCredit {
+     }
+ }
+ 
+-fn compaction_intent(desc: &BuildDesc, answered: Option<u64>) -> bool {
+-    answered.is_some() && desc.source == 0 && desc.inputs.flags & super::PERFORM_UPDATE == 0
++fn compaction_intent(desc: &BuildDesc, answered: Option<u64>) -> Option<Compaction> {
++    answered?;
++    match (desc.source != 0, desc.inputs.flags & super::PERFORM_UPDATE != 0) {
++        (false, false) => Some(Compaction::Fresh),
++        (true, true) => Some(Compaction::Update),
++        _ => None,
++    }
+ }
+ 
+ // The rehydration call names an alternate CPU view of the packed model.
+@@ -256,10 +273,10 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+             work.push(SceneWork::Top(desc.inputs, desc.dest, extent));
+         } else {
+             let requested = !rehydrate && native_scene::wants_rebuild(desc.dest);
+-            let compaction = !rehydrate && compaction_intent(&desc, answered);
++            let compaction = if rehydrate { None } else { compaction_intent(&desc, answered) };
+             let limit = if builds >= 24 {
+                 Some(BuildEvidence::RecordingBatchFull)
+-            } else if !requested && !compaction && counter.load(Relaxed) >= budget {
++            } else if !requested && compaction.is_none() && counter.load(Relaxed) >= budget {
+                 Some(BuildEvidence::BuildBudgetSpent)
+             } else {
+                 None
+@@ -295,11 +312,11 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                     if slot == Some(budget - 1) {
+                         tracing::info!(rehydrate, budget, "bvh scene build budget reached");
+                     }
+-                    let credit = if slot.is_none() && !targeted && compaction {
+-                        CopyBuildCredit::acquire()
++                    let credit = if slot.is_none() && !targeted {
++                        compaction.and_then(CopyBuildCredit::acquire)
+                     } else { None };
+                     let supplemental = credit.is_some();
+-                    let mut evidence = if compaction { BuildEvidence::CompactionBusy } else { BuildEvidence::BuildBudgetSpent };
++                    let mut evidence = if compaction.is_some() { BuildEvidence::CompactionBusy } else { BuildEvidence::BuildBudgetSpent };
+                     if targeted || slot.is_some() || supplemental {
+                         match record(list, state, &samples, Some((at, span, allocation_epoch)), credit) {
+                             Ok(()) => {
+@@ -309,6 +326,13 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                                     if count.is_power_of_two() {
+                                         tracing::info!(count, "bvh supplemental compaction builds submitted");
+                                     }
++                                    if matches!(compaction, Some(Compaction::Update)) {
++                                        static UPDATES: AtomicU32 = AtomicU32::new(0);
++                                        let count = UPDATES.fetch_add(1, Relaxed) + 1;
++                                        if count.is_power_of_two() {
++                                            tracing::info!(count, "bvh updated compaction sources rebuilt");
++                                        }
++                                    }
+                                 }
+                                 if targeted {
+                                     static TARGETED: AtomicU32 = AtomicU32::new(0);
+@@ -527,14 +551,19 @@ mod tests {
+ 
+     #[test]
+     fn supplemental_credit_is_returned_after_gpu_or_on_abandonment() {
+-        let first = CopyBuildCredit::acquire().unwrap();
++        let first = CopyBuildCredit::acquire(Compaction::Fresh).unwrap();
++        let update = CopyBuildCredit::acquire(Compaction::Update).unwrap();
+         assert_eq!(COMPACTION_PENDING.load(Relaxed), 1);
++        assert_eq!(COMPACTION_UPDATES_PENDING.load(Relaxed), 1);
+         first.finish();
+-        let second = CopyBuildCredit::acquire().unwrap();
++        let second = CopyBuildCredit::acquire(Compaction::Fresh).unwrap();
+         drop(first);
+         assert_eq!(COMPACTION_PENDING.load(Relaxed), 1);
+         drop(second);
+         assert_eq!(COMPACTION_PENDING.load(Relaxed), 0);
++        assert_eq!(COMPACTION_UPDATES_PENDING.load(Relaxed), 1);
++        drop(update);
++        assert_eq!(COMPACTION_UPDATES_PENDING.load(Relaxed), 0);
+     }
+ 
+     #[test]
+From d9e72cd32e061bea38fb86e7486af492d158a429 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:05:54 +0300
+Subject: [PATCH] Correlate native scene generations with the hot trace passes
+
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 8f75aa02..492677b0 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -5897,6 +5897,15 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
+     (address != 0).then_some(address)
+ }
+ 
++pub(crate) fn acceleration_structure_address(view: &View) -> Option<u64> {
++    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
++    match view {
++        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => view_address(view),
++        View::Placed(false, _, desc) if desc[1] == STRUCTURE => view_address(view),
++        _ => None,
++    }
++}
++
+ pub(super) fn placed_shape_address_code(unordered: bool, resource: &[u32; 14], rest: &[u32; 14]) -> u64 {
+     const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+     if !unordered && rest[1] == STRUCTURE {
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index bcfd2180..b7e651f5 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2385,6 +2385,33 @@ impl State {
+         }
+     }
+ 
++    fn audit_title_scene(&self, list: &HostList, stage: &crate::pipeline::host::Stage) {
++        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++        let pass = match stage.shader.hash.as_str() {
++            "f22a76fcb967ee59" => 0,
++            "6d7fe7745ab9c6d8" => 1,
++            _ => return,
++        };
++        let frame = crate::frame::current();
++        static NEXT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++        if NEXT[pass].fetch_update(Relaxed, Relaxed, |next| (frame >= next).then_some(frame.saturating_add(96))).is_err() {
++            return;
++        }
++        let mut views = std::collections::BTreeMap::new();
++        for word in &stage.translated().host.user_data {
++            if word.root != RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
++                continue;
++            }
++            if let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(word.slot))
++                && let Some(view) = crate::descriptor::view(table + u64::from(word.dword) * 4)
++                && let Some(address) = crate::descriptor::host::acceleration_structure_address(&view)
++            {
++                views.insert((word.slot, word.dword), address);
++            }
++        }
++        crate::dxr::native_scene::audit_title_scene(list, pass as u32, views.into_values().collect());
++    }
++
+     /// For a shader that reads title memory by address
+     /// ([`crate::memory`]): its directory, fault notes and view slots,
+     /// with the pages made ready of the root views the list has set and of
+@@ -2781,6 +2808,9 @@ impl State {
+                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                     return false;
+                 };
++                if compute && crate::dxr::native_scene::enabled() {
++                    self.audit_title_scene(list, stage);
++                }
+                 Some(ready)
+             } else {
+                 None
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index a405c2f1..70c27064 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -171,6 +171,19 @@ pub(crate) fn enabled() -> bool {
+     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_BVH_NATIVE_SCENE").is_some_and(|v| v == "1"))
+ }
+ 
++pub(crate) fn audit_title_scene(list: &HostList, pass: u32, addresses: Vec<u64>) {
++    list.defer_host(move || {
++        let mut masks = Vec::with_capacity(addresses.len());
++        let state = ledger();
++        for &address in &addresses {
++            masks.push(state.scenes.ready(address).and_then(|scene| {
++                state.bindings.still_current(&scene.models).then_some(scene.opaque_mask)
++            }));
++        }
++        tracing::info!(pass, views = addresses.len(), ready_masks = ?masks, "bvh title pass scene bindings");
++    });
++}
++
+ pub(super) fn allocation_epoch() -> u64 {
+     ledger().allocation_epochs.capture()
+ }
+From f32f1f47d66a4ad1f10cb955bfce624dc1881bcf Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:16:11 +0300
+Subject: [PATCH] Trace live RayQuery inputs by their exact title scene
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 70c27064..9c2be987 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -17,6 +17,7 @@ use windows::core::Interface;
+ const MAX_BINDINGS: usize = 4096;
+ const MAX_INSTANCES: u32 = 65_535;
+ const MAX_CHECKS: u32 = 16;
++const MAX_SCENE_TAGS: usize = 256;
+ const MIN_MODELS: u32 = 384;
+ const FRAME_SPACING: u64 = 32;
+ const STARTUP_CHECKS: u32 = 4;
+@@ -110,6 +111,8 @@ struct Ledger {
+     scenes: Bindings<NativeScene>,
+     copy_origins: HashMap<u64, CopyOrigin>,
+     build_origins: HashMap<u64, BuildEvidence>,
++    scene_tags: HashMap<u64, u16>,
++    title_scene_addresses: [Vec<u64>; 2],
+ }
+ 
+ #[derive(Clone)]
+@@ -132,6 +135,19 @@ pub(super) enum BuildEvidence {
+ }
+ 
+ impl Ledger {
++    /// Run-local labels correlate observations without recording addresses.
++    fn scene_tag(&mut self, at: u64) -> Option<u16> {
++        if let Some(&tag) = self.scene_tags.get(&at) {
++            return Some(tag);
++        }
++        if self.scene_tags.len() >= MAX_SCENE_TAGS {
++            return None;
++        }
++        let tag = (self.scene_tags.len() + 1) as u16;
++        self.scene_tags.insert(at, tag);
++        Some(tag)
++    }
++
+     fn note_build(&mut self, at: u64, evidence: BuildEvidence) {
+         if self.build_origins.len() < MAX_BUILD_ORIGINS || self.build_origins.contains_key(&at) {
+             self.build_origins.insert(at, evidence);
+@@ -160,6 +176,7 @@ static LEDGER: LazyLock<Mutex<Ledger>> =
+         generation: 0, allocation_epochs: AllocationEpochs::default(),
+         bindings: Bindings::new(), scenes: Bindings::new(), copy_origins: HashMap::new(),
+         build_origins: HashMap::new(),
++        scene_tags: HashMap::new(), title_scene_addresses: Default::default(),
+     }));
+ 
+ fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
+@@ -173,14 +190,22 @@ pub(crate) fn enabled() -> bool {
+ 
+ pub(crate) fn audit_title_scene(list: &HostList, pass: u32, addresses: Vec<u64>) {
+     list.defer_host(move || {
+-        let mut masks = Vec::with_capacity(addresses.len());
+-        let state = ledger();
++        let mut state = ledger();
++        let mut scene_views = Vec::with_capacity(addresses.len());
+         for &address in &addresses {
+-            masks.push(state.scenes.ready(address).and_then(|scene| {
+-                state.bindings.still_current(&scene.models).then_some(scene.opaque_mask)
+-            }));
++            let tag = state.scene_tag(address);
++            let status = match state.scenes.ready(address) {
++                Some(scene) if state.bindings.still_current(&scene.models) => ("current", scene.opaque_mask),
++                Some(_) => ("stale", 0),
++                None if state.scenes.contains(address) => ("pending", 0),
++                None => ("absent", 0),
++            };
++            scene_views.push((tag, status.0, status.1));
++        }
++        tracing::info!(pass, views = ?scene_views, "bvh title pass scene bindings");
++        if let Some(views) = state.title_scene_addresses.get_mut(pass as usize) {
++            views.clone_from(&addresses);
+         }
+-        tracing::info!(pass, views = addresses.len(), ready_masks = ?masks, "bvh title pass scene bindings");
+     });
+ }
+ 
+@@ -559,20 +584,29 @@ pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs,
+     if models < MIN_MODELS {
+         return false;
+     }
+-    if !CADENCE.lock().unwrap_or_else(|e| e.into_inner()).allow(
+-        crate::frame::current(), models, LAST_PUBLISHED.load(Relaxed),
+-    ) {
+-        return false;
+-    }
+-    let (generation, exact_ranges, entries) = {
+-        let state = ledger();
++    let (generation, exact_ranges, entries, scene_tag) = {
++        let mut state = ledger();
++        let mut watched = state.title_scene_addresses.iter().flatten().peekable();
++        let focused = watched.peek().is_some();
++        let watched_here = watched.any(|&at| at == destination.0);
++        if focused && !watched_here {
++            return false;
++        }
++        if !CADENCE.lock().unwrap_or_else(|e| e.into_inner()).allow(
++            crate::frame::current(), models, LAST_PUBLISHED.load(Relaxed),
++        ) {
++            return false;
++        }
+         let entries = state.bindings.snapshot_with_proof();
+         if entries.is_empty() {
+             return false;
+         }
+-        (state.generation, state.bindings.exact_len(), entries)
++        let tag = state.scene_tag(destination.0);
++        tracing::info!(scene_tag = ?tag, watched_here, instances = input.count,
++            "bvh target scene sample recorded");
++        (state.generation, state.bindings.exact_len(), entries, tag)
+     };
+-    match record_scene(list, state, input, range, generation, exact_ranges, entries, destination) {
++    match record_scene(list, state, input, range, generation, exact_ranges, entries, destination, scene_tag) {
+         Some(()) => true,
+         None => {
+             tracing::info!("bvh native scene could not prepare GPU resources");
+@@ -585,6 +619,7 @@ fn record_scene(
+     list: &HostList, state: &crate::draw::State, input: Inputs, range: (u64, u64),
+     generation: u64, exact_ranges: usize, entries: Vec<(u64, ID3D12Resource, bool)>,
+     destination: (u64, Extent, u64),
++    scene_tag: Option<u16>,
+ ) -> Option<()> {
+     let heap = view_heap(state)?;
+     let host = host()?;
+@@ -814,11 +849,11 @@ fn record_scene(
+                 // SAFETY: the verified entry owns this D3D12 buffer and
+                 // keeps it alive through the address query.
+                 let live = unsafe { current.tlas.GetGPUVirtualAddress() } != 0;
+-                tracing::info!(live, allowed_mask = current.mask, allowed_opaque_mask = current.opaque_mask,
++                tracing::info!(scene_tag = ?scene_tag, live, allowed_mask = current.mask, allowed_opaque_mask = current.opaque_mask,
+                     models = current.models.len(), "bvh private scene generation published");
+             }
+         }
+-        tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
++        tracing::info!(scene_tag = ?scene_tag, instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
+             used_models, changed_models, used_changes = used_changes.unwrap_or(u32::MAX),
+             header_unavailable, header_invalid, header_packed, header_expanded, header_live_updateable,
+             header_zero, header_other_type, header_size, header_updatable, header_compressed, header_kdop, header_remap, header_layout,
+From 5e758b34ae85af43f39f93c58a1923abf192bd1c Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:23:06 +0300
+Subject: [PATCH] Read the shader fingerprint source root from the running
+ Cargo build
+
+(cherry picked from commit f5fd390cd01340bb1c06ef6e3f928a1b7b7d6022)
+
+diff --git a/crates/victory-shader/build.rs b/crates/victory-shader/build.rs
+index b1021250..e1c76d27 100644
+--- a/crates/victory-shader/build.rs
++++ b/crates/victory-shader/build.rs
+@@ -32,7 +32,9 @@ fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
+ }
+ 
+ fn main() {
+-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
++    // Cargo may reuse the build-script binary across worktrees sharing a target.
++    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
++    let src = Path::new(&manifest).join("src");
+     println!("cargo:rerun-if-changed=src");
+     println!("cargo:rerun-if-changed=Cargo.toml");
+     let mut list = Vec::new();

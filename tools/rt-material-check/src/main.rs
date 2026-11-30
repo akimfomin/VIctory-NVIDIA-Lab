@@ -106,6 +106,8 @@ fn buffer(device: &ID3D12Device5, bytes: u64, heap: D3D12_HEAP_TYPE,
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags, ..Default::default()
     };
     let mut resource = None;
+    // SAFETY: both descriptors live through creation, and resource is a
+    // writable COM out parameter of the requested type.
     unsafe {
         device.CreateCommittedResource(
             &props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource,
@@ -120,6 +122,9 @@ fn upload<T>(device: &ID3D12Device5, data: &[T]) -> Result<ID3D12Resource> {
     let mut mapped: *mut c_void = null_mut();
     let empty = D3D12_RANGE { Begin: 0, End: 0 };
     let written = D3D12_RANGE { Begin: 0, End: bytes };
+    // SAFETY: this upload resource has exactly bytes writable bytes. Map
+    // supplies its independent destination, and the caller's initialized
+    // vertex, instance or probe array supplies the entire source range.
     unsafe {
         resource.Map(0, Some(&empty), Some(&mut mapped))?;
         copy_nonoverlapping(data.as_ptr().cast::<u8>(), mapped.cast::<u8>(), bytes);
@@ -129,6 +134,7 @@ fn upload<T>(device: &ID3D12Device5, data: &[T]) -> Result<ID3D12Resource> {
 }
 
 fn address(buffer: &ID3D12Resource) -> u64 {
+    // SAFETY: callers pass live buffer resources made by this fixture.
     unsafe { buffer.GetGPUVirtualAddress() }
 }
 
@@ -150,6 +156,8 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList4) {
         }) },
         ..Default::default()
     };
+    // SAFETY: the open list supports UAV barriers. A null resource orders
+    // all UAV accesses, including the acceleration structure builds.
     unsafe { list.ResourceBarrier(&[barrier]); }
 }
 
@@ -161,6 +169,8 @@ fn compute_pipeline(device: &ID3D12Device5, root: &ID3D12RootSignature, shader: 
         },
         ..Default::default()
     };
+    // SAFETY: the shader slice and root signature live through creation.
+    // Release the descriptor's cloned COM reference exactly once afterward.
     unsafe {
         let result = device.CreateComputePipelineState(&pipeline);
         ManuallyDrop::drop(&mut pipeline.pRootSignature);
@@ -181,6 +191,9 @@ fn transition(list: &ID3D12GraphicsCommandList4, resource: &ID3D12Resource,
             },
             ..Default::default()
         };
+        // SAFETY: the caller provides the current and next state for this
+        // live resource. The open list consumes the barrier descriptor
+        // before its temporary COM reference is released.
         unsafe {
             list.ResourceBarrier(std::slice::from_ref(&barrier));
             ManuallyDrop::drop(&mut (&mut *barrier.Anonymous.Transition).pResource);
@@ -188,6 +201,9 @@ fn transition(list: &ID3D12GraphicsCommandList4, resource: &ID3D12Resource,
 }
 
 fn finish(list: &ID3D12GraphicsCommandList4, queue: &ID3D12CommandQueue, fence: &ID3D12Fence) -> Result<()> {
+    // SAFETY: the direct list and queue are from the same device. The
+    // caller retains all referenced resources across submission and the
+    // fence wait. The event belongs to this call and is closed once.
     unsafe {
         list.Close()?;
         queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
@@ -210,20 +226,26 @@ fn run(root_path: &Path, shader_path: &Path) -> Result<()> {
     let inputs = probes();
     let output_bytes = (size_of::<Answer>() * inputs.len()) as u64;
     let mut device: Option<ID3D12Device5> = None;
+    // SAFETY: the device out parameter matches the requested interface.
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device)?; }
     let device = device.ok_or("No D3D12 device")?;
+    // SAFETY: the serialized signature bytes live through creation.
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &root_blob)? };
     let pipeline = compute_pipeline(&device, &root, &shader)?;
+    // SAFETY: the queue descriptor is valid for a direct list on this device.
     let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
         Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
     })? };
+    // SAFETY: the allocator matches the direct list created below.
     let allocator: ID3D12CommandAllocator =
         unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)? };
+    // SAFETY: the allocator and compute pipeline belong to this device
+    // and are retained until the submitted direct list completes.
     let list: ID3D12GraphicsCommandList4 = unsafe {
         device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pipeline)?
     };
+    // SAFETY: the zero-initialized fence is signaled by this direct queue.
     let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-
 
     let vertices = upload(&device, &VERTICES)?;
     let probes = upload(&device, &inputs)?;
@@ -232,10 +254,11 @@ fn run(root_path: &Path, shader_path: &Path) -> Result<()> {
     ).ok_or("Invalid triangle buffers")?;
     let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     let postbuild = buffer(&device, 8, D3D12_HEAP_TYPE_DEFAULT, uav)?;
+    // SAFETY: the triangle input and eight-byte postbuild output are
+    // live for the entire submitted list. The output is in UAV state.
     let bottom = unsafe { native_blas::BottomLevel::record(&device, &list, &[geometry], Some(address(&postbuild)))? };
     assert_ne!(address(&bottom.scratch), 0);
     uav_barrier(&list);
-
 
     let descs = |near_x| {
         let mut near = instance(&bottom.structure, 11, 1, near_x, 2.0);
@@ -244,11 +267,16 @@ fn run(root_path: &Path, shader_path: &Path) -> Result<()> {
     };
     let initial = upload(&device, &descs(0.0))?;
     let moved = upload(&device, &descs(2.0))?;
+    // SAFETY: initial is an aligned upload of two complete descriptors.
+    // Their BLAS is ordered by the preceding UAV barrier and retained.
     let tlas = unsafe { native_tlas::TopLevel::record(&device, &list, address(&initial), 2, 0)? };
     let result = buffer(&device, output_bytes, D3D12_HEAP_TYPE_DEFAULT, uav)?;
     let total_bytes = 2 * output_bytes + 8;
     let readback = buffer(&device, total_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
     let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: root views name live resources in the states required by
+    // the shader. Each dispatch initializes one answer per input. Copies
+    // fit in the two answer slices and the trailing eight-byte slot.
     unsafe {
         list.SetPipelineState(&pipeline);
         list.SetComputeRootSignature(&root);
@@ -272,36 +300,44 @@ fn run(root_path: &Path, shader_path: &Path) -> Result<()> {
         transition(&list, &postbuild, uav, copy_source);
         list.CopyBufferRegion(&readback, 2 * output_bytes, &postbuild, 0, 8);
         finish(&list, &queue, &fence)?;
-        let mut mapped: *mut c_void = null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: total_bytes as usize };
+    }
+    let mut mapped: *mut c_void = null_mut();
+    let range = D3D12_RANGE { Begin: 0, End: total_bytes as usize };
+    // SAFETY: finish observed the fence for both dispatches and all
+    // copies. The mapping starts at the aligned buffer base, covers
+    // both answer arrays and the final u64, and stays valid until Unmap.
+    let (answers, built) = unsafe {
         readback.Map(0, Some(&range), Some(&mut mapped))?;
         let answers = std::slice::from_raw_parts(mapped.cast::<Answer>(), 2 * inputs.len()).to_vec();
         let built = mapped.cast::<u8>().add((2 * output_bytes) as usize).cast::<u64>().read_unaligned();
         readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
-        assert!(built > 0 && built <= bottom.structure.GetDesc().Width);
-        let mut failures = 0;
-        for (pass, near_x) in [0.0, 2.0].into_iter().enumerate() {
-            for (i, input) in inputs.iter().enumerate() {
-                let observed = answers[pass * inputs.len() + i];
-                let expected = software(*input, near_x);
-                if observed != expected {
-                    eprintln!("pass={pass} case={i} expected={expected:08x?} observed={observed:08x?}");
-                    failures += 1;
-                }
+        (answers, built)
+    };
+    // SAFETY: bottom.structure is the live buffer allocated for this BLAS.
+    let capacity = unsafe { bottom.structure.GetDesc().Width };
+    assert!(built > 0 && built <= capacity);
+    let mut failures = 0;
+    for (pass, near_x) in [0.0, 2.0].into_iter().enumerate() {
+        for (i, input) in inputs.iter().enumerate() {
+            let observed = answers[pass * inputs.len() + i];
+            let expected = software(*input, near_x);
+            if observed != expected {
+                eprintln!("pass={pass} case={i} expected={expected:08x?} observed={observed:08x?}");
+                failures += 1;
             }
         }
-        if failures != 0 {
-            return Err(format!("{failures} GPU results differed").into());
-        }
-        let changed = answers[..inputs.len()].iter().zip(&answers[inputs.len()..])
-            .filter(|(before, after)| before != after).count();
-        assert!(changed > 0);
-        assert_eq!(answers[0][1], 22, "transparent near hit must reveal the opaque rear hit");
-        assert_eq!(answers[10][1], 11, "accepted near material must be the nearest hit");
-        assert_eq!(answers[11][0], 0, "a transparent hit without a rear candidate must miss");
-        assert_eq!(answers[inputs.len() + 12][1], 11, "the moved non-opaque instance must accept the same material");
-        println!("{} exact GPU results; {} rays changed after the in-place TLAS update", answers.len(), changed);
     }
+    if failures != 0 {
+        return Err(format!("{failures} GPU results differed").into());
+    }
+    let changed = answers[..inputs.len()].iter().zip(&answers[inputs.len()..])
+        .filter(|(before, after)| before != after).count();
+    assert!(changed > 0);
+    assert_eq!(answers[0][1], 22, "transparent near hit must reveal the opaque rear hit");
+    assert_eq!(answers[10][1], 11, "accepted near material must be the nearest hit");
+    assert_eq!(answers[11][0], 0, "a transparent hit without a rear candidate must miss");
+    assert_eq!(answers[inputs.len() + 12][1], 11, "the moved non-opaque instance must accept the same material");
+    println!("{} exact GPU results; {} rays changed after the in-place TLAS update", answers.len(), changed);
     Ok(())
 }
 

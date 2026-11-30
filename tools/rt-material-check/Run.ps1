@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $root = $PSScriptRoot
-$target = Join-Path $root 'target'
+$target = Join-Path $root '../../target/rt-material-check'
 $shaderDirectory = Join-Path $target 'shaders'
 [IO.Directory]::CreateDirectory($shaderDirectory) | Out-Null
 

@@ -1,0 +1,413 @@
+From 264ffd9a4512bff3cca48774dc87121330690b99 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:39:57 +0300
+Subject: [PATCH] Bind a queued exact single-instance build before traversal
+
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index a760beba..b30511c8 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4772,7 +4772,7 @@ impl State {
+             && let Some(view) = table.checked_add(48 * 4)
+             && let Some(pair) = HostPipeline::prepare_ray_query(&stage.shader)
+         {
+-            crate::dxr::native_scene::capture_draw_scene(view, groups).map(|gate| (pair, gate))
++            crate::dxr::native_scene::capture_draw_scene(list, view, groups).map(|gate| (pair, gate))
+         } else {
+             None
+         };
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 6e885f43..3798e63c 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -246,6 +246,12 @@ impl<Resource: Clone> Bindings<Resource> {
+         self.entries.get(&address)?.native.get()
+     }
+ 
++    pub(super) fn exact_ready(&self, address: u64) -> Option<&Resource> {
++        let entry = self.entries.get(&address)?;
++        entry.confirmed_bytes?;
++        entry.native.get()
++    }
++
+     pub(super) fn span(&self, address: u64) -> Option<u64> {
+         self.entries.get(&address).map(|entry| entry.end - address)
+     }
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 770f0b0e..3217be93 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -146,6 +146,10 @@ struct Ledger {
+     scene_builds: HashMap<u64, SceneBuilds>,
+     target_checks: TargetChecks,
+     title_scene_addresses: [Vec<u64>; 2],
++    single_seeds: HashMap<u64, u64>,
++    recorded_single: HashMap<u64, Arc<QueuedScene>>,
++    submitted_single: Bindings<Arc<QueuedScene>>,
++    single_frame: Option<u64>,
+ }
+ 
+ #[derive(Debug, Default, Clone, Copy)]
+@@ -162,7 +166,13 @@ struct NativeScene {
+     models: Vec<(u64, ID3D12Resource, bool)>,
+     mask: u8,
+     opaque_mask: u8,
+-    single_complete: bool,
++}
++
++struct QueuedScene {
++    tlas: ID3D12Resource,
++    proof: ID3D12Resource,
++    model: (u64, ID3D12Resource, bool),
++    producer_list: usize,
+ }
+ 
+ /// Holds the native scene and the models it references until the host
+@@ -170,7 +180,7 @@ struct NativeScene {
+ pub(crate) struct DrawGate {
+     view: u64,
+     guest: u64,
+-    scene: NativeScene,
++    scene: Arc<QueuedScene>,
+     buffer: ID3D12Resource,
+     groups: [u32; 3],
+     selected: std::sync::atomic::AtomicBool,
+@@ -182,9 +192,9 @@ impl DrawGate {
+             return false;
+         }
+         let state = ledger();
+-        state.scenes.ready(self.guest).is_some_and(|scene| {
+-            scene.tlas == self.scene.tlas && scene.single_complete
+-                && state.bindings.still_current(&self.scene.models)
++        state.submitted_single.ready(self.guest).is_some_and(|scene| {
++            Arc::ptr_eq(scene, &self.scene)
++                && state.bindings.still_current(std::slice::from_ref(&scene.model))
+         })
+     }
+ 
+@@ -198,7 +208,7 @@ impl DrawGate {
+             let scene = if enable { self.scene.tlas.GetGPUVirtualAddress() } else { 0 };
+             let selected = u32::from(scene != 0);
+             let [x, y, z] = self.groups;
+-            let words = [selected, 0, scene as u32, (scene >> 32) as u32, x, y, z, 0];
++            let words = [0, 0, scene as u32, (scene >> 32) as u32, x, y, z, 0];
+             let ops = std::array::from_fn::<_, 8, _>(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                 Dest: at + 4 * i as u64,
+                 Value: words[i],
+@@ -207,13 +217,26 @@ impl DrawGate {
+             let copy = D3D12_RESOURCE_STATE_COPY_DEST;
+             let predicate = D3D12_RESOURCE_STATE_PREDICATION;
+             list.ResourceBarrier(&[transition(&self.buffer, common, copy)]);
+-            list.WriteBufferImmediate(ops.len() as u32, ops.as_ptr(), None);
++            if selected != 0 {
++                // The earlier list produced the availability word from
++                // the original instance array. Copy it in queue order.
++                let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
++                list.ResourceBarrier(&[transition(&self.scene.proof, common, source)]);
++                list.WriteBufferImmediate(6, ops[2..].as_ptr(), None);
++                list.CopyBufferRegion(&self.buffer, 0, &self.scene.proof, SINGLE_PROOF, 8);
++                list.ResourceBarrier(&[transition(&self.scene.proof, source, common)]);
++            } else {
++                list.WriteBufferImmediate(ops.len() as u32, ops.as_ptr(), None);
++            }
+             list.ResourceBarrier(&[transition(&self.buffer, copy, predicate)]);
+         }
+     }
+ 
+     pub(crate) fn record_dispatch(&self, list: &HostList, pair: &crate::pipeline::host::RayQueryPair) {
+         let commands = &list.list;
++        static GATES: AtomicU32 = AtomicU32::new(0);
++        let n = GATES.fetch_add(1, Relaxed) + 1;
++        let observation = n.is_power_of_two().then(|| crate::texback::take_read_back(host()?, 16)).flatten();
+         // SAFETY: the prelude initializes the two argument regions before
+         // this list. Both PSOs use the already bound shared root signature.
+         // The indirect signature sets the scene descriptor before dispatch.
+@@ -226,8 +249,21 @@ impl DrawGate {
+             let [x, y, z] = self.groups;
+             commands.Dispatch(x, y, z);
+             commands.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+-            commands.ResourceBarrier(&[transition(&self.buffer, D3D12_RESOURCE_STATE_PREDICATION,
+-                D3D12_RESOURCE_STATE_COMMON)]);
++            let predicate = D3D12_RESOURCE_STATE_PREDICATION;
++            let common = D3D12_RESOURCE_STATE_COMMON;
++            if let Some(back) = &observation {
++                let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
++                commands.ResourceBarrier(&[transition(&self.buffer, predicate, copy)]);
++                commands.CopyBufferRegion(back.resource(), 0, &self.buffer, 0, 16);
++                commands.ResourceBarrier(&[transition(&self.buffer, copy, common)]);
++            } else {
++                commands.ResourceBarrier(&[transition(&self.buffer, predicate, common)]);
++            }
++        }
++        if let Some(back) = observation {
++            list.defer_bvh_status(back, move |ready, reserved, _| {
++                tracing::info!(n, native = ready == 1 && reserved == 0, "single-scene GPU selected dispatch");
++            });
+         }
+     }
+ 
+@@ -257,19 +293,21 @@ pub(crate) fn draw_gate_enabled() -> bool {
+         && enabled() && crate::host::supports_native_draw_gate())
+ }
+ 
+-pub(crate) fn capture_draw_scene(view: u64, groups: [u32; 3]) -> Option<Arc<DrawGate>> {
++pub(crate) fn capture_draw_scene(list: &HostList, view: u64, groups: [u32; 3]) -> Option<Arc<DrawGate>> {
+     if groups.contains(&0) {
+         return None;
+     }
+     let guest = scene_descriptor(view)?;
+-    let scene = {
+-        let state = ledger();
+-        let scene = state.scenes.ready(guest)?;
+-        if !scene.single_complete || !state.bindings.still_current(&scene.models) {
+-            return None;
++    let scene = ledger().recorded_single.get(&guest)?.clone();
++    if scene.producer_list == std::ptr::from_ref(list) as usize {
++        // A prelude cannot read a result of this recording, which has not run.
++        static SAME_LIST: AtomicU32 = AtomicU32::new(0);
++        let n = SAME_LIST.fetch_add(1, Relaxed) + 1;
++        if n.is_power_of_two() {
++            tracing::info!(n, "single-scene hardware producer shares consumer list");
+         }
+-        scene.clone()
+-    };
++        return None;
++    }
+     let buffer = host()?.uav_buffer(32)?;
+     Some(Arc::new(DrawGate { view, guest, scene, buffer, groups, selected: false.into() }))
+ }
+@@ -307,6 +345,7 @@ impl Ledger {
+ 
+     fn forget_range(&mut self, at: u64, bytes: u64) {
+         self.scenes.forget_range(at, bytes);
++        self.submitted_single.forget_range(at, bytes);
+         let before = self.bindings.len();
+         self.bindings.forget_range(at, bytes);
+         if before != self.bindings.len() {
+@@ -329,6 +368,8 @@ static LEDGER: LazyLock<Mutex<Ledger>> =
+         build_origins: HashMap::new(),
+         scene_tags: HashMap::new(), scene_builds: HashMap::new(),
+         target_checks: TargetChecks::new(), title_scene_addresses: Default::default(),
++        single_seeds: HashMap::new(), recorded_single: HashMap::new(),
++        submitted_single: Bindings::new(), single_frame: None,
+     }));
+ 
+ fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
+@@ -407,6 +448,7 @@ fn copy_binding(to: u64, from: u64, bytes: u64, epoch: Option<u64>) -> bool {
+     let before = state.bindings.len();
+     if to != from {
+         state.scenes.forget_range(to, bytes);
++        state.submitted_single.forget_range(to, bytes);
+         if state.scene_tags.contains_key(&to)
+             && state.title_scene_addresses.iter().flatten().any(|&bound| bound == to)
+         {
+@@ -606,6 +648,7 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+                 let missing_source = !state.bindings.contains(from);
+                 let before = state.bindings.len();
+                 state.scenes.forget_range(to, span);
++                state.submitted_single.forget_range(to, span);
+                 let aliased = state.bindings.copy_structure(to, from, mode == 1, MAX_BINDINGS);
+                 if aliased && first
+                     && let Some(phase) = flight.as_deref_mut()
+@@ -705,6 +748,7 @@ pub(super) fn prepare_bottom(
+             return;
+         }
+         state.scenes.forget_range(at, bytes);
++        state.submitted_single.forget_range(at, bytes);
+         state.bindings.forget_range(at, bytes);
+         state.generation = state.generation.wrapping_add(1);
+         let prior = std::mem::replace(&mut *phase, Flight::Used);
+@@ -763,6 +807,11 @@ fn instance_range(input: Inputs) -> Option<(u64, u64)> {
+ pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs,
+                      destination: (u64, Extent, u64)) -> bool {
+     let Some(range) = instance_range(input) else { return false };
++    if input.count == 1 && draw_gate_enabled()
++        && record_live_single(list, state, range, destination).is_some()
++    {
++        return true;
++    }
+     let models = PUBLISHED.load(Relaxed);
+     if models < MIN_MODELS {
+         return false;
+@@ -803,18 +852,9 @@ pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs,
+     }
+ }
+ 
+-fn record_scene(
+-    list: &HostList, state: &crate::draw::State, input: Inputs, range: (u64, u64),
+-    generation: u64, exact_ranges: usize, entries: Vec<(u64, ID3D12Resource, bool)>,
+-    destination: (u64, Extent, u64),
+-    scene_tag: Option<u16>,
+-) -> Option<()> {
+-    let heap = view_heap(state)?;
+-    let host = host()?;
+-    let device = host.device.cast::<ID3D12Device5>().ok()?;
+-    let native_list = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
++fn rebinder(host: &crate::host::Host) -> Option<&'static InstanceRebinder> {
+     static REBINDER: OnceLock<Option<InstanceRebinder>> = OnceLock::new();
+-    let kernel = REBINDER.get_or_init(|| {
++    REBINDER.get_or_init(|| {
+         let shader = concat!(
+             "#define DXR_INSTANCE_PAGED 1\n#define DXR_HEADER_CENSUS 1\n#define DXR_MASK_CENSUS 1\n",
+             "#define DXR_SINGLE_SCENE_PROOF 1\n",
+@@ -829,7 +869,132 @@ fn record_scene(
+                 None
+             }
+         }
+-    }).as_ref()?;
++    }).as_ref()
++
++}
++
++// Status header, one 64-bit model-use word, then four coverage masks.
++const SINGLE_PROOF: u64 = 48 + 8 + 16;
++
++/// Build a cheap scene from the one last observed exact model. If this
++/// generation's instance description refers to a different model, the
++/// GPU readiness word is zero. The stock traversal handles that case.
++fn record_live_single(
++    list: &HostList, state: &crate::draw::State, range: (u64, u64),
++    destination: (u64, Extent, u64),
++) -> Option<()> {
++    let (guest, extent, epoch) = destination;
++    let model = {
++        let mut state = ledger();
++        let frame = crate::frame::current();
++        if state.single_frame == Some(frame) {
++            return None;
++        }
++        let &address = state.single_seeds.get(&guest)?;
++        let model = state.bindings.exact_ready(address)?.clone();
++        state.single_frame = Some(frame);
++        (address, model, true)
++    };
++    let host = host()?;
++    let heap = view_heap(state)?;
++    let kernel = rebinder(host)?;
++    let device = host.device.cast::<ID3D12Device5>().ok()?;
++    let commands = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
++    let memory = crate::memory::ready(
++        list, heap, crate::memory::Sources::Ranges(&[range]), &[], &[], crate::memory::Use::Reads, None,
++    )?;
++    let (mapping, mapped) = list.upload(host, 16)?;
++    let proof_bytes = SINGLE_PROOF + 8;
++    let (zero, clear) = list.upload(host, proof_bytes)?;
++    let instances = host.uav_buffer(range.1)?;
++    let proof = host.uav_buffer(proof_bytes)?;
++    let requests = host.uav_buffer(8)?;
++    let common = D3D12_RESOURCE_STATE_COMMON;
++    let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    let dst = D3D12_RESOURCE_STATE_COPY_DEST;
++    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    let words = [
++        1, 1, range.0 as u32, (range.0 >> 32) as u32,
++        memory.base, memory.copy_count, victory_shader::emit::MEMORY_PAGES, 1,
++    ];
++    // SAFETY: dedicated live buffers. The guest instance and its model
++    // are checked by the same rebind shader as the diagnostic scene.
++    let tlas = unsafe {
++        mapped.cast::<[u64; 2]>().write_unaligned([model.0, model.1.GetGPUVirtualAddress()]);
++        clear.write_bytes(0, proof_bytes as usize);
++        commands.ResourceBarrier(&[
++            crate::indirect::uav_barrier(), transition(&proof, common, dst),
++            transition(&instances, common, write), transition(&requests, common, write),
++        ]);
++        commands.CopyBufferRegion(&proof, 0, &zero, 0, proof_bytes);
++        commands.ResourceBarrier(&[transition(&proof, dst, write)]);
++        kernel.record_paged(&list.list, &heap.heap, &words, [
++            memory.directory, mapping.GetGPUVirtualAddress(), instances.GetGPUVirtualAddress(),
++            proof.GetGPUVirtualAddress(), requests.GetGPUVirtualAddress(),
++        ]);
++        commands.ResourceBarrier(&[transition(&instances, write, read)]);
++        let tlas = TopLevel::record(&device, &commands, instances.GetGPUVirtualAddress(), 1, 0);
++        commands.ResourceBarrier(&[
++            crate::indirect::uav_barrier(), transition(&proof, write, common),
++            transition(&instances, read, common), transition(&requests, write, common),
++        ]);
++        match tlas {
++            Ok(tlas) => tlas,
++            Err(error) => {
++                tracing::info!(%error, "one-instance native TLAS unavailable");
++                // The recorded rebind still names these resources.
++                list.keep(&mapping);
++                list.keep(&model.1);
++                list.keep(&heap.heap);
++                list.keep(&requests);
++                list.keep(&instances);
++                list.keep(&proof);
++                return Some(());
++            }
++        }
++    };
++    list.keep(&heap.heap);
++    list.keep(&requests);
++    list.keep(&instances);
++    list.keep(&tlas.scratch);
++    let scene = Arc::new(QueuedScene {
++        tlas: tlas.structure, proof, model, producer_list: std::ptr::from_ref(list) as usize,
++    });
++    // This map can lead or lag queue order. Every use must compare the
++    // recorded scene with the generation committed by the producer step.
++    ledger().recorded_single.insert(guest, scene.clone());
++    let once = std::sync::atomic::AtomicBool::new(false);
++    list.defer_host(move || {
++        let mut state = ledger();
++        if once.swap(true, AcqRel)
++            || !state.allocation_epochs.still_owned(epoch, guest, extent.bytes())
++            || !state.bindings.still_current(std::slice::from_ref(&scene.model))
++        {
++            return;
++        }
++        if let Some(ticket) = state.submitted_single.reserve(guest, extent) {
++            ticket.publish(scene.clone());
++            static BUILDS: AtomicU32 = AtomicU32::new(0);
++            let n = BUILDS.fetch_add(1, Relaxed) + 1;
++            if n.is_power_of_two() {
++                tracing::info!(n, "single-scene hardware producer submitted");
++            }
++        }
++    });
++    Some(())
++}
++
++fn record_scene(
++    list: &HostList, state: &crate::draw::State, input: Inputs, range: (u64, u64),
++    generation: u64, exact_ranges: usize, entries: Vec<(u64, ID3D12Resource, bool)>,
++    destination: (u64, Extent, u64),
++    scene_tag: Option<u16>,
++) -> Option<()> {
++    let heap = view_heap(state)?;
++    let host = host()?;
++    let device = host.device.cast::<ID3D12Device5>().ok()?;
++    let native_list = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
++    let kernel = rebinder(host)?;
+     let (mapping, mapped) = list.upload(host, entries.len() as u64 * 16)?;
+     let usage_words = entries.len().div_ceil(64);
+     let usage_bytes = (usage_words * 8) as u64;
+@@ -1045,12 +1210,21 @@ fn record_scene(
+             let models = entries.iter().enumerate()
+                 .filter(|(slot, _)| used.get(slot / 64).is_some_and(|word| word & (1 << (slot % 64)) != 0))
+                 .map(|(_, model)| model.clone()).collect::<Vec<_>>();
+-            let state = ledger();
++            let seed = if input.count == 1 && complete && mask == 255 {
++                models.first().filter(|model| model.2).map(|model| model.0)
++            } else {
++                None
++            };
++            let mut state = ledger();
+             if state.bindings.still_current(&models)
+-                && pending.publish(NativeScene { tlas: tlas.clone(), models, mask, opaque_mask,
+-                    single_complete: input.count == 1 && complete && mask == 255 })
+-                && let Some(current) = state.scenes.ready(guest)
++                && pending.publish(NativeScene { tlas: tlas.clone(), models, mask, opaque_mask })
+             {
++                if let Some(model) = seed
++                    && (state.single_seeds.len() < MAX_SCENE_TAGS || state.single_seeds.contains_key(&guest))
++                {
++                    state.single_seeds.insert(guest, model);
++                }
++                let Some(current) = state.scenes.ready(guest) else { return };
+                 // SAFETY: the verified entry owns this D3D12 buffer and
+                 // keeps it alive through the address query.
+                 let live = unsafe { current.tlas.GetGPUVirtualAddress() } != 0;

@@ -1,0 +1,648 @@
+From c1b8a65754bae997bb983ec8c2893500ea2301e5 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:01:17 +0300
+Subject: [PATCH] Verify compact BLAS aliases against the untouched destination
+ prefix
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 2b38c3aa..40435d4e 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -54,7 +54,26 @@ struct Entry<Resource> {
+     confirmed_bytes: Option<u64>,
+     copy_bound: Option<u64>,
+     native: Arc<OnceLock<Resource>>,
+-    compact: Option<Arc<()>>,
++    compact: Option<CompactExtent>,
++}
++
++struct CompactExtent {
++    token: Arc<()>,
++    narrowed: bool,
++}
++
++impl<Resource> Entry<Resource> {
++    fn available(&self) -> bool {
++        !self.compact.as_ref().is_some_and(|extent| extent.narrowed)
++    }
++
++    fn can_narrow(&self, guest: u64, overwritten_at: u64) -> bool {
++        self.compact.is_some() && overwritten_at - guest >= 128
++    }
++
++    fn pending_extent(&self, pending: &CompactPending) -> Option<&CompactExtent> {
++        self.compact.as_ref().filter(|extent| pending.0.ptr_eq(&Arc::downgrade(&extent.token)))
++    }
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -139,7 +158,7 @@ impl<Resource: Clone> Bindings<Resource> {
+     /// but has its own size, so its destination is provisional until checked.
+     /// A pending source is shared as the generation at this submission.
+     pub(super) fn copy_structure(&mut self, destination: u64, source: u64, compact: bool, capacity: usize) -> bool {
+-        let producer = self.entries.get(&source).map(|entry| {
++        let producer = self.entries.get(&source).filter(|entry| entry.available()).map(|entry| {
+             (Arc::clone(&entry.native), entry.confirmed_bytes.filter(|_| !compact))
+         });
+         let bytes = producer.as_ref().and_then(|(_, bytes)| *bytes).unwrap_or(Extent::AddressOnly.bytes());
+@@ -170,17 +189,19 @@ impl<Resource: Clone> Bindings<Resource> {
+         let pending = CompactPending(Arc::downgrade(&token));
+         let alias = self.entries.get_mut(&destination)?;
+         alias.end = end;
+-        alias.compact = Some(token);
++        alias.compact = Some(CompactExtent { token, narrowed: false });
+         Some(pending)
+     }
+ 
+-    /// A later write invalidates the reservation across its full bound.
+-    /// An older copy sharing the same native resource cannot finish it.
++    /// Validate the copied size against the untouched range. A proof from
++    /// an earlier copy cannot promote a newer reservation at this address.
+     pub(super) fn confirm_compact_extent(&mut self, destination: u64, pending: &CompactPending, bytes: u64) -> bool {
+         let Some(entry) = self.entries.get_mut(&destination) else { return false };
+-        if bytes < 128 || !bytes.is_multiple_of(64) || bytes > entry.end - destination
+-            || !entry.compact.as_ref().is_some_and(|token| pending.0.ptr_eq(&Arc::downgrade(token)))
+-        {
++        let Some(extent) = entry.pending_extent(pending) else { return false };
++        if bytes < 128 || !bytes.is_multiple_of(64) || bytes > entry.end - destination {
++            if extent.narrowed {
++                self.entries.remove(&destination);
++            }
+             return false;
+         }
+         entry.end = destination + bytes;
+@@ -189,16 +210,29 @@ impl<Resource: Clone> Bindings<Resource> {
+         true
+     }
+ 
++    pub(super) fn compact_extent_narrowed(&self, destination: u64, pending: &CompactPending) -> bool {
++        self.entries.get(&destination).and_then(|entry| entry.pending_extent(pending))
++            .is_some_and(|extent| extent.narrowed)
++    }
++
+     pub(super) fn forget_range(&mut self, start: u64, bytes: u64) {
+         if bytes == 0 {
+             return;
+         }
+         // Allocations are disjoint. At most one of the earlier entries
+         // intersects the write, even if the write begins inside it.
+-        if let Some((&guest, entry)) = self.entries.range(..start).next_back()
++        if let Some((&guest, entry)) = self.entries.range_mut(..start).next_back()
+             && entry.end > start
+         {
+-            self.entries.remove(&guest);
++            if entry.can_narrow(guest, start) {
++                // The write may only overlap our conservative bound.
++                // Hide the alias until its own header proves it fits the
++                // untouched prefix. A write at the base still removes it.
++                entry.end = start;
++                entry.compact.as_mut().expect("compact reservation").narrowed = true;
++            } else {
++                self.entries.remove(&guest);
++            }
+         }
+         let end = start.saturating_add(bytes);
+         let overwritten: Vec<_> = self.entries.range(start..end).map(|(&guest, _)| guest).collect();
+@@ -219,6 +253,7 @@ impl<Resource: Clone> Bindings<Resource> {
+ 
+     pub(super) fn snapshot_with_proof(&self) -> Vec<(u64, Resource, bool)> {
+         self.entries.iter()
++            .filter(|(_, entry)| entry.available())
+             .filter_map(|(&guest, entry)| Some((guest, entry.native.get()?.clone(), entry.confirmed_bytes.is_some())))
+             .collect()
+     }
+@@ -229,7 +264,7 @@ impl<Resource: Clone> Bindings<Resource> {
+     {
+         snapshot.iter().all(|(guest, native, exact)| {
+             self.entries.get(guest).is_some_and(|entry| {
+-                entry.native.get() == Some(native) && (!exact || entry.confirmed_bytes.is_some())
++                entry.available() && entry.native.get() == Some(native) && (!exact || entry.confirmed_bytes.is_some())
+             })
+         })
+     }
+@@ -242,6 +277,10 @@ impl<Resource: Clone> Bindings<Resource> {
+         self.entries.contains_key(&address)
+     }
+ 
++    pub(super) fn ready(&self, address: u64) -> Option<&Resource> {
++        self.entries.get(&address).filter(|entry| entry.available())?.native.get()
++    }
++
+     pub(super) fn span(&self, address: u64) -> Option<u64> {
+         self.entries.get(&address).map(|entry| entry.end - address)
+     }
+@@ -257,7 +296,7 @@ impl<Resource: Clone> Bindings<Resource> {
+         let mut counts = MissingBindings::default();
+         for at in addresses {
+             if let Some(entry) = self.entries.get(&at) {
+-                if entry.native.get().is_some() {
++                if entry.available() && entry.native.get().is_some() {
+                     counts.ready += 1;
+                 } else {
+                     counts.pending += 1;
+@@ -306,7 +345,8 @@ mod tests {
+         let first = table.prepare_compact_extent(copy, source).unwrap();
+         assert!(!table.confirm_compact_extent(copy, &first, 1088));
+         table.forget_range(copy + 640, 64);
+-        assert!(!table.confirm_compact_extent(copy, &first, 512));
++        assert!(!table.confirm_compact_extent(copy, &first, 704));
++        assert!(!table.contains(copy));
+         assert!(table.copy_structure(copy, source, true, 8));
+         let latest = table.prepare_compact_extent(copy, source).unwrap();
+         assert!(!table.confirm_compact_extent(copy, &first, 512));
+@@ -315,6 +355,26 @@ mod tests {
+         assert_eq!(table.exact_len(), 2);
+     }
+ 
++    #[test]
++    fn compact_alias_needs_its_own_proof_after_the_reserved_tail_is_reused() {
++        let source = 0x1_0000_1000;
++        let copy = source + 4096;
++        let mut table = Bindings::new();
++        assert!(table.reserve(source, Extent::Confirmed(1024)).unwrap().publish(1));
++        assert!(table.copy_structure(copy, source, true, 8));
++        let pending = table.prepare_compact_extent(copy, source).unwrap();
++        assert!(table.reserve(copy + 768, Extent::Confirmed(256)).unwrap().publish(2));
++        table.forget_range(copy + 640, 64);
++
++        assert!(table.ready(copy).is_none());
++        assert!(!table.snapshot_with_proof().iter().any(|entry| entry.0 == copy));
++        assert!(!table.copy_structure(copy + 2048, copy, false, 8));
++        assert!(table.confirm_compact_extent(copy, &pending, 512));
++        assert_eq!(table.ready(copy), Some(&1));
++        assert_eq!(table.ready(copy + 768), Some(&2));
++        assert_eq!(table.span(copy), Some(512));
++    }
++
+     #[test]
+     fn retirement_rejects_old_recordings_only_for_affected_ranges() {
+         let mut epochs = AllocationEpochs::default();
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 833ab6de..57f5b301 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -319,15 +319,18 @@ pub(crate) fn flush_compact_checks(list: &HostList, checks: Vec<CompactCheck>) {
+             let phase = std::mem::replace(&mut *check.flight.lock().unwrap_or_else(|e| e.into_inner()), Flight::Used);
+             let had_ticket = matches!(&phase, Flight::Sent(Some(_)));
+             let mut confirmed = false;
+-            if kind == 3 && let Flight::Sent(Some(ticket)) = phase {
++            let mut narrowed = false;
++            if let Flight::Sent(Some(ticket)) = phase {
+                 let mut state = ledger();
+-                confirmed = state.bindings.confirm_compact_extent(check.destination, &ticket, u64::from(bytes));
++                let checked_bytes = if kind == 3 { u64::from(bytes) } else { 0 };
++                narrowed = state.bindings.compact_extent_narrowed(check.destination, &ticket);
++                confirmed = state.bindings.confirm_compact_extent(check.destination, &ticket, checked_bytes);
+                 if confirmed {
+                     state.generation = state.generation.wrapping_add(1);
+                 }
+             }
+             tracing::info!(kind, bytes, reason = details as u32, updateable = (details >> 32) != 0,
+-                had_ticket, confirmed, "bvh compact destination read after copy");
++                had_ticket, narrowed, confirmed, "bvh compact destination read after copy");
+         }
+     });
+ }
+From e95932cde5fdb4d658c6ed9eead77ec5f1749b2f Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Peter=20Gro=C3=9Fmann?= <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:08:21 +0100
+Subject: [PATCH] Shaders: a folded program reads the joins of its lane masks
+
+A folded wave64 compute program asks which half holds the first lane
+wherever the console reads one (`s_cmp_lg_u32 E.lo, 0`), so it reads its
+EXEC pair as a number. Where that pair came through a join that only a
+loop header's join reads, the join was not marked as read and its
+incoming masks became zero without a word (the shortcut
+VICTORY_STRICT_JOINS names). From the second iteration on the read then
+said "no lane in the lower half", took the upper half's first lane, and
+with no lane there a stale value.
+
+In `ptfx_CS_lightAtlas_Sprite` (2561af9577c47289) the counter of the
+loop over the light mask's words is read that way: in every wave of 32
+sprites or fewer it never moved, the loop ran to the iteration limit
+(4,096) with a light's whole body in each round, 60-80 ms of the card a
+dispatch, and its lanes left without their store, so the title asked
+for the same sprites again in every frame.
+
+In folded programs the joins of lane masks are now read too, whatever
+the switch: a mask has a DXIL form, the ballot of its lanes. Other
+joins keep the shortcut.
+
+Of the title's 26,084 programs 18 come out otherwise, all folded: the
+particles' light atlas (2), the shadow masks (6), the water's volume
+light (4), the scattering gather (2) and the particle updates (4). All
+26,084 still translate.
+
+RTX 5090, Series X profile, 2560x1440, DLSS Quality, 32-lane waves, on
+a deck at night facing a house: the card's time in the title's lists
+40-77 ms a frame before, 22.5 ms after; the frame 78-112 ms before,
+65-75 ms after (diagnostics build).
+
+(cherry picked from commit b8f365ad998596f86158b8ae4da8ac4b7b904218)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 6c2ce871..9bc362f7 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -13941,7 +13941,19 @@ impl<'a> Lower<'a> {
+         // lowered they keep drawing with that zero.
+         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
+-        let mut work: Vec<Value> = if strict {
++        // A folded program (`crate::fold`) reads its EXEC pair as a number wherever the console
++        // reads a first lane (`s_cmp_lg_u32 E.lo, 0`: which half holds the first lane). Where
++        // that pair comes through a join that only a loop header's join reads, the zero above
++        // said "no lane in the lower half" from the second iteration on: the read took the
++        // upper half's first lane, and with no lane there a stale one. A word loop's counter
++        // read so never moved (`ptfx_CS_lightAtlas_Sprite`: every wave of 32 sprites or fewer
++        // ran to the iteration limit, 60-80 ms of the card each, and its lanes left without
++        // their store). So there the joins of lane masks are read too, whatever the switch:
++        // a mask has a DXIL form, the ballot of its lanes. (18 of the title's programs come
++        // out otherwise: the particles' light atlas, the shadow masks, the water's volume
++        // light, the scattering gather and the particle updates; all 26,084 still translate.)
++        let folded = FOLDED.get();
++        let mut work: Vec<Value> = if strict || folded {
+             self.read_phis.iter().copied().collect()
+         } else {
+             Vec::new()
+@@ -13951,7 +13963,8 @@ impl<'a> Lower<'a> {
+                 continue;
+             };
+             for &a in &p.blocks[b].phis[i].args {
+-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
++                let taken = strict || st.masks.contains_key(&a) || st.highs.contains_key(&a);
++                if taken && self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                     work.push(a);
+                 }
+             }
+From eb06f15529c9b304863e3bdfd9529d0adafca8ca Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Peter=20Gro=C3=9Fmann?= <contributor@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:03:51 +0100
+Subject: [PATCH] Shaders: a synthetic loop that reads a mask join over its
+ back edge
+
+Tests for the folded form's joins of lane masks, written by SergDi in
+the pull request's discussion (#2853): a loop whose header joins EXEC
+from a join of EXEC that nothing else reads, and reads it as a number.
+
+- CPU: the lowered module takes no 32-bit zero over the back edge.
+  Without the fix it does ([(32, 0)]).
+- Host: the first active lane's count reaches its limit for five masks,
+  in both folded forms.
+
+No title data. victory-shader's library tests: 465 passed, 9 ignored.
+
+(cherry picked from commit f1e2a0cde5780d0fb2c672f8e4b6276e1bdebfe0)
+
+diff --git a/crates/victory-shader/src/emit/bitcode/census.rs b/crates/victory-shader/src/emit/bitcode/census.rs
+index 9c0efb17..f336c5da 100644
+--- a/crates/victory-shader/src/emit/bitcode/census.rs
++++ b/crates/victory-shader/src/emit/bitcode/census.rs
+@@ -49,9 +49,10 @@ thread_local! {
+     /// a hash of each one's bitcode, with its counts (a program may be
+     /// emitted in several forms before one is kept).
+     static WRITTEN: RefCell<Vec<(usize, u64, Census)>> = const { RefCell::new(Vec::new()) };
+-    /// Under tests, the live `dx.op.barrier` modes of each module written on this thread.
++    /// Under tests, the live `dx.op.barrier` modes of each module written on this thread,
++    /// and the integer constants its joins take over back edges.
+     #[cfg(test)]
+-    static BARRIERS: RefCell<Vec<(usize, u64, Vec<u32>)>> = const { RefCell::new(Vec::new()) };
++    static BARRIERS: RefCell<Vec<(usize, u64, Vec<u32>, Vec<(u32, i64)>)>> = const { RefCell::new(Vec::new()) };
+ }
+ 
+ fn fnv(bytes: &[u8]) -> u64 {
+@@ -107,7 +108,7 @@ pub(crate) fn note(m: &Module, bitcode: &[u8]) {
+         if b.len() >= 32 {
+             b.drain(..16);
+         }
+-        b.push((bitcode.len(), fnv(bitcode), m.barrier_modes()));
++        b.push((bitcode.len(), fnv(bitcode), m.barrier_modes(), m.back_edge_constants()));
+     });
+     if !enabled() {
+         return;
+@@ -125,11 +126,26 @@ pub(crate) fn barrier_modes(dxil: &[u8]) -> Option<Vec<u32>> {
+         l.borrow()
+             .iter()
+             .rev()
+-            .find(|(len, hash, _)| dxil.get(at..at + *len).is_some_and(|b| fnv(b) == *hash))
++            .find(|(len, hash, ..)| dxil.get(at..at + *len).is_some_and(|b| fnv(b) == *hash))
+             .map(|w| w.2.clone())
+     })
+ }
+ 
++/// The integer constants (width, value) that live joins of the module whose bitcode `dxil`
++/// holds take over a back edge (from a block that a path from the entry reaches through
++/// the join's block).
++#[cfg(test)]
++pub(crate) fn back_edge_constants(dxil: &[u8]) -> Option<Vec<(u32, i64)>> {
++    let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE")?;
++    BARRIERS.with(|l| {
++        l.borrow()
++            .iter()
++            .rev()
++            .find(|(len, hash, ..)| dxil.get(at..at + *len).is_some_and(|b| fnv(b) == *hash))
++            .map(|w| w.3.clone())
++    })
++}
++
+ fn kind(name: &str) -> usize {
+     let n = name.strip_prefix("dx.op.").unwrap_or(name);
+     let n = n.split('.').next().unwrap_or(n);
+@@ -249,4 +265,59 @@ impl Module {
+         }
+         modes
+     }
++
++    #[cfg(test)]
++    fn back_edge_constants(&self) -> Vec<(u32, i64)> {
++        let n = self.blocks.len();
++        if n == 0 {
++            return Vec::new();
++        }
++        let mut back = std::collections::HashSet::new();
++        let mut on_path = vec![false; n];
++        let mut seen = vec![false; n];
++        let mut stack = vec![(0usize, 0usize)];
++        seen[0] = true;
++        on_path[0] = true;
++        while let Some(&(b, k)) = stack.last() {
++            let succs = super::successors(self.blocks[b].term);
++            let Some(&s) = succs.get(k) else {
++                on_path[b] = false;
++                stack.pop();
++                continue;
++            };
++            stack.last_mut().expect("a block").1 += 1;
++            if on_path[s] {
++                back.insert((b, s));
++            } else if !seen[s] {
++                seen[s] = true;
++                on_path[s] = true;
++                stack.push((s, 0));
++            }
++        }
++        let live = self.live();
++        let mut found = Vec::new();
++        for (b, blk) in self.blocks.iter().enumerate() {
++            for &i in blk.phis.iter().filter(|&&i| seen[b] && live[i as usize]) {
++                let Op::Phi(incoming) = &self.insts[i as usize].op else { continue };
++                for &(v, from) in incoming {
++                    if let (true, V::Const(c), Some(x)) = (back.contains(&(from, b)), v, self.int_value(v))
++                        && let super::TypeDef::Int(bits) = self.types[self.consts[c as usize].0.0 as usize]
++                    {
++                        found.push((bits, x));
++                    }
++                }
++            }
++        }
++        found
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::Module;
++
++    #[test]
++    fn an_empty_module_takes_no_constants_over_back_edges() {
++        assert!(Module::default().back_edge_constants().is_empty());
++    }
+ }
+diff --git a/crates/victory-shader/src/emit/folded_join_tests.rs b/crates/victory-shader/src/emit/folded_join_tests.rs
+new file mode 100644
+index 00000000..5afc114b
+--- /dev/null
++++ b/crates/victory-shader/src/emit/folded_join_tests.rs
+@@ -0,0 +1,194 @@
++//! A folded wave64 program ([`crate::fold`]) whose loop header joins EXEC from a join of
++//! EXEC, and reads it as a number.
++
++use super::lower;
++use crate::fold::{Asm, Src, int, sgpr, vgpr};
++use crate::gfx10::{self, Encoding};
++use crate::native::{
++    ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
++};
++use crate::{io, resource, structure};
++
++const VCC: u8 = 106;
++const EXEC: u8 = 126;
++
++fn op(e: Encoding, name: &str) -> u32 {
++    u32::from(gfx10::opcode(e, name).unwrap_or_else(|| panic!("no opcode {name}")))
++}
++
++#[derive(Default)]
++struct Code {
++    a: Asm,
++    labels: std::collections::HashMap<&'static str, usize>,
++    jumps: Vec<(usize, &'static str)>,
++}
++
++impl Code {
++    fn vop2(&mut self, name: &str, d: u8, s0: Src, s1: u8) {
++        let (c, lit) = match s0 {
++            Src::Code(c) => (u32::from(c), None),
++            Src::Lit(l) => (255, Some(l)),
++        };
++        self.a.words.push(op(Encoding::Vop2, name) << 25 | u32::from(d) << 17 | u32::from(s1) << 9 | c);
++        self.a.words.extend(lit);
++    }
++
++    fn vopc(&mut self, name: &str, s0: Src, s1: u8) {
++        let Src::Code(c) = s0 else { panic!("literal") };
++        self.a.words.push(0b011_1110 << 25 | op(Encoding::Vopc, name) << 17 | u32::from(s1) << 9 | u32::from(c));
++    }
++
++    /// `buffer_store_dword v<data>, v<addr>, s[8:11], 0 offen`
++    fn store(&mut self, data: u8, addr: u8) {
++        self.a.words.push(0x38 << 26 | op(Encoding::Mubuf, "buffer_store_dword") << 18 | 1 << 12);
++        self.a.words.push(0x80 << 24 | 2 << 16 | u32::from(data) << 8 | u32::from(addr));
++    }
++
++    fn label(&mut self, name: &'static str) {
++        self.labels.insert(name, self.a.words.len());
++    }
++
++    fn branch(&mut self, name: &str, to: &'static str) {
++        self.jumps.push((self.a.words.len(), to));
++        self.a.sopp(name, 0);
++    }
++
++    fn words(mut self) -> Vec<u32> {
++        for (at, to) in self.jumps {
++            let d = self.labels[to] as i64 - at as i64 - 1;
++            self.a.words[at] |= u32::from(d as i16 as u16);
++        }
++        self.a.words
++    }
++}
++
++/// A wave64 compute program of 64 threads (thread index in v0), 4 root constants in
++/// s0..s3 and a raw UAV's descriptor in s[8:11], then `body`.
++fn native(body: &[u32]) -> NativeProgram {
++    let mut words = vec![
++        0xBE85_0380, // s_mov_b32 s5, 0
++        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
++        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
++    ];
++    words.extend_from_slice(body);
++    words.push(0xBF81_0000); // s_endpgm
++    let param = |root, sgprs, user_data, slot| RootParam {
++        root,
++        table_offset_dwords: 0,
++        sgprs,
++        base_register: 0,
++        user_data,
++        slot,
++    };
++    NativeProgram {
++        stage: HwStage::Cs,
++        wave64: true,
++        vgprs: 16,
++        layout: vec![param(RootType::Constants, 4, 0, 0), param(RootType::Table, 1, 4, 1)],
++        used: vec![UsedResource {
++            kind: ResourceType::Uav,
++            root: RootType::Table,
++            table_offset_dwords: 0,
++            lower_bound: 0,
++            stride: 0,
++            dwords: 4,
++            user_data: 4,
++            slot: 1,
++        }],
++        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
++        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++    }
++}
++
++/// A loop over the first active lane's counter (v1) of the lanes from s0 below s1: an
++/// iteration whose count is odd narrows EXEC to those below s3, an even one keeps them all
++/// (with s1 at most 32 the upper half never has a lane, as a wave of 32 sprites). The two ways
++/// meet in a block of their own that only takes the back edge (SCC, live across it, keeps
++/// the fold from settling EXEC there), so the loop header's EXEC join reads a join of EXEC
++/// and nothing else reads that one. The first lane's count is s2 when the loop leaves; every
++/// lane stores it.
++pub(super) fn first_lane_loop() -> NativeProgram {
++    let mut c = Code::default();
++    c.a.vop1("v_mov_b32", 1, int(0));
++    c.vop2("v_lshlrev_b32", 5, int(2), 0);
++    c.vopc("v_cmp_le_u32", sgpr(0), 0); // s0 <= t
++    c.a.sop1("s_mov_b64", EXEC, sgpr(VCC));
++    c.vopc("v_cmp_gt_u32", sgpr(1), 0); // s1 > t
++    c.a.sop2("s_and_b64", EXEC, sgpr(EXEC), sgpr(VCC));
++    c.a.sop1("s_mov_b64", 12, sgpr(EXEC));
++    c.label("header");
++    c.a.vop1("v_readfirstlane_b32", 16, vgpr(1));
++    c.vop2("v_add_nc_u32", 1, int(1), 1);
++    c.a.sop2("s_and_b32", 17, sgpr(16), int(1));
++    c.a.sopc("s_cmp_eq_u32", sgpr(17), int(0));
++    c.branch("s_cbranch_scc1", "wide");
++    c.vopc("v_cmp_gt_u32", sgpr(3), 0); // s3 > t
++    c.a.sop2("s_and_b64", EXEC, sgpr(12), sgpr(VCC));
++    c.a.sopc("s_cmp_lt_u32", sgpr(16), sgpr(2));
++    c.branch("s_branch", "join");
++    c.label("wide");
++    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
++    c.a.sopc("s_cmp_lt_u32", sgpr(16), sgpr(2));
++    c.label("join");
++    c.branch("s_cbranch_scc1", "header");
++    c.a.sop1("s_mov_b64", EXEC, int(-1));
++    c.a.vop1("v_mov_b32", 3, sgpr(16));
++    c.store(3, 5);
++    native(&c.words())
++}
++
++/// The fold reads EXEC as a number at the first-lane read, so the header's EXEC join is
++/// read; the join of EXEC it takes over the back edge must be read with it. Left unread,
++/// that join came out as zero in DXIL ("no lane in the lower half" from the second
++/// iteration on: the read took a lane that does not count, and the loop ran to its limit).
++#[test]
++fn a_folded_loop_header_reads_the_mask_join_on_its_back_edge() {
++    let native = first_lane_loop();
++    let (f, _) = crate::fold::fold(&native).unwrap_or_else(|(at, why)| panic!("fold at {at:#x}: {why}"));
++    let p = crate::spill::build(&f).expect("ir::build");
++    let st = structure::structure(&p).expect("structure");
++
++    let is_mask = |v: &crate::ir::Value| st.masks.contains_key(v) || st.highs.contains_key(v);
++    let phi_of = |v: crate::ir::Value| {
++        p.blocks.iter().enumerate().find_map(|(b, block)| block.phis.iter().any(|phi| phi.value == v).then_some(b))
++    };
++    let readers = |v: crate::ir::Value| {
++        let by_phis = p.blocks.iter().flat_map(|b| &b.phis).filter(|phi| phi.args.contains(&v)).count();
++        let by_insts = p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.reads.iter().any(|r| r.1 == v)).count();
++        by_phis + by_insts
++    };
++    let chain = p.blocks.iter().enumerate().any(|(h, header)| {
++        header.preds.iter().enumerate().any(|(n, &latch)| {
++            latch >= h
++                && header.phis.iter().any(|phi| {
++                    let arg = phi.args[n];
++                    is_mask(&phi.value) && is_mask(&arg) && phi_of(arg) == Some(latch) && readers(arg) == 1
++                })
++        })
++    });
++    assert!(chain, "a loop header's mask join whose back edge brings a mask join only it reads");
++
++    let res = resource::track(&p, &f.layout, f.stage, Some(&st)).expect("resource::track");
++    let io = io::raise(&p, &f).expect("io::raise");
++    let was = lower::TEST_HOST_WAVE.replace(Some(32));
++    let lowered = lower::with_folded(|| {
++        lower::lower(&lower::Parts {
++            native: &f,
++            p: &p,
++            st: &st,
++            io: &io,
++            res: &res,
++            inputs: Vec::new(),
++            outputs: Vec::new(),
++            prims: Vec::new(),
++            mesh_stride: 0,
++        })
++    });
++    lower::TEST_HOST_WAVE.set(was);
++    let lowered = lowered.expect("lower");
++    let constants = super::bitcode::census::back_edge_constants(&lowered.dxil).expect("the module written");
++    assert!(
++        !constants.contains(&(32, 0)),
++        "a 32-bit join takes zero over the back edge (the mask join left unread): {constants:?}"
++    );
++}
+diff --git a/crates/victory-shader/src/emit/folded_tests.rs b/crates/victory-shader/src/emit/folded_tests.rs
+index dc63d212..3cd02450 100644
+--- a/crates/victory-shader/src/emit/folded_tests.rs
++++ b/crates/victory-shader/src/emit/folded_tests.rs
+@@ -1144,3 +1144,19 @@ fn emit_strict_prefers_exact_wave32_over_fold_and_defers_over_255_vgpr_fold() {
+         "program whose folded form exceeds 255 host regs should not eagerly fold ahead of local waves"
+     );
+ }
++
++/// The loop of [`super::folded_join_tests::first_lane_loop`] on the host: the header's EXEC
++/// join takes a join of EXEC over the back edge, and the first lane's count must reach s2
++/// (s3 above s0 keeps that lane in every iteration). With s1 at most 32 no lane of the upper
++/// half ever runs: read as zero there, the lower half's EXEC dword sends the first-lane read
++/// to the upper half's counters, which stay 0, and the loop runs to its limit without a store.
++#[test]
++fn a_folded_first_lane_loop_counts_through_a_mask_join_on_its_back_edge() {
++    let native = super::folded_join_tests::first_lane_loop();
++    for shader in [folded(&native), folded_as_translated(&native)] {
++        for constants in [[0, 16, 4, 8], [0, 32, 7, 16], [8, 32, 6, 20], [32, 64, 4, 48], [0, 64, 5, 64]] {
++            let Some(out) = run(&shader, &constants, 64) else { return };
++            check(&out, 64, 1, |_, _| constants[2], &["first active lane's count"]);
++        }
++    }
++}
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 2370e0c6..08a0b170 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -83,6 +83,8 @@
+ mod bitcode;
+ #[cfg(test)]
+ mod census_tests;
++#[cfg(test)]
++mod folded_join_tests;
+ mod container;
+ mod cost;
+ #[cfg(all(test, windows))]

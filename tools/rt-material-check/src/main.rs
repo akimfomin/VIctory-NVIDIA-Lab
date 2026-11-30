@@ -28,6 +28,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const VERTICES: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
 const REAR: u32 = 0x10;
 const FRONT: u32 = 0x20;
+const CULL_NON_OPAQUE: u32 = 0x80;
 type Answer = [u32; 8];
 
 #[repr(C)]
@@ -47,7 +48,7 @@ fn probe(x: f32, mask: u32) -> Probe {
     }
 }
 
-fn probes() -> [Probe; 13] {
+fn probes() -> [Probe; 15] {
     let center = probe(0.25, 3);
     [
         center,
@@ -63,13 +64,15 @@ fn probes() -> [Probe; 13] {
         probe(0.625, 3),
         probe(0.375, 1),
         probe(2.625, 3),
+        Probe { flags: CULL_NON_OPAQUE, ..probe(0.625, 3) },
+        Probe { flags: CULL_NON_OPAQUE, ..probe(2.625, 1) },
     ]
 }
 
 fn software(input: Probe, near_x: f32) -> Answer {
     let ray = bvh::Ray::new(input.origin, [0.0, 0.0, input.direction_z], input.extent);
     let front = input.direction_z > 0.0;
-    if (front && input.flags == FRONT) || (!front && input.flags == REAR) {
+    if (front && input.flags & FRONT != 0) || (!front && input.flags & REAR != 0) {
         return [0; 8];
     }
     let mut best = ray.extent;
@@ -81,7 +84,7 @@ fn software(input: Probe, near_x: f32) -> Answer {
         let vertices = VERTICES.map(|[vx, vy, vz]| [vx + x, vy, vz + z]);
         let [numerator, denominator, u, v] = bvh::triangle(&vertices, &ray);
         let distance = numerator / denominator;
-        if id == 11 && v / denominator < 0.5 {
+        if id == 11 && (input.flags & CULL_NON_OPAQUE != 0 || v / denominator < 0.5) {
             continue;
         }
         if distance >= input.tmin && distance < best {

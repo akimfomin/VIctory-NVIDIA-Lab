@@ -1,0 +1,619 @@
+From b8d9f69aa7e03318c9c0dc814fe429d79b37557e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Mikael=20J=C3=A4rvinen?= <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:03:54 +0300
+Subject: [PATCH] Apply upstream #1561 to the pinned control for isolated
+ comparison
+
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index e931b00d..1046bc4a 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -1168,6 +1168,37 @@ pub(crate) fn constant_slot(
+     }
+ }
+ 
++/// Makes dynamic slot `index` of each host heap behind the title heap at
++/// `heap`, if that heap still exists, the constant buffer view of `size` bytes
++/// of `buffer` at `gpu`, acquiring `SHADER_HEAPS` once and caching the last
++/// resolved `HostHeap`.
++#[cfg(windows)]
++pub(crate) fn constant_slots_batch(
++    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++    buffer_gpu: u64,
++    slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
++) {
++    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
++    let mut cached: (usize, Option<&host::HostHeap>) = (0, None);
++    for (heap, index, gpu, size) in slots {
++        let host = if heap == cached.0 && heap != 0 {
++            cached.1
++        } else {
++            let resolved = if heaps.iter().any(|&(_, _, h)| h == heap) {
++                // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
++                unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref())
++            } else {
++                None
++            };
++            cached = (heap, resolved);
++            resolved
++        };
++        if let Some(host) = host {
++            host.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
++        }
++    }
++}
++
+ #[cfg(windows)]
+ impl Drop for Heap {
+     fn drop(&mut self) {
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 784d0390..7f31129d 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -5168,6 +5168,21 @@ impl HostHeap {
+     /// lost the device to a page fault in the memory of three freed ones.
+     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
+     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
++        // SAFETY: a live buffer.
++        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
++        self.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
++    }
++
++    /// Like [`HostHeap::constant_at`], reusing an already-fetched `buffer_gpu`
++    /// base address across a batch of slots targeting the same buffer.
++    pub(crate) fn constant_at_with_base(
++        &self,
++        index: u32,
++        buffer: &ID3D12Resource,
++        buffer_gpu: u64,
++        gpu: u64,
++        size: u32,
++    ) {
+         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+         let Some(host) = host() else { return };
+@@ -5184,8 +5199,7 @@ impl HostHeap {
+         // A program that reads it as raw bytes reads its twin.
+         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+         if let Some(twin) = twin {
+-            // SAFETY: a live buffer that holds the range.
+-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
++            let first = (gpu - buffer_gpu) / 4;
+             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                 Format: DXGI_FORMAT_R32_TYPELESS,
+                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+diff --git a/crates/victory-gpu/src/host/card_steps.rs b/crates/victory-gpu/src/host/card_steps.rs
+index 53295597..cfd9c7f6 100644
+--- a/crates/victory-gpu/src/host/card_steps.rs
++++ b/crates/victory-gpu/src/host/card_steps.rs
+@@ -1422,13 +1422,16 @@ impl Slots {
+     /// the same one, in the steps' order.)
+     pub(super) fn write(self) {
+         let Slots { ops, between, parts } = self;
++        // SAFETY: a live buffer.
++        let buffer_gpu = unsafe { between.GetGPUVirtualAddress() };
+         crate::land::each_view(true, parts, &|part| {
+-            for &(heap, index, gpu, len) in &ops {
+-                if index as usize / 4 % parts == part {
+-                    // (A heap that is gone: nothing can read the slot.)
+-                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
+-                }
+-            }
++            crate::descriptor::constant_slots_batch(
++                &between,
++                buffer_gpu,
++                ops.iter()
++                    .copied()
++                    .filter(|&(_, index, _, _)| index as usize / 4 % parts == part),
++            );
+         });
+     }
+ }
+@@ -1779,14 +1782,16 @@ impl Host {
+             // several threads, a slot always on the same one, in the steps'
+             // order.)
+             crate::land::each_under(parts, &|part| {
+-                for op in &ops {
+-                    if let To::Slot(heap, index) = &op.to
+-                        && *index as usize / 4 % parts == part
+-                    {
+-                        // (A heap that is gone: nothing can read the slot.)
+-                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+-                    }
+-                }
++                crate::descriptor::constant_slots_batch(
++                    &own.between,
++                    gpu,
++                    ops.iter().filter_map(|op| match op.to {
++                        To::Slot(heap, index) if index as usize / 4 % parts == part => {
++                            Some((heap, index, gpu + op.at, op.len as u32))
++                        }
++                        _ => None,
++                    }),
++                );
+             });
+             None
+         };
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 0c572f4e..4c0f79e6 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -24,6 +24,25 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+ use crate::host::{HostList, host};
+ use crate::watch::PAGE;
+ 
++/// Number of page-stripes for [`Shadow::merging`]. Must be a power of two <= 64.
++const MERGE_STRIPES: usize = 64;
++
++/// Bitmask of [`MERGE_STRIPES`] buckets touched by title pages `[first_page, last_page)`.
++#[inline]
++fn merge_mask(first_page: usize, last_page: usize) -> u64 {
++    if first_page >= last_page {
++        return 0;
++    }
++    if last_page - first_page >= MERGE_STRIPES {
++        return u64::MAX;
++    }
++    let mut mask = 0u64;
++    for page in first_page..last_page {
++        mask |= 1u64 << (page & (MERGE_STRIPES - 1));
++    }
++    mask
++}
++
+ /// A title buffer's host copy.
+ pub(crate) struct Shadow {
+     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
+@@ -68,11 +87,12 @@ pub(crate) struct Shadow {
+     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
+     /// are set (and read).
+     before: Mutex<Option<Vec<u8>>>,
+-    /// Held shared while pieces of the copy are landed (`crate::land`), each
+-    /// its own bytes of it on several threads, and alone while title bytes
+-    /// go in under shader writes ([`Shadow::merge_under_writes`]), which
+-    /// takes `before`'s lock too. Taken ahead of that one.
+-    merging: RwLock<()>,
++    /// Page-striped locks (`page & (MERGE_STRIPES - 1)`) held shared while
++    /// pieces of the copy are landed (`crate::land`) and exclusive while title
++    /// bytes go in under shader writes ([`Shadow::merge_under_writes`]) or
++    /// placed copies ([`Shadow::placed_copy`]). Always acquired in ascending
++    /// stripe order ahead of `before`.
++    merging: Box<[RwLock<()>; MERGE_STRIPES]>,
+     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
+     /// hold the copy's bytes as they are now, and whether the snapshot is
+     /// counted in [`KEPT_BYTES`].
+@@ -5272,7 +5292,7 @@ impl Shadow {
+             has_pending: std::sync::atomic::AtomicBool::new(false),
+             flights: Mutex::default(),
+             before: Mutex::default(),
+-            merging: RwLock::default(),
++            merging: Box::new(std::array::from_fn(|_| RwLock::default())),
+             kept: Mutex::default(),
+             used: AtomicU64::new(crate::host::moment()),
+             frames: Default::default(),
+@@ -5301,6 +5321,32 @@ impl Shadow {
+         (from - start, (address + len).clamp(from, end) - start)
+     }
+ 
++    /// Acquires shared locks on every [`MERGE_STRIPES`] bucket covering
++    /// title pages `[first_page, last_page)`, in strictly ascending stripe order.
++    fn merge_read_pages(&self, first_page: usize, last_page: usize) -> Vec<std::sync::RwLockReadGuard<'_, ()>> {
++        let mut mask = merge_mask(first_page, last_page);
++        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
++        while mask != 0 {
++            let idx = mask.trailing_zeros() as usize;
++            guards.push(self.merging[idx].read().unwrap_or_else(|e| e.into_inner()));
++            mask &= mask - 1;
++        }
++        guards
++    }
++
++    /// Acquires exclusive locks on every [`MERGE_STRIPES`] bucket covering
++    /// title pages `[first_page, last_page)`, in strictly ascending stripe order.
++    fn merge_write_pages(&self, first_page: usize, last_page: usize) -> Vec<std::sync::RwLockWriteGuard<'_, ()>> {
++        let mut mask = merge_mask(first_page, last_page);
++        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
++        while mask != 0 {
++            let idx = mask.trailing_zeros() as usize;
++            guards.push(self.merging[idx].write().unwrap_or_else(|e| e.into_inner()));
++            mask &= mask - 1;
++        }
++        guards
++    }
++
+     /// Shaders of `list` may write `[address, address + len)` of the copy
+     /// (unordered access): after the list's submission has run, the range
+     /// is copied back into title memory, where the title reads it; until
+@@ -5977,7 +6023,7 @@ impl Shadow {
+             // reference under the same lock, and a page read before
+             // such a merge and compared after it would take the card's
+             // bytes for the title's.
+-            let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
++            let merging = self.merge_write_pages(a / PAGE, e.div_ceil(PAGE));
+             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+             let held = if self.card.is_some() {
+                 self.data as usize
+@@ -6820,7 +6866,10 @@ impl Shadow {
+             return;
+         }
+         let bytes = &bytes[self.start as usize + from - address..][..to - from];
+-        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
++        let _merging = self.merge_write_pages(
++            (self.start as usize + from) / PAGE,
++            (self.start as usize + to).div_ceil(PAGE),
++        );
+         if self.card.is_some() {
+             // SAFETY: inside the mapping of the CPU's side, in a range no
+             // refresh writes; the lock keeps the landing out.
+@@ -7189,10 +7238,16 @@ impl Shadow {
+         let Some(card) = &self.card else {
+             return 0;
+         };
++        if pieces.is_empty() {
++            return 0;
++        }
++        let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
+         let waiting = std::time::Instant::now();
+-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
++        let _merging = self.merge_read_pages(
++            (self.start as usize + from) / PAGE,
++            (self.start as usize + to).div_ceil(PAGE),
++        );
+         crate::land::spent(crate::land::stat::LOCK, waiting);
+-        let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
+         let skip: Vec<(usize, usize)> = {
+             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+@@ -7239,7 +7294,10 @@ impl Shadow {
+             return 0;
+         }
+         let waiting = std::time::Instant::now();
+-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
++        let _merging = self.merge_read_pages(
++            (self.start as usize + at) / PAGE,
++            (self.start as usize + at + n).div_ceil(PAGE),
++        );
+         crate::land::spent(crate::land::stat::LOCK, waiting);
+         // The snapshot's memory stays where it is until the range is done
+         // with (`copy_back_done`), which comes after this.
+From 474fe7a03f3f9484b15455d9a1d902a90e4e3340 Mon Sep 17 00:00:00 2001
+From: VIctory-Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 12:04:17 +0300
+Subject: [PATCH] Apply PortBridge diagnostics compile fixes to a separate
+ baseline
+
+
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index 2df73e9e..3dbf1a54 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -1340,6 +1340,7 @@ fn log_heap_elsewhere() {
+         HEAP_MADE_AGAIN_NULL.load(Relaxed),
+     );
+     let [taken, not_made, below, below_unsized, above] = crate::shadow::window_trim();
++    let mb = |value: u64| value as f64 / (1 << 20) as f64;
+     tracing::info!(
+         "memory, windows cut nearer: {taken} asks of draws took a longer window of their cell instead of \
+          making the cell's own ({:.0} MB not made, since the start); of the windows alive, {:.0} MB lie \
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 7959e73a..fb32a8f7 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -9124,7 +9124,7 @@ impl Host {
+         }
+         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
+         #[cfg(feature = "diagnostics")]
+-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
++        let groups: Vec<&[Option<ID3D12CommandList>]> = if self::timing() {
+             firsts
+                 .iter()
+                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
+@@ -9166,7 +9166,7 @@ impl Host {
+             // of copies in the card's memory, with the last): every
+             // command's time on the card goes to the sums by pipeline.
+             #[cfg(feature = "diagnostics")]
+-            if timing() {
++            if self::timing() {
+                 // SAFETY: a plain query.
+                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                 for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
+@@ -9177,7 +9177,7 @@ impl Host {
+             // > 1` was the test): the two 50 ms lists of the gameplay
+             // frame, each a submission of its own, printed nothing.
+             #[cfg(feature = "diagnostics")]
+-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
++            if self::timing() && started.elapsed() > std::time::Duration::from_millis(50) {
+                 // SAFETY: a plain query.
+                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+From 03207a3de9a39a32f8762e9f1dfbc651c3fc61dd Mon Sep 17 00:00:00 2001
+From: VIctory-Lab <lab@localhost>
+Date: Sun, 29 Nov 2026 12:05:56 +0300
+Subject: [PATCH] Load the BCPack table from an external local input in the
+ runtime build
+
+
+diff --git a/crates/victory-formats/src/bcpack.rs b/crates/victory-formats/src/bcpack.rs
+index 104cdcce..11ae99d0 100644
+--- a/crates/victory-formats/src/bcpack.rs
++++ b/crates/victory-formats/src/bcpack.rs
+@@ -362,7 +362,10 @@ fn build_ctrl7_meta(ctrl: u16) -> Ctrl7Meta {
+ impl Tables {
+     /// The tables VIctory ships with.
+     pub fn builtin() -> Result<Tables, Error> {
+-        Tables::parse(include_bytes!("bcpack-tables.bin"))
++        let path = std::env::var_os("VICTORY_EXTERNAL_TABLES")
++            .ok_or(Error("set VICTORY_EXTERNAL_TABLES to an authorized local table file"))?;
++        let bytes = std::fs::read(path).map_err(|_| Error("cannot read the local BCPack table file"))?;
++        Tables::parse(&bytes)
+     }
+ 
+     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
+From 230d8c0be82fbe80b4f686f908b618f0be3f41f6 Mon Sep 17 00:00:00 2001
+From: qlfu <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:09:53 +0300
+Subject: [PATCH] shader: try exact Wave32 lowerings before folding and cap
+ eager fold at 255 host VGPRs
+
+(cherry picked from commit 1acda587ce446e4c6bde9e2b0f6c75c41f83c84b)
+
+diff --git a/crates/victory-shader/src/emit/folded_tests.rs b/crates/victory-shader/src/emit/folded_tests.rs
+index 9a246aec..dc63d212 100644
+--- a/crates/victory-shader/src/emit/folded_tests.rs
++++ b/crates/victory-shader/src/emit/folded_tests.rs
+@@ -1072,3 +1072,75 @@ fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
+     let Some(out) = run(&shader, &[], 128 * 2) else { return };
+     check(&out, 128, 2, |t, j| if j == 0 { t as u32 % 64 } else { 127 - t as u32 }, &["console lane", "LDS of thread 127 - t"]);
+ }
++
++#[test]
++fn fits_host_regs_respects_255_register_ceiling() {
++    assert!(crate::fold::fits_host_regs(0));
++    assert!(crate::fold::fits_host_regs(82));
++    assert!(crate::fold::fits_host_regs(126));
++    assert!(!crate::fold::fits_host_regs(127));
++    assert!(!crate::fold::fits_host_regs(129));
++}
++
++#[test]
++fn emit_strict_prefers_exact_wave32_over_fold_and_defers_over_255_vgpr_fold() {
++    let translate_strict = |native: &NativeProgram| -> HostShader {
++        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
++        let p = crate::spill::build(native).expect("ir::build");
++        let st = structure::structure(&p).expect("structure");
++        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
++        let io = io::raise(&p, native).expect("io::raise");
++        let was = lower::TEST_HOST_WAVE.replace(Some(32));
++        let shader = super::emit_strict(&c, native, &p, &st, &io, &res);
++        lower::TEST_HOST_WAVE.set(was);
++        shader.expect("emit_strict")
++    };
++
++    // Stuck on initial pass due to an early-out before a uniform first-lane read,
++    // but lowers cleanly and exactly via `without early-outs` without folding.
++    let mut exact_code = Code::default();
++    exact_code.vop2("v_lshlrev_b32", 5, int(2), 0);
++    exact_code.vopc("v_cmpx_gt_u32", int(32), 0);
++    exact_code.branch("s_cbranch_execz", "end");
++    exact_code.a.vop1("v_readfirstlane_b32", 12, vgpr(0));
++    exact_code.a.vop1("v_mov_b32", 1, sgpr(12));
++    exact_code.store(1, 5, 0);
++    exact_code.label("end");
++    let exact_native = native(&exact_code.words(), 64, 0);
++    let exact_shader = translate_strict(&exact_native);
++    let exact_folded = folded_as_translated(&exact_native);
++    assert_ne!(
++        exact_shader.dxil, exact_folded.dxil,
++        "exact non-folded Wave32 path should take precedence over folding"
++    );
++
++    // Program in a 128-thread group reading a 64-lane ballot inside a divergent
++    // loop: cannot take any exact non-folded Wave32 form, so it folds when within
++    // 255 host regs and defers past APPROXIMATE when > 126 VGPRs.
++    let mut approx_code = Code::default();
++    approx_code.vop2("v_lshlrev_b32", 5, int(2), 0);
++    approx_code.a.vop1("v_mov_b32", 2, vgpr(0));
++    approx_code.label("loop");
++    approx_code.a.vop3("v_cmp_lt_u32", 12, 0, &[vgpr(2), int(20)]);
++    approx_code.a.vop1("v_mov_b32", 1, sgpr(13));
++    approx_code.vop2("v_sub_nc_u32", 2, int(1), 2);
++    approx_code.vopc("v_cmpx_gt_u32", int(0), 2);
++    approx_code.branch("s_cbranch_execnz", "loop");
++    approx_code.store(1, 5, 0);
++    let approx_words = approx_code.words();
++    let small_native = native(&approx_words, 128, 0);
++    let small_shader = translate_strict(&small_native);
++    let small_folded = folded_as_translated(&small_native);
++    assert_eq!(
++        small_shader.dxil, small_folded.dxil,
++        "approximate-only program within 255 host regs should still fold"
++    );
++
++    let mut big_native = native(&approx_words, 128, 0);
++    big_native.vgprs = 129;
++    let big_shader = translate_strict(&big_native);
++    assert_ne!(
++        big_shader.dxil, small_folded.dxil,
++        "program whose folded form exceeds 255 host regs should not eagerly fold ahead of local waves"
++    );
++}
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index cc37a0fc..60bd1987 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -800,24 +800,16 @@ fn emit_strict(
+             }
+         };
+         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+-        // Two console lanes per host lane (`crate::fold`), exact wherever the rewrite
+-        // covers the program (`VICTORY_WAVE_FOLDED=0`: not).
+-        if crate::fold::enabled() && fold_named(c) {
++        let try_fold = || {
+             let r = folded(c, native, why);
+-            match r {
+-                Ok(shader) => {
+-                    if why {
+-                        eprintln!("WAVE64-RETRY folded: wave Some(32)");
+-                    }
+-                    return Ok(shader);
+-                }
+-                Err(e) => {
+-                    if why {
+-                        eprintln!("WAVE64-RETRY folded: {e}");
+-                    }
++            if why {
++                match &r {
++                    Ok(_) => eprintln!("WAVE64-RETRY folded: wave Some(32)"),
++                    Err(e) => eprintln!("WAVE64-RETRY folded: {e}"),
+                 }
+             }
+-        }
++            r
++        };
+         // Each host wave as a wave of its own (`lower::with_local_waves`),
+         // for programs still stopped where not every lane runs.
+         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
+@@ -1000,6 +992,11 @@ fn emit_strict(
+                         }
+                     }
+                 }
++                if crate::fold::enabled() && fold_named(c) && crate::fold::fits_host_regs(native.vgprs)
++                    && let Ok(shader) = try_fold()
++                {
++                    return Ok(shader);
++                }
+                 if strict {
+                     break;
+                 }
+@@ -1072,6 +1069,11 @@ fn emit_strict(
+                 }
+             }
+         }
++        if crate::fold::enabled() && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
++            && let Ok(shader) = try_fold()
++        {
++            return Ok(shader);
++        }
+     }
+     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
+     // trace programs): right once the wave takes that skip together ([`widen`]; the
+diff --git a/crates/victory-shader/src/fold.rs b/crates/victory-shader/src/fold.rs
+index 73ecf870..a6373ae2 100644
+--- a/crates/victory-shader/src/fold.rs
++++ b/crates/victory-shader/src/fold.rs
+@@ -51,6 +51,11 @@ const EXEC_HI: u8 = 127;
+ const SCC: u8 = 253;
+ /// VGPRs past the twins the rewrite uses itself.
+ const TEMP_VGPRS: u16 = 2;
++const HOST_MAX_REGS: u16 = 255;
++
++pub(crate) fn fits_host_regs(console_vgprs: u16) -> bool {
++    2 * u32::from(console_vgprs) + u32::from(TEMP_VGPRS) <= u32::from(HOST_MAX_REGS)
++}
+ 
+ /// Whether console wave64 compute programs that a 32-lane host cannot run in
+ /// another exact form are folded: on unless `VICTORY_WAVE_FOLDED=0`. Part of
+From d0856370ae021b35069e2899583a970d9bf9f941 Mon Sep 17 00:00:00 2001
+From: FIocker <4461558+FIocker@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:24:58 +0100
+Subject: [PATCH] Keep folded EXEC branches converged across scalar mask
+ restores
+
+Detect scalar writes that can reactivate lanes, including saved masks and whole-quad expansion. Cover the production folded path with a synthetic skip-and-restore shader.
+
+Co-Authored-By: Codex <contributor@users.noreply.github.com>
+(cherry picked from commit e89a50085b71e1c60da3397e0a4fe9ceea05f938)
+(cherry picked from commit 723050235ccea31e92ba4b42687ea777b417abd9)
+
+diff --git a/crates/victory-shader/src/emit/folded_tests.rs b/crates/victory-shader/src/emit/folded_tests.rs
+index dc63d212..9bb2735c 100644
+--- a/crates/victory-shader/src/emit/folded_tests.rs
++++ b/crates/victory-shader/src/emit/folded_tests.rs
+@@ -1144,3 +1144,41 @@ fn emit_strict_prefers_exact_wave32_over_fold_and_defers_over_255_vgpr_fold() {
+         "program whose folded form exceeds 255 host regs should not eagerly fold ahead of local waves"
+     );
+ }
++
++/// An EXEC skip is taken by the console wave. A nonempty mask must reach
++/// its body, which restores EXEC before writing to all 64 lanes.
++fn restore_saved_exec_shader() -> HostShader {
++    let mut c = Code::default();
++    c.a.vop1("v_mov_b32", 2, int(100));
++    c.a.sop1("s_mov_b64", 12, sgpr(EXEC));
++    c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
++    c.branch("s_cbranch_execz", "skip");
++    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
++    c.a.vop1("v_mov_b32", 2, int(200));
++    c.label("skip");
++    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
++    c.vop2("v_lshlrev_b32", 5, int(2), 0);
++    c.store(2, 5, 0);
++
++    let program = native(&c.words(), 64, 0);
++    assert!(super::widens_exec(&program));
++    let container = crate::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
++    super::folded(&container, &program, false).expect("production folded lowering")
++}
++
++#[test]
++fn restore_saved_exec_lowers_with_wave_wide_control() {
++    let mut shader = restore_saved_exec_shader();
++    if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        validator.validate(&mut shader.dxil).expect("valid folded DXIL");
++    }
++}
++
++#[test]
++fn restore_saved_exec_reactivates_skipped_lanes() {
++    let shader = restore_saved_exec_shader();
++    for (active, expected) in [(0, 100), (1, 200), (33, 200), (64, 200)] {
++        let Some(out) = run(&shader, &[active], 64) else { return };
++        assert_eq!(out, vec![expected; 64], "guest EXEC had {active} active lanes");
++    }
++}
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 60bd1987..056a46d5 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -1359,18 +1359,22 @@ pub(crate) fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) ->
+     (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
+ }
+ 
+-/// Whether the console code sets EXEC to every lane (`s_or_saveexec_b64 s[0:1], -1`,
+-/// `s_mov_b64 exec, -1`): lanes that left come back.
++/// A scalar write to EXEC can reactivate lanes that took an EXEC branch.
++/// The two save forms below only intersect the current mask.
+ fn widens_exec(native: &NativeProgram) -> bool {
+-    use crate::gfx10::{Fields, Operand};
++    use crate::gfx10::Fields;
++    use crate::ir::Reg;
++
+     let code = native.patched_code();
+     let Ok(list) = crate::gfx10::decode(&code) else { return false };
+-    list.iter().any(|i| {
+-        let Some(name) = i.name() else { return false };
+-        let Fields::Sop { dst, src, .. } = i.fields(true) else { return false };
+-        // (-1 is the inline constant 193)
+-        src.iter().any(|s| matches!(s, Operand::Const(193)))
+-            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
++    list.iter().any(|inst| {
++        if !matches!(inst.fields(true), Fields::Sop { .. })
++            || matches!(inst.name(), Some("s_and_saveexec_b64" | "s_andn1_saveexec_b64"))
++        {
++            return false;
++        }
++        ir::machine_effects(inst, true, native.vgprs)
++            .is_some_and(|(_, writes)| writes.contains(&Reg::S(126)) || writes.contains(&Reg::S(127)))
+     })
+ }
+ 
+@@ -1464,7 +1468,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
+     // branches wave-wide. So does one whose lanes would decide them on conditions over both
+     // halves' compares too large to follow.
+     let st = if widens_exec(native) {
+-        wide_exec("EXEC set to every lane again")
++        wide_exec("scalar instructions can reactivate EXEC lanes")
+     } else {
+         match structure::structure(&p) {
+             Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_exec("lane conditions too large"),

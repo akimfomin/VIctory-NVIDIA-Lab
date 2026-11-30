@@ -1,0 +1,594 @@
+From 603405733f964aa00c3bed205b9dbad079f66768 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:26:15 +0300
+Subject: [PATCH] Time executed native and original RT dispatches on the same
+ queue
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 5bb74de0..da084963 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -10,7 +10,7 @@ use super::Inputs;
+ use crate::host::{HostList, host, transition};
+ use std::collections::{BTreeSet, HashMap, HashSet};
+ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Release, AcqRel, Relaxed}};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Release, AcqRel, Relaxed}};
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::core::Interface;
+ 
+@@ -187,6 +187,82 @@ pub(crate) struct DrawGate {
+     selected: Mutex<Option<Arc<QueuedScene>>>,
+ }
+ 
++/// Sparse diagnostic samples: record the GPU decision and actual dispatch
++/// dimensions beside both timings in a single fenced readback.
++struct DrawTiming {
++    heap: ID3D12QueryHeap,
++    back: crate::texback::ReadBack,
++    frequency: u64,
++    force_original: bool,
++}
++
++impl DrawTiming {
++    fn sample(n: u32) -> Option<Self> {
++        static ENABLED: OnceLock<bool> = OnceLock::new();
++        if !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_BVH_NATIVE_TIMING")) || n % 8 != 0 {
++            return None;
++        }
++        let host = host()?;
++        let frequency = host.timestamp_frequency();
++        if frequency == 0 {
++            return None;
++        }
++        let back = crate::texback::take_read_back(host, 64)?;
++        let mut heap = None;
++        // SAFETY: the direct queue supports timestamp queries.
++        unsafe {
++            host.device.CreateQueryHeap(
++                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 4, NodeMask: 0 },
++                &mut heap,
++            ).ok()?;
++        }
++        Some(Self { heap: heap?, back, frequency, force_original: n % 16 == 0 })
++    }
++
++    fn mark(&self, commands: &ID3D12GraphicsCommandList, query: u32) {
++        // SAFETY: all four indices are distinct and inside this sample's heap.
++        unsafe { commands.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, query) };
++    }
++
++    fn finish(self, list: &HostList, gate: &DrawGate, n: u32) {
++        let commands = &list.list;
++        let frame = crate::frame::current();
++        let Self { heap, back, frequency, force_original } = self;
++        let (predicate, source, common) = (
++            D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
++        );
++        // SAFETY: predication has been disabled, both argument buffers are
++        // in the indirect state, and the resolves fit the leased readback.
++        unsafe {
++            commands.ResourceBarrier(&[
++                transition(&gate.choice, predicate, source), transition(&gate.buffer, predicate, source),
++            ]);
++            commands.CopyBufferRegion(back.resource(), 0, &gate.choice, 0, 16);
++            commands.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, back.resource(), 16);
++            commands.CopyBufferRegion(back.resource(), 48, &gate.buffer, 16, 16);
++            commands.ResourceBarrier(&[
++                transition(&gate.choice, source, common), transition(&gate.buffer, source, common),
++            ]);
++        }
++        list.keep(&heap);
++        let logged = AtomicBool::new(false);
++        list.defer_bvh_requests(back, 0, 6, move |ready, reserved, _, _, data| {
++            if logged.swap(true, Relaxed) {
++                return;
++            }
++            let [native_start, native_end, stock_start, stock_end, xy, z] = *data else { return };
++            let groups = [xy as u32, (xy >> 32) as u32, z as u32];
++            let proof = ready == 1 && reserved == 0;
++            let native = proof && !force_original;
++            let (start, end) = if native { (native_start, native_end) } else { (stock_start, stock_end) };
++            if start != 0 && end > start && !groups.contains(&0) {
++                let gpu_ms = (end - start) as f64 * 1000.0 / frequency as f64;
++                tracing::info!(n, frame, force_original, proof, native, ?groups, gpu_ms, "single-scene active dispatch time");
++            }
++        });
++    }
++}
++
+ impl DrawGate {
+     fn current_scene(&self, consumer: usize) -> Option<Arc<QueuedScene>> {
+         if scene_descriptor(self.view) != Some(self.guest) {
+@@ -228,9 +304,12 @@ impl DrawGate {
+             let zero = [
+                 D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: choice, Value: 0 },
+                 D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: choice + 4, Value: 0 },
++                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: choice + 8, Value: 0 },
++                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: choice + 12, Value: 0 },
+             ];
+             list.WriteBufferImmediate(ops.len() as u32, ops.as_ptr(), None);
+             if let Some(late_scene) = scene.filter(|_| !captured && address != 0) {
++                list.WriteBufferImmediate(2, zero[2..].as_ptr(), None);
+                 let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                 list.ResourceBarrier(&[transition(&late_scene.proof, common, source)]);
+                 list.CopyBufferRegion(&self.choice, 0, &late_scene.proof, SINGLE_PROOF, 8);
+@@ -280,7 +359,10 @@ impl DrawGate {
+         let commands = &list.list;
+         static GATES: AtomicU32 = AtomicU32::new(0);
+         let n = GATES.fetch_add(1, Relaxed) + 1;
+-        let observation = n.is_power_of_two().then(|| crate::texback::take_read_back(host()?, 16)).flatten();
++        let timing = DrawTiming::sample(n);
++        let force_original = timing.as_ref().is_some_and(|timing| timing.force_original);
++        let observation = (timing.is_none() && n.is_power_of_two())
++            .then(|| crate::texback::take_read_back(host()?, 16)).flatten();
+         // SAFETY: the prelude initializes the two argument regions before
+         // this list. Both PSOs use the already bound shared root signature.
+         // The indirect signature sets the scene descriptor before dispatch.
+@@ -302,24 +384,47 @@ impl DrawGate {
+             ]);
+             commands.SetPipelineState(&pair.native);
+             commands.SetPredication(&self.choice, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+-            let native_time = crate::cardmeter::begin_named(commands, "native RT one-scene guarded pass");
+-            commands.ExecuteIndirect(&pair.signature, 1, &self.buffer, 8, None, 0);
++            let native_time = if timing.is_none() {
++                crate::cardmeter::begin_named(commands, "native RT one-scene guarded pass")
++            } else {
++                crate::cardmeter::Span::NONE
++            };
++            if let Some(timing) = &timing { timing.mark(commands, 0); }
++            if !force_original {
++                commands.ExecuteIndirect(&pair.signature, 1, &self.buffer, 8, None, 0);
++            }
++            if let Some(timing) = &timing { timing.mark(commands, 1); }
+             crate::cardmeter::end(commands, native_time);
+             commands.SetPipelineState(&pair.original.pso);
+-            commands.SetPredication(&self.choice, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+-            let original_time = crate::cardmeter::begin_named(commands, "original RT one-scene guarded pass");
++            if force_original {
++                commands.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
++            } else {
++                commands.SetPredication(&self.choice, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
++            }
++            let original_time = if timing.is_none() {
++                crate::cardmeter::begin_named(commands, "original RT one-scene guarded pass")
++            } else {
++                crate::cardmeter::Span::NONE
++            };
++            if let Some(timing) = &timing { timing.mark(commands, 2); }
+             original(commands);
++            if let Some(timing) = &timing { timing.mark(commands, 3); }
+             crate::cardmeter::end(commands, original_time);
+             commands.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+-            commands.ResourceBarrier(&[transition(&self.buffer, predicate, common)]);
+-            if let Some(back) = &observation {
+-                commands.ResourceBarrier(&[transition(&self.choice, predicate, src)]);
+-                commands.CopyBufferRegion(back.resource(), 0, &self.choice, 0, 16);
+-                commands.ResourceBarrier(&[transition(&self.choice, src, common)]);
+-            } else {
+-                commands.ResourceBarrier(&[transition(&self.choice, predicate, common)]);
++            if timing.is_none() {
++                commands.ResourceBarrier(&[transition(&self.buffer, predicate, common)]);
++                if let Some(back) = &observation {
++                    commands.ResourceBarrier(&[transition(&self.choice, predicate, src)]);
++                    commands.CopyBufferRegion(back.resource(), 0, &self.choice, 0, 16);
++                    commands.ResourceBarrier(&[transition(&self.choice, src, common)]);
++                } else {
++                    commands.ResourceBarrier(&[transition(&self.choice, predicate, common)]);
++                }
+             }
+         }
++        if let Some(timing) = timing {
++            timing.finish(list, self, n);
++        }
+         if let Some(back) = observation {
+             list.defer_bvh_status(back, move |ready, reserved, _| {
+                 tracing::info!(n, native = ready == 1 && reserved == 0, "single-scene GPU selected dispatch");
+From d50641bcfbf853fc2ff9e2096ff617ac9e86df39 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:34:05 +0300
+Subject: [PATCH] Classify why sampled native geometry copies left the current
+ scene
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 3798e63c..d903cd0e 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -142,7 +142,7 @@ impl<Resource: Clone> Bindings<Resource> {
+         let producer = self.entries.get(&source).map(|entry| {
+             (Arc::clone(&entry.native), entry.confirmed_bytes.filter(|_| !compact))
+         });
+-        let bytes = producer.as_ref().and_then(|(_, bytes)| *bytes).unwrap_or(Extent::AddressOnly.bytes());
++        let bytes = self.structure_copy_bytes(source, compact);
+         let Some(end) = destination.checked_add(bytes).filter(|&end| end <= 1 << 40) else { return false };
+         self.forget_range(destination, bytes);
+         if self.entries.len() < capacity && let Some((native, confirmed_bytes)) = producer {
+@@ -152,6 +152,20 @@ impl<Resource: Clone> Bindings<Resource> {
+         false
+     }
+ 
++    pub(super) fn structure_copy_bytes(&self, source: u64, compact: bool) -> u64 {
++        self.entries.get(&source).and_then(|entry| entry.confirmed_bytes)
++            .filter(|_| !compact).unwrap_or(Extent::AddressOnly.bytes())
++    }
++
++    /// Report only bindings this write can evict. A provisional bound
++    /// may be larger than the confirmed contents of a compacted copy.
++    pub(super) fn overlapping(&self, start: u64, bytes: u64) -> impl Iterator<Item = (u64, bool)> + '_ {
++        let previous = self.entries.range(..start).next_back()
++            .filter(move |(_, entry)| bytes != 0 && entry.end > start);
++        previous.into_iter().chain(self.entries.range(start..start.saturating_add(bytes)))
++            .map(|(&guest, entry)| (guest, entry.confirmed_bytes.is_some()))
++    }
++
+     /// The typed compact may use at most the measured source allocation.
+     /// Hold that conservative range until the GPU gives the exact size.
+     /// If the upper bound overlaps another binding, leave it provisional.
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index da084963..812498ca 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -508,10 +508,21 @@ impl Ledger {
+         }
+     }
+ 
+-    fn forget_range(&mut self, at: u64, bytes: u64) {
++    fn record_alias_removal(&mut self, at: u64, bytes: u64, cause: AliasRemoval) {
++        for (guest, exact) in self.bindings.overlapping(at, bytes) {
++            if let Some(copy) = self.copy_origins.get_mut(&guest)
++                && copy.aliased && copy.removed.is_none()
++            {
++                copy.removed = Some((cause, !exact && guest < at));
++            }
++        }
++    }
++
++    fn forget_range(&mut self, at: u64, bytes: u64, cause: AliasRemoval) {
+         self.scenes.forget_range(at, bytes);
+         self.submitted_single.forget_range(at, bytes);
+         let before = self.bindings.len();
++        self.record_alias_removal(at, bytes, cause);
+         self.bindings.forget_range(at, bytes);
+         if before != self.bindings.len() {
+             self.generation = self.generation.wrapping_add(1);
+@@ -519,11 +530,23 @@ impl Ledger {
+     }
+ }
+ 
++#[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq)]
++enum AliasRemoval {
++    RetiredAllocation,
++    ExpiredSource,
++    ByteCopy,
++    StructureCopy,
++    SceneBuild,
++    ModelBuild,
++    SkippedModelBuild,
++}
++
+ #[derive(Clone, Copy)]
+ struct CopyOrigin {
+     source: u64,
+     aliased: bool,
+     source_build: Option<BuildEvidence>,
++    removed: Option<(AliasRemoval, bool)>,
+ }
+ 
+ static LEDGER: LazyLock<Mutex<Ledger>> =
+@@ -583,7 +606,7 @@ pub(crate) fn retire_guest_memory(at: u64, bytes: u64) {
+     }
+     let mut state = ledger();
+     let before = state.bindings.len();
+-    state.forget_range(range.start, range.end - range.start);
++    state.forget_range(range.start, range.end - range.start, AliasRemoval::RetiredAllocation);
+     state.allocation_epochs.changed(range);
+     let retired = before - state.bindings.len();
+     if retired != 0 {
+@@ -606,12 +629,13 @@ fn copy_binding(to: u64, from: u64, bytes: u64, epoch: Option<u64>) -> bool {
+             return false;
+         }
+         if !state.allocation_epochs.still_owned(epoch, from, bytes) {
+-            state.forget_range(to, bytes);
++            state.forget_range(to, bytes, AliasRemoval::ExpiredSource);
+             return false;
+         }
+     }
+     let before = state.bindings.len();
+     if to != from {
++        state.record_alias_removal(to, bytes, AliasRemoval::ByteCopy);
+         state.scenes.forget_range(to, bytes);
+         state.submitted_single.forget_range(to, bytes);
+         if state.scene_tags.contains_key(&to)
+@@ -807,13 +831,15 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+                     return;
+                 }
+                 if !state.allocation_epochs.still_owned(epoch, from, span) {
+-                    state.forget_range(to, span);
++                    state.forget_range(to, span, AliasRemoval::ExpiredSource);
+                     return;
+                 }
+                 let missing_source = !state.bindings.contains(from);
+                 let before = state.bindings.len();
+                 state.scenes.forget_range(to, span);
+                 state.submitted_single.forget_range(to, span);
++                let written = state.bindings.structure_copy_bytes(from, mode == 1);
++                state.record_alias_removal(to, written, AliasRemoval::StructureCopy);
+                 let aliased = state.bindings.copy_structure(to, from, mode == 1, MAX_BINDINGS);
+                 if aliased && first
+                     && let Some(phase) = flight.as_deref_mut()
+@@ -822,7 +848,7 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+                 }
+                 if state.copy_origins.len() < MAX_COPY_DESTINATIONS || state.copy_origins.contains_key(&to) {
+                     let source_build = state.build_origins.get(&from).copied();
+-                    state.copy_origins.insert(to, CopyOrigin { source: from, aliased, source_build });
++                    state.copy_origins.insert(to, CopyOrigin { source: from, aliased, source_build, removed: None });
+                 }
+                 if aliased || before != state.bindings.len() {
+                     state.generation = state.generation.wrapping_add(1);
+@@ -869,7 +895,7 @@ pub(super) fn note_top_build(list: &HostList, input: Inputs, at: u64, bytes: u64
+             };
+             *count = count.saturating_add(1);
+         }
+-        state.forget_range(at, bytes);
++        state.forget_range(at, bytes, AliasRemoval::SceneBuild);
+     });
+ }
+ 
+@@ -887,7 +913,7 @@ fn forget_with_evidence(list: &HostList, at: u64, bytes: u64, evidence: Option<B
+         if let Some(evidence) = evidence {
+             state.note_build(at, evidence);
+         }
+-        state.forget_range(at, bytes);
++        state.forget_range(at, bytes, AliasRemoval::SkippedModelBuild);
+     });
+ }
+ 
+@@ -914,6 +940,7 @@ pub(super) fn prepare_bottom(
+         }
+         state.scenes.forget_range(at, bytes);
+         state.submitted_single.forget_range(at, bytes);
++        state.record_alias_removal(at, bytes, AliasRemoval::ModelBuild);
+         state.bindings.forget_range(at, bytes);
+         state.generation = state.generation.wrapping_add(1);
+         let prior = std::mem::replace(&mut *phase, Flight::Used);
+@@ -1335,6 +1362,13 @@ fn record_scene(
+                 .filter(|&at| !state.bindings.contains(at)).collect();
+             let origins: Vec<_> = missing.iter().filter_map(|at| state.copy_origins.get(at)).collect();
+             let aliased = origins.iter().filter(|origin| origin.aliased).count();
++            if aliased != 0 {
++                let mut removals = std::collections::BTreeMap::new();
++                for origin in origins.iter().filter(|origin| origin.aliased) {
++                    *removals.entry(origin.removed).or_insert(0usize) += 1;
++                }
++                tracing::info!(scene_tag = ?scene_tag, aliased, ?removals, "bvh missing copy removal causes (cause, provisional tail)");
++            }
+             let sources: BTreeSet<_> = origins.iter().filter(|origin| !state.bindings.contains(origin.source))
+                 .map(|origin| origin.source).collect();
+             let mut counts = [0; 8];
+From 2eed99028e8c1455af872cc58f2ce479c6cd4eed Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:44:51 +0300
+Subject: [PATCH] Verify the untouched compact copy prefix before restoring an
+ alias
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index d903cd0e..48869fc0 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -54,7 +54,26 @@ struct Entry<Resource> {
+     confirmed_bytes: Option<u64>,
+     copy_bound: Option<u64>,
+     native: Arc<OnceLock<Resource>>,
+-    compact: Option<Arc<()>>,
++    compact: Option<CompactExtent>,
++}
++
++struct CompactExtent {
++    token: Arc<()>,
++    narrowed: bool,
++}
++
++impl<Resource> Entry<Resource> {
++    fn available(&self) -> bool {
++        !self.compact.as_ref().is_some_and(|extent| extent.narrowed)
++    }
++
++    fn can_narrow(&self, guest: u64, overwritten_at: u64) -> bool {
++        self.compact.is_some() && overwritten_at - guest >= 128
++    }
++
++    fn pending_extent(&self, pending: &CompactPending) -> Option<&CompactExtent> {
++        self.compact.as_ref().filter(|extent| pending.0.ptr_eq(&Arc::downgrade(&extent.token)))
++    }
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -139,7 +158,7 @@ impl<Resource: Clone> Bindings<Resource> {
+     /// but has its own size, so its destination is provisional until checked.
+     /// A pending source is shared as the generation at this submission.
+     pub(super) fn copy_structure(&mut self, destination: u64, source: u64, compact: bool, capacity: usize) -> bool {
+-        let producer = self.entries.get(&source).map(|entry| {
++        let producer = self.entries.get(&source).filter(|entry| entry.available()).map(|entry| {
+             (Arc::clone(&entry.native), entry.confirmed_bytes.filter(|_| !compact))
+         });
+         let bytes = self.structure_copy_bytes(source, compact);
+@@ -159,9 +178,9 @@ impl<Resource: Clone> Bindings<Resource> {
+ 
+     /// Report only bindings this write can evict. A provisional bound
+     /// may be larger than the confirmed contents of a compacted copy.
+-    pub(super) fn overlapping(&self, start: u64, bytes: u64) -> impl Iterator<Item = (u64, bool)> + '_ {
++    pub(super) fn evicted_by(&self, start: u64, bytes: u64) -> impl Iterator<Item = (u64, bool)> + '_ {
+         let previous = self.entries.range(..start).next_back()
+-            .filter(move |(_, entry)| bytes != 0 && entry.end > start);
++            .filter(move |&(&guest, entry)| bytes != 0 && entry.end > start && !entry.can_narrow(guest, start));
+         previous.into_iter().chain(self.entries.range(start..start.saturating_add(bytes)))
+             .map(|(&guest, entry)| (guest, entry.confirmed_bytes.is_some()))
+     }
+@@ -184,17 +203,19 @@ impl<Resource: Clone> Bindings<Resource> {
+         let pending = CompactPending(Arc::downgrade(&token));
+         let alias = self.entries.get_mut(&destination)?;
+         alias.end = end;
+-        alias.compact = Some(token);
++        alias.compact = Some(CompactExtent { token, narrowed: false });
+         Some(pending)
+     }
+ 
+-    /// A later write invalidates the reservation across its full bound.
+-    /// An older copy sharing the same native resource cannot finish it.
++    /// Validate the copied size against the untouched range. A proof from
++    /// an earlier copy cannot promote a newer reservation at this address.
+     pub(super) fn confirm_compact_extent(&mut self, destination: u64, pending: &CompactPending, bytes: u64) -> bool {
+         let Some(entry) = self.entries.get_mut(&destination) else { return false };
+-        if bytes < 128 || !bytes.is_multiple_of(64) || bytes > entry.end - destination
+-            || !entry.compact.as_ref().is_some_and(|token| pending.0.ptr_eq(&Arc::downgrade(token)))
+-        {
++        let Some(extent) = entry.pending_extent(pending) else { return false };
++        if bytes < 128 || !bytes.is_multiple_of(64) || bytes > entry.end - destination {
++            if extent.narrowed {
++                self.entries.remove(&destination);
++            }
+             return false;
+         }
+         entry.end = destination + bytes;
+@@ -203,16 +224,29 @@ impl<Resource: Clone> Bindings<Resource> {
+         true
+     }
+ 
++    pub(super) fn compact_extent_narrowed(&self, destination: u64, pending: &CompactPending) -> bool {
++        self.entries.get(&destination).and_then(|entry| entry.pending_extent(pending))
++            .is_some_and(|extent| extent.narrowed)
++    }
++
+     pub(super) fn forget_range(&mut self, start: u64, bytes: u64) {
+         if bytes == 0 {
+             return;
+         }
+         // Allocations are disjoint. At most one of the earlier entries
+         // intersects the write, even if the write begins inside it.
+-        if let Some((&guest, entry)) = self.entries.range(..start).next_back()
++        if let Some((&guest, entry)) = self.entries.range_mut(..start).next_back()
+             && entry.end > start
+         {
+-            self.entries.remove(&guest);
++            if entry.can_narrow(guest, start) {
++                // The write may only overlap our conservative bound.
++                // Hide the alias until its own header proves it fits the
++                // untouched prefix. A write at the base still removes it.
++                entry.end = start;
++                entry.compact.as_mut().expect("compact reservation").narrowed = true;
++            } else {
++                self.entries.remove(&guest);
++            }
+         }
+         let end = start.saturating_add(bytes);
+         let overwritten: Vec<_> = self.entries.range(start..end).map(|(&guest, _)| guest).collect();
+@@ -233,6 +267,7 @@ impl<Resource: Clone> Bindings<Resource> {
+ 
+     pub(super) fn snapshot_with_proof(&self) -> Vec<(u64, Resource, bool)> {
+         self.entries.iter()
++            .filter(|(_, entry)| entry.available())
+             .filter_map(|(&guest, entry)| Some((guest, entry.native.get()?.clone(), entry.confirmed_bytes.is_some())))
+             .collect()
+     }
+@@ -243,7 +278,7 @@ impl<Resource: Clone> Bindings<Resource> {
+     {
+         snapshot.iter().all(|(guest, native, exact)| {
+             self.entries.get(guest).is_some_and(|entry| {
+-                entry.native.get() == Some(native) && (!exact || entry.confirmed_bytes.is_some())
++                entry.available() && entry.native.get() == Some(native) && (!exact || entry.confirmed_bytes.is_some())
+             })
+         })
+     }
+@@ -257,7 +292,7 @@ impl<Resource: Clone> Bindings<Resource> {
+     }
+ 
+     pub(super) fn ready(&self, address: u64) -> Option<&Resource> {
+-        self.entries.get(&address)?.native.get()
++        self.entries.get(&address).filter(|entry| entry.available())?.native.get()
+     }
+ 
+     pub(super) fn exact_ready(&self, address: u64) -> Option<&Resource> {
+@@ -281,7 +316,7 @@ impl<Resource: Clone> Bindings<Resource> {
+         let mut counts = MissingBindings::default();
+         for at in addresses {
+             if let Some(entry) = self.entries.get(&at) {
+-                if entry.native.get().is_some() {
++                if entry.available() && entry.native.get().is_some() {
+                     counts.ready += 1;
+                 } else {
+                     counts.pending += 1;
+@@ -330,7 +365,8 @@ mod tests {
+         let first = table.prepare_compact_extent(copy, source).unwrap();
+         assert!(!table.confirm_compact_extent(copy, &first, 1088));
+         table.forget_range(copy + 640, 64);
+-        assert!(!table.confirm_compact_extent(copy, &first, 512));
++        assert!(!table.confirm_compact_extent(copy, &first, 704));
++        assert!(!table.contains(copy));
+         assert!(table.copy_structure(copy, source, true, 8));
+         let latest = table.prepare_compact_extent(copy, source).unwrap();
+         assert!(!table.confirm_compact_extent(copy, &first, 512));
+@@ -339,6 +375,26 @@ mod tests {
+         assert_eq!(table.exact_len(), 2);
+     }
+ 
++    #[test]
++    fn compact_alias_needs_its_own_proof_after_the_reserved_tail_is_reused() {
++        let source = 0x1_0000_1000;
++        let copy = source + 4096;
++        let mut table = Bindings::new();
++        assert!(table.reserve(source, Extent::Confirmed(1024)).unwrap().publish(1));
++        assert!(table.copy_structure(copy, source, true, 8));
++        let pending = table.prepare_compact_extent(copy, source).unwrap();
++        assert!(table.reserve(copy + 768, Extent::Confirmed(256)).unwrap().publish(2));
++        table.forget_range(copy + 640, 64);
++
++        assert!(table.ready(copy).is_none());
++        assert!(!table.snapshot_with_proof().iter().any(|entry| entry.0 == copy));
++        assert!(!table.copy_structure(copy + 2048, copy, false, 8));
++        assert!(table.confirm_compact_extent(copy, &pending, 512));
++        assert_eq!(table.exact_ready(copy), Some(&1));
++        assert_eq!(table.exact_ready(copy + 768), Some(&2));
++        assert_eq!(table.span(copy), Some(512));
++    }
++
+     #[test]
+     fn retirement_rejects_old_recordings_only_for_affected_ranges() {
+         let mut epochs = AllocationEpochs::default();
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 812498ca..6fe2bf4c 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -509,7 +509,7 @@ impl Ledger {
+     }
+ 
+     fn record_alias_removal(&mut self, at: u64, bytes: u64, cause: AliasRemoval) {
+-        for (guest, exact) in self.bindings.overlapping(at, bytes) {
++        for (guest, exact) in self.bindings.evicted_by(at, bytes) {
+             if let Some(copy) = self.copy_origins.get_mut(&guest)
+                 && copy.aliased && copy.removed.is_none()
+             {
+@@ -780,15 +780,18 @@ pub(crate) fn flush_compact_checks(list: &HostList, checks: Vec<CompactCheck>) {
+             let phase = std::mem::replace(&mut *check.flight.lock().unwrap_or_else(|e| e.into_inner()), Flight::Used);
+             let had_ticket = matches!(&phase, Flight::Sent(Some(_)));
+             let mut confirmed = false;
+-            if kind == 3 && let Flight::Sent(Some(ticket)) = phase {
++            let mut narrowed = false;
++            if let Flight::Sent(Some(ticket)) = phase {
+                 let mut state = ledger();
+-                confirmed = state.bindings.confirm_compact_extent(check.destination, &ticket, u64::from(bytes));
++                let bytes = if kind == 3 { u64::from(bytes) } else { 0 };
++                narrowed = state.bindings.compact_extent_narrowed(check.destination, &ticket);
++                confirmed = state.bindings.confirm_compact_extent(check.destination, &ticket, bytes);
+                 if confirmed {
+                     state.generation = state.generation.wrapping_add(1);
+                 }
+             }
+             tracing::info!(kind, bytes, reason = details as u32, updateable = (details >> 32) != 0,
+-                had_ticket, confirmed, "bvh compact destination read after copy");
++                had_ticket, narrowed, confirmed, "bvh compact destination read after copy");
+         }
+     });
+ }

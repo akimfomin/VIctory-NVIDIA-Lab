@@ -1,0 +1,441 @@
+From 1047edda1ad9690f4cbc37c2bd3f56ec48a29772 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:31:21 +0300
+Subject: [PATCH] Select exact one-scene RayQuery dispatch at queue submission
+
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index b7e651f5..a760beba 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -4760,15 +4760,37 @@ impl State {
+         if self.sky_miss_left_out(p) {
+             return;
+         }
+-        if !self.bind(list, p, true) {
+-            DROPPED.fetch_add(1, Ordering::Relaxed);
+-            // A stage of the structure builder that cannot be bound is a
+-            // dropped stage: the others stop too.
+-            if crate::pipeline::is_builder(self.pipeline as This) {
+-                crate::pipeline::builder_rests("one of its dispatches could not be bound");
++        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
++            .then(|| p.stages.first().and_then(|s| s.translated().threads))
++            .flatten();
++        let threads = [x, y, z];
++        let groups = size.map_or(threads, |size| dispatch_groups(threads, size));
++        let native = if crate::dxr::native_scene::draw_gate_enabled()
++            && let Some(stage) = p.stages.first()
++            && stage.shader.hash == "f22a76fcb967ee59"
++            && let Some(&Root::Table(table)) = self.roots_ref(true).get(1)
++            && let Some(view) = table.checked_add(48 * 4)
++            && let Some(pair) = HostPipeline::prepare_ray_query(&stage.shader)
++        {
++            crate::dxr::native_scene::capture_draw_scene(view, groups).map(|gate| (pair, gate))
++        } else {
++            None
++        };
++        let (p, native) = match native {
++            Some((pair, gate)) if self.bind(list, &pair.original, true) =>
++                (&pair.original, Some((pair, gate))),
++            _ if self.bind(list, p, true) => (p, None),
++            _ => {
++                DROPPED.fetch_add(1, Ordering::Relaxed);
++                // A stage of the structure builder that cannot be bound is a
++                // dropped stage: the others stop too.
++                if crate::pipeline::is_builder(self.pipeline as This) {
++                    crate::pipeline::builder_rests("one of its dispatches could not be bound");
++                }
++                return;
+             }
+-            return;
+-        }
++        };
++        let [x, y, z] = groups;
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+         #[cfg(feature = "diagnostics")]
+@@ -4779,11 +4801,6 @@ impl State {
+         // Counted in threads: whole groups of them, and the program is told
+         // how many of the last one run, where it asks (its `bind` set that to
+         // all of them).
+-        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
+-            .then(|| p.stages.first().and_then(|s| s.translated().threads))
+-            .flatten();
+-        let threads = [x, y, z];
+-        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
+         if size.is_some() {
+             if !crate::pipeline::is_builder(self.pipeline as This) {
+                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
+@@ -4794,8 +4811,15 @@ impl State {
+             }
+         }
+         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+-        // SAFETY: an open list with everything set.
+-        unsafe { list.list.Dispatch(x, y, z) };
++        if let Some((pair, gate)) = native {
++            list.keep(&pair.native);
++            list.keep(&pair.signature);
++            gate.record_dispatch(list, pair);
++            gate.register(list);
++        } else {
++            // SAFETY: an open list with everything set.
++            unsafe { list.list.Dispatch(x, y, z) };
++        }
+         if crate::barstat::on() {
+             let access = self.barstat_access(p, true);
+             self.bar.dispatch(access, false);
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 257804ce..770f0b0e 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -162,6 +162,116 @@ struct NativeScene {
+     models: Vec<(u64, ID3D12Resource, bool)>,
+     mask: u8,
+     opaque_mask: u8,
++    single_complete: bool,
++}
++
++/// Holds the native scene and the models it references until the host
++/// command recording, and every fenced use of it, is retired.
++pub(crate) struct DrawGate {
++    view: u64,
++    guest: u64,
++    scene: NativeScene,
++    buffer: ID3D12Resource,
++    groups: [u32; 3],
++    selected: std::sync::atomic::AtomicBool,
++}
++
++impl DrawGate {
++    fn still_current(&self) -> bool {
++        if scene_descriptor(self.view) != Some(self.guest) {
++            return false;
++        }
++        let state = ledger();
++        state.scenes.ready(self.guest).is_some_and(|scene| {
++            scene.tlas == self.scene.tlas && scene.single_complete
++                && state.bindings.still_current(&self.scene.models)
++        })
++    }
++
++    pub(crate) fn record_prelude(&self, list: &ID3D12GraphicsCommandList2) {
++        let enable = self.selected.load(Acquire);
++        // SAFETY: the resources are owned by this gate through the last
++        // execution of its consumer. The fixed index and size were checked
++        // when the command signature and buffer were allocated.
++        unsafe {
++            let at = self.buffer.GetGPUVirtualAddress();
++            let scene = if enable { self.scene.tlas.GetGPUVirtualAddress() } else { 0 };
++            let selected = u32::from(scene != 0);
++            let [x, y, z] = self.groups;
++            let words = [selected, 0, scene as u32, (scene >> 32) as u32, x, y, z, 0];
++            let ops = std::array::from_fn::<_, 8, _>(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
++                Dest: at + 4 * i as u64,
++                Value: words[i],
++            });
++            let common = D3D12_RESOURCE_STATE_COMMON;
++            let copy = D3D12_RESOURCE_STATE_COPY_DEST;
++            let predicate = D3D12_RESOURCE_STATE_PREDICATION;
++            list.ResourceBarrier(&[transition(&self.buffer, common, copy)]);
++            list.WriteBufferImmediate(ops.len() as u32, ops.as_ptr(), None);
++            list.ResourceBarrier(&[transition(&self.buffer, copy, predicate)]);
++        }
++    }
++
++    pub(crate) fn record_dispatch(&self, list: &HostList, pair: &crate::pipeline::host::RayQueryPair) {
++        let commands = &list.list;
++        // SAFETY: the prelude initializes the two argument regions before
++        // this list. Both PSOs use the already bound shared root signature.
++        // The indirect signature sets the scene descriptor before dispatch.
++        unsafe {
++            commands.SetPipelineState(&pair.native);
++            commands.SetPredication(&self.buffer, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
++            commands.ExecuteIndirect(&pair.signature, 1, &self.buffer, 8, None, 0);
++            commands.SetPipelineState(&pair.original.pso);
++            commands.SetPredication(&self.buffer, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
++            let [x, y, z] = self.groups;
++            commands.Dispatch(x, y, z);
++            commands.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
++            commands.ResourceBarrier(&[transition(&self.buffer, D3D12_RESOURCE_STATE_PREDICATION,
++                D3D12_RESOURCE_STATE_COMMON)]);
++        }
++    }
++
++    pub(crate) fn register(self: Arc<Self>, list: &HostList) {
++        let gate = self.clone();
++        list.defer_host(move || {
++            let current = gate.still_current();
++            gate.selected.store(current, Release);
++            static LOGGED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
++            let total = LOGGED[usize::from(current)].fetch_add(1, Relaxed) + 1;
++            if total.is_power_of_two() {
++                tracing::info!(current, total, "single-scene hardware dispatch queue choice");
++            }
++        });
++        list.keep_bvh_draw_gate(self);
++    }
++}
++
++fn scene_descriptor(handle: u64) -> Option<u64> {
++    crate::descriptor::view(handle)
++        .and_then(|view| crate::descriptor::host::acceleration_structure_address(&view))
++}
++
++pub(crate) fn draw_gate_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_BVH_NATIVE_DRAW")
++        && enabled() && crate::host::supports_native_draw_gate())
++}
++
++pub(crate) fn capture_draw_scene(view: u64, groups: [u32; 3]) -> Option<Arc<DrawGate>> {
++    if groups.contains(&0) {
++        return None;
++    }
++    let guest = scene_descriptor(view)?;
++    let scene = {
++        let state = ledger();
++        let scene = state.scenes.ready(guest)?;
++        if !scene.single_complete || !state.bindings.still_current(&scene.models) {
++            return None;
++        }
++        scene.clone()
++    };
++    let buffer = host()?.uav_buffer(32)?;
++    Some(Arc::new(DrawGate { view, guest, scene, buffer, groups, selected: false.into() }))
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -937,7 +1047,8 @@ fn record_scene(
+                 .map(|(_, model)| model.clone()).collect::<Vec<_>>();
+             let state = ledger();
+             if state.bindings.still_current(&models)
+-                && pending.publish(NativeScene { tlas: tlas.clone(), models, mask, opaque_mask })
++                && pending.publish(NativeScene { tlas: tlas.clone(), models, mask, opaque_mask,
++                    single_complete: input.count == 1 && complete && mask == 255 })
+                 && let Some(current) = state.scenes.ready(guest)
+             {
+                 // SAFETY: the verified entry owns this D3D12 buffer and
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index e5a0944b..7eb8cff4 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -6,7 +6,7 @@
+ //! overlap them with per-submission fences once more than clears run.
+ 
+ use std::sync::atomic::{AtomicU32, Ordering};
+-use std::sync::{Mutex, OnceLock};
++use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::{Duration, Instant};
+ 
+ use anyhow::Context;
+@@ -20,6 +20,24 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
+ use windows::Win32::UI::WindowsAndMessaging::*;
+ use windows::core::{Interface, PCWSTR, w};
+ 
++/// The trial uses the synchronous direct queue, which records one prelude
++/// in front of each closed list and waits before that list can be replayed.
++pub(crate) fn supports_native_draw_gate() -> bool {
++    if late() || two_queues::on() {
++        return false;
++    }
++    static SUPPORTED: OnceLock<bool> = OnceLock::new();
++    *SUPPORTED.get_or_init(|| {
++        let Some(host) = host() else { return false };
++        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
++        // SAFETY: the versioned feature query writes exactly this structure.
++        unsafe {
++            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut options).cast(),
++                size_of_val(&options) as u32)
++        }.is_ok() && (options.WriteBufferImmediateSupportFlags.0 & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0) != 0
++    })
++}
++
+ /// Resource states without the console's own bits (compression hints from
+ /// bit 25 up), which the host rejects.
+ pub(crate) fn pc_state(state: u32) -> u32 {
+@@ -3819,6 +3837,7 @@ struct Deferred {
+     backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
+     bvh_status: Vec<(crate::texback::ReadBack, usize, usize, Box<dyn Fn(u32, u32, u64, &[u64], &[u64]) + Send + Sync>)>,
+     bvh_compacts: Vec<crate::dxr::native_scene::CompactCheck>,
++    bvh_draw_gates: Vec<Arc<crate::dxr::native_scene::DrawGate>>,
+     /// Title textures of the kinds copied back ([`crate::texback`]) that
+     /// the list's shaders write, copied when the list closes.
+     back_wanted: Vec<crate::texback::Target>,
+@@ -3877,6 +3896,7 @@ impl Deferred {
+         self.copies.clear();
+         self.uploads.clear();
+         self.prelude_uploads.clear();
++        self.bvh_draw_gates.clear();
+         self.upload_bytes = 0;
+         self.kept.clear();
+         self.bound.clear();
+@@ -10687,10 +10707,13 @@ impl HostList {
+         const COPY_DEST: u32 = 0x400;
+         const COPY_SOURCE: u32 = 0x800;
+         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+-        let detiles = self.deferred().detiles.clone();
++        let (detiles, bvh_gates) = {
++            let deferred = self.deferred();
++            (deferred.detiles.clone(), deferred.bvh_draw_gates.clone())
++        };
+         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+-        if twins.is_empty() && uploads.is_empty() && states.is_empty() && detiles.is_empty() {
++        if twins.is_empty() && uploads.is_empty() && states.is_empty() && detiles.is_empty() && bvh_gates.is_empty() {
+             return None;
+         }
+         // The copies (depth texture, twin, whether into the twin); the
+@@ -10787,7 +10810,9 @@ impl HostList {
+             (real != *first)
+                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+         }));
+-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
++        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty()
++            && aliasing.is_empty() && bvh_gates.is_empty()
++        {
+             return None;
+         }
+         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+@@ -10831,6 +10856,12 @@ impl HostList {
+                 for staging in &detiles {
+                     staging.record_detile(list, submission);
+                 }
++                if !bvh_gates.is_empty() {
++                    let list2: ID3D12GraphicsCommandList2 = list.cast()?;
++                    for gate in &bvh_gates {
++                        gate.record_prelude(&list2);
++                    }
++                }
+                 list.Close()
+             })
+         };
+@@ -11156,6 +11187,10 @@ impl HostList {
+         self.defer_bvh_requests(buffer, 0, 0, move |status, matched, bytes, _, _| completed(status, matched, bytes));
+     }
+ 
++    pub(crate) fn keep_bvh_draw_gate(&self, gate: Arc<crate::dxr::native_scene::DrawGate>) {
++        self.deferred().bvh_draw_gates.push(gate);
++    }
++
+     pub(crate) fn check_bvh_compact_at_close(&self, check: crate::dxr::native_scene::CompactCheck) {
+         self.deferred().bvh_compacts.push(check);
+     }
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 2286db94..2763dc3f 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -467,14 +467,21 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
+     None
+ }
+ 
++pub(crate) struct RayQueryPair {
++    pub(crate) original: HostPipeline,
++    pub(crate) native: ID3D12PipelineState,
++    pub(crate) signature: ID3D12CommandSignature,
++    pub(crate) scene_param: u32,
++}
++
+ impl HostPipeline {
+     /// Compile the native PSO next to the original. The next step is to
+     /// connect this candidate to queue-ordered scene validation.
+-    pub(super) fn prepare_ray_query(stock: &Shader) -> Option<&'static Self> {
++    pub(crate) fn prepare_ray_query(stock: &Arc<Shader>) -> Option<&'static RayQueryPair> {
+         if stock.stage != "compute" || stock.hash != "f22a76fcb967ee59" {
+             return None;
+         }
+-        static VARIANT: std::sync::OnceLock<Option<HostPipeline>> = std::sync::OnceLock::new();
++        static VARIANT: std::sync::OnceLock<Option<RayQueryPair>> = std::sync::OnceLock::new();
+         VARIANT.get_or_init(|| {
+             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                 let host = host()?;
+@@ -495,10 +502,66 @@ impl HostPipeline {
+                         return None;
+                     }
+                 };
+-                let hardware = Self::new(&[variant], None)?;
+-                let scene_views = &hardware.stages.first()?.translated().host.ray_queries.tlas_srvs;
+-                tracing::info!(views = scene_views.len(), "hardware ray query pipeline prepared");
+-                Some(hardware)
++                let mut original = Self::new(&[variant], None)?;
++                let stage = original.stages.first_mut()?;
++                let candidate = &stage.translated().host;
++                let stock_host = &stock.translated()?.host;
++                let views = &candidate.ray_queries.tlas_srvs;
++                let &[(slot, _, _)] = views.as_slice() else { return None };
++                // Both PSOs must use identical original root inputs and
++                // can differ only in unused constants and the native SRV.
++                if stock_host.root_cbvs != candidate.root_cbvs
++                    || stock_host.root_uavs != candidate.root_uavs
++                    || stock_host.static_samplers != candidate.static_samplers
++                    || stock_host.root_indexed_views != candidate.root_indexed_views
++                    || stock_host.user_data_dwords() != candidate.user_data_dwords()
++                    || !candidate.user_data.iter().all(|input| stock_host.user_data.contains(input))
++                    || !stock_host.root_srvs.iter().copied()
++                        .eq(candidate.root_srvs.iter().copied().filter(|&srv| srv != slot))
++                {
++                    tracing::info!("hardware ray query pipeline changed shared bindings");
++                    return None;
++                }
++                let view = stage.root_srvs.iter().position(|view| view.slot == slot)?;
++                let scene_param = stage.root_srvs.remove(view).param;
++                stage.shader = stock.clone();
++                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                    // SAFETY: the description borrows the root and shader.
++                    pRootSignature: unsafe { std::mem::transmute_copy(&original.root) },
++                    CS: D3D12_SHADER_BYTECODE {
++                        pShaderBytecode: stock_host.dxil.as_ptr().cast(),
++                        BytecodeLength: stock_host.dxil.len(),
++                    },
++                    ..Default::default()
++                };
++                // SAFETY: the shared layout declares all stock bindings.
++                let fallback = unsafe { host.device.CreateComputePipelineState(&desc) }
++                    .inspect_err(|error| tracing::info!(%error, "hardware ray query fallback PSO unavailable"))
++                    .ok()?;
++                let native = std::mem::replace(&mut original.pso, fallback);
++                original.name = format!("{} [shared RT layout]", stock.hash);
++                let args = [
++                    D3D12_INDIRECT_ARGUMENT_DESC {
++                        Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
++                        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
++                            ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: scene_param },
++                        },
++                    },
++                    D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
++                ];
++                let desc = D3D12_COMMAND_SIGNATURE_DESC {
++                    ByteStride: 24,
++                    NumArgumentDescs: args.len() as u32,
++                    pArgumentDescs: args.as_ptr(),
++                    NodeMask: 0,
++                };
++                let mut signature = None;
++                // SAFETY: the descriptors remain live during creation.
++                unsafe { host.device.CreateCommandSignature(&desc, &original.root, &mut signature) }
++                    .inspect_err(|error| tracing::info!(%error, "hardware ray query command signature unavailable"))
++                    .ok()?;
++                tracing::info!(views = 1, scene_param, "hardware ray query pipeline prepared");
++                Some(RayQueryPair { original, native, signature: signature?, scene_param })
+             }));
+             match result {
+                 Ok(pipeline) => pipeline,
+@@ -3115,12 +3178,11 @@ fn ray_query_candidate_and_stock_create_distinct_compute_pipelines() {
+     }
+     let shader = super::shader("compute", &container.expect("the hot shader in the private cache"));
+     let stock = HostPipeline::new(std::slice::from_ref(&shader), None).expect("the original compute PSO");
+-    let native = HostPipeline::prepare_ray_query(&shader).expect("the RTX compute PSO");
+-    assert_ne!(stock.pso, native.pso);
+-    assert!(stock.stages[0].translated().host.ray_queries.tlas_srvs.is_empty());
+-    let ray = &native.stages[0];
+-    let queries = &ray.translated().host.ray_queries;
+-    assert_eq!(queries.tlas_srvs, [(230, 1, 48)]);
+-    assert_eq!((queries.lifted(), queries.found()), (2, 5));
+-    assert_eq!(ray.root_srvs.iter().filter(|binding| (230..=241).contains(&binding.slot)).count(), 1);
++    let pair = HostPipeline::prepare_ray_query(&shader).expect("shared RTX and original compute PSOs");
++    assert_ne!(pair.original.pso, pair.native);
++    assert_eq!(pair.original.stages[0].shader.hash, shader.hash);
++    assert_eq!(stock.stages[0].translated().host, pair.original.stages[0].translated().host);
++    assert!(!pair.original.stages[0].root_srvs.iter().any(|binding| binding.param == pair.scene_param));
++    assert_eq!(pair.original.stages[0].root_srvs.len(), stock.stages[0].root_srvs.len());
++    assert!(!windows::core::Interface::as_raw(&pair.signature).is_null());
+ }

@@ -54,7 +54,26 @@ struct Entry<Resource> {
     confirmed_bytes: Option<u64>,
     copy_bound: Option<u64>,
     native: Arc<OnceLock<Resource>>,
-    compact: Option<Arc<()>>,
+    compact: Option<CompactExtent>,
+}
+
+struct CompactExtent {
+    token: Arc<()>,
+    narrowed: bool,
+}
+
+impl<Resource> Entry<Resource> {
+    fn available(&self) -> bool {
+        !self.compact.as_ref().is_some_and(|extent| extent.narrowed)
+    }
+
+    fn can_narrow(&self, guest: u64, overwritten_at: u64) -> bool {
+        self.compact.is_some() && overwritten_at - guest >= 128
+    }
+
+    fn pending_extent(&self, pending: &CompactPending) -> Option<&CompactExtent> {
+        self.compact.as_ref().filter(|extent| pending.0.ptr_eq(&Arc::downgrade(&extent.token)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -139,7 +158,7 @@ impl<Resource: Clone> Bindings<Resource> {
     /// but has its own size, so its destination is provisional until checked.
     /// A pending source is shared as the generation at this submission.
     pub(super) fn copy_structure(&mut self, destination: u64, source: u64, compact: bool, capacity: usize) -> bool {
-        let producer = self.entries.get(&source).map(|entry| {
+        let producer = self.entries.get(&source).filter(|entry| entry.available()).map(|entry| {
             (Arc::clone(&entry.native), entry.confirmed_bytes.filter(|_| !compact))
         });
         let bytes = producer.as_ref().and_then(|(_, bytes)| *bytes).unwrap_or(Extent::AddressOnly.bytes());
@@ -170,17 +189,19 @@ impl<Resource: Clone> Bindings<Resource> {
         let pending = CompactPending(Arc::downgrade(&token));
         let alias = self.entries.get_mut(&destination)?;
         alias.end = end;
-        alias.compact = Some(token);
+        alias.compact = Some(CompactExtent { token, narrowed: false });
         Some(pending)
     }
 
-    /// A later write invalidates the reservation across its full bound.
-    /// An older copy sharing the same native resource cannot finish it.
+    /// Validate the copied size against the untouched range. A proof from
+    /// an earlier copy cannot promote a newer reservation at this address.
     pub(super) fn confirm_compact_extent(&mut self, destination: u64, pending: &CompactPending, bytes: u64) -> bool {
         let Some(entry) = self.entries.get_mut(&destination) else { return false };
-        if bytes < 128 || !bytes.is_multiple_of(64) || bytes > entry.end - destination
-            || !entry.compact.as_ref().is_some_and(|token| pending.0.ptr_eq(&Arc::downgrade(token)))
-        {
+        let Some(extent) = entry.pending_extent(pending) else { return false };
+        if bytes < 128 || !bytes.is_multiple_of(64) || bytes > entry.end - destination {
+            if extent.narrowed {
+                self.entries.remove(&destination);
+            }
             return false;
         }
         entry.end = destination + bytes;
@@ -189,16 +210,29 @@ impl<Resource: Clone> Bindings<Resource> {
         true
     }
 
+    pub(super) fn compact_extent_narrowed(&self, destination: u64, pending: &CompactPending) -> bool {
+        self.entries.get(&destination).and_then(|entry| entry.pending_extent(pending))
+            .is_some_and(|extent| extent.narrowed)
+    }
+
     pub(super) fn forget_range(&mut self, start: u64, bytes: u64) {
         if bytes == 0 {
             return;
         }
         // Allocations are disjoint. At most one of the earlier entries
         // intersects the write, even if the write begins inside it.
-        if let Some((&guest, entry)) = self.entries.range(..start).next_back()
+        if let Some((&guest, entry)) = self.entries.range_mut(..start).next_back()
             && entry.end > start
         {
-            self.entries.remove(&guest);
+            if entry.can_narrow(guest, start) {
+                // The write may only overlap our conservative bound.
+                // Hide the alias until its own header proves it fits the
+                // untouched prefix. A write at the base still removes it.
+                entry.end = start;
+                entry.compact.as_mut().expect("compact reservation").narrowed = true;
+            } else {
+                self.entries.remove(&guest);
+            }
         }
         let end = start.saturating_add(bytes);
         let overwritten: Vec<_> = self.entries.range(start..end).map(|(&guest, _)| guest).collect();
@@ -219,6 +253,7 @@ impl<Resource: Clone> Bindings<Resource> {
 
     pub(super) fn snapshot_with_proof(&self) -> Vec<(u64, Resource, bool)> {
         self.entries.iter()
+            .filter(|(_, entry)| entry.available())
             .filter_map(|(&guest, entry)| Some((guest, entry.native.get()?.clone(), entry.confirmed_bytes.is_some())))
             .collect()
     }
@@ -229,7 +264,7 @@ impl<Resource: Clone> Bindings<Resource> {
     {
         snapshot.iter().all(|(guest, native, exact)| {
             self.entries.get(guest).is_some_and(|entry| {
-                entry.native.get() == Some(native) && (!exact || entry.confirmed_bytes.is_some())
+                entry.available() && entry.native.get() == Some(native) && (!exact || entry.confirmed_bytes.is_some())
             })
         })
     }
@@ -240,6 +275,10 @@ impl<Resource: Clone> Bindings<Resource> {
 
     pub(super) fn contains(&self, address: u64) -> bool {
         self.entries.contains_key(&address)
+    }
+
+    pub(super) fn ready(&self, address: u64) -> Option<&Resource> {
+        self.entries.get(&address).filter(|entry| entry.available())?.native.get()
     }
 
     pub(super) fn span(&self, address: u64) -> Option<u64> {
@@ -257,7 +296,7 @@ impl<Resource: Clone> Bindings<Resource> {
         let mut counts = MissingBindings::default();
         for at in addresses {
             if let Some(entry) = self.entries.get(&at) {
-                if entry.native.get().is_some() {
+                if entry.available() && entry.native.get().is_some() {
                     counts.ready += 1;
                 } else {
                     counts.pending += 1;
@@ -306,13 +345,34 @@ mod tests {
         let first = table.prepare_compact_extent(copy, source).unwrap();
         assert!(!table.confirm_compact_extent(copy, &first, 1088));
         table.forget_range(copy + 640, 64);
-        assert!(!table.confirm_compact_extent(copy, &first, 512));
+        assert!(!table.confirm_compact_extent(copy, &first, 704));
+        assert!(!table.contains(copy));
         assert!(table.copy_structure(copy, source, true, 8));
         let latest = table.prepare_compact_extent(copy, source).unwrap();
         assert!(!table.confirm_compact_extent(copy, &first, 512));
         assert!(table.confirm_compact_extent(copy, &latest, 512));
         assert_eq!(table.span(copy), Some(512));
         assert_eq!(table.exact_len(), 2);
+    }
+
+    #[test]
+    fn compact_alias_needs_its_own_proof_after_the_reserved_tail_is_reused() {
+        let source = 0x1_0000_1000;
+        let copy = source + 4096;
+        let mut table = Bindings::new();
+        assert!(table.reserve(source, Extent::Confirmed(1024)).unwrap().publish(1));
+        assert!(table.copy_structure(copy, source, true, 8));
+        let pending = table.prepare_compact_extent(copy, source).unwrap();
+        assert!(table.reserve(copy + 768, Extent::Confirmed(256)).unwrap().publish(2));
+        table.forget_range(copy + 640, 64);
+
+        assert!(table.ready(copy).is_none());
+        assert!(!table.snapshot_with_proof().iter().any(|entry| entry.0 == copy));
+        assert!(!table.copy_structure(copy + 2048, copy, false, 8));
+        assert!(table.confirm_compact_extent(copy, &pending, 512));
+        assert_eq!(table.ready(copy), Some(&1));
+        assert_eq!(table.ready(copy + 768), Some(&2));
+        assert_eq!(table.span(copy), Some(512));
     }
 
     #[test]

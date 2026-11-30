@@ -319,15 +319,18 @@ pub(crate) fn flush_compact_checks(list: &HostList, checks: Vec<CompactCheck>) {
             let phase = std::mem::replace(&mut *check.flight.lock().unwrap_or_else(|e| e.into_inner()), Flight::Used);
             let had_ticket = matches!(&phase, Flight::Sent(Some(_)));
             let mut confirmed = false;
-            if kind == 3 && let Flight::Sent(Some(ticket)) = phase {
+            let mut narrowed = false;
+            if let Flight::Sent(Some(ticket)) = phase {
                 let mut state = ledger();
-                confirmed = state.bindings.confirm_compact_extent(check.destination, &ticket, u64::from(bytes));
+                let checked_bytes = if kind == 3 { u64::from(bytes) } else { 0 };
+                narrowed = state.bindings.compact_extent_narrowed(check.destination, &ticket);
+                confirmed = state.bindings.confirm_compact_extent(check.destination, &ticket, checked_bytes);
                 if confirmed {
                     state.generation = state.generation.wrapping_add(1);
                 }
             }
             tracing::info!(kind, bytes, reason = details as u32, updateable = (details >> 32) != 0,
-                had_ticket, confirmed, "bvh compact destination read after copy");
+                had_ticket, narrowed, confirmed, "bvh compact destination read after copy");
         }
     });
 }

@@ -36,3 +36,14 @@ During this run, submission-thread timing had a 60.0 ms median over 14 samples. 
 ### Hardware RT experiment
 
 A current private scene linked 4,456 of 4,870 instance references, including 1,050 provisional aliases. The source branch tracks backing-allocation retirement and checks extent observations. The renderer still uses its original path. [Scene work](https://github.com/akimfomin/VIctory-NVIDIA-Lab/pull/7) · [Generated material test](https://github.com/akimfomin/VIctory-NVIDIA-Lab/pull/15)
+
+### Submission settings from NVIDIA #3809
+
+The same `e660311e` binary, checkpoint and prepared shader snapshot were used for both conditions. The candidate adds `VICTORY_SUBMIT_SPLIT=1`, `VICTORY_LAZY_COMPARE_MB=64`, `VICTORY_LAZY_NARROW=1` and `VICTORY_TABLE_SAME=1`. Both runs used the scripted 15-second house walk, native 2560×1440, Series X, original RT on, DLSS off and FG off. [Upstream discussion and independent result](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/3809#issuecomment-7272592769)
+
+| Settings | Rendered frames | Average FPS | Median FPS | 1% low FPS | p95 | p99 | Frames over 100 ms | Median draws per frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 165 | 11.05 | 11.61 | 3.68 | 161.00 ms | 253.46 ms | 58 | 8,178 |
+| NVIDIA #3809 | 183 | 12.27 | 13.42 | 3.77 | 137.09 ms | 261.07 ms | 48 | 8,558 |
+
+One accepted run per condition. The higher median and lower p95 are preliminary. The slowest 1% still includes large spikes. Keep the settings opt-in while testing a longer moving route and output parity. The 30 FPS objective remains open.

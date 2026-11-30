@@ -220,7 +220,57 @@ fn finish(list: &ID3D12GraphicsCommandList4, queue: &ID3D12CommandQueue, fence: 
     Ok(())
 }
 
-fn run(root_path: &Path, shader_path: &Path) -> Result<()> {
+struct Refit {
+    original: ID3D12Resource,
+    updated: ID3D12Resource,
+    _scratch: ID3D12Resource,
+}
+
+fn refit_triangle(device: &ID3D12Device5, list: &ID3D12GraphicsCommandList4,
+                  triangles: [D3D12_RAYTRACING_GEOMETRY_DESC; 2]) -> Result<Refit> {
+    let mut layout = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &triangles[0] },
+    };
+    let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: the initialized descriptor array outlives the size query.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&layout, &mut sizes) };
+    if sizes.ResultDataMaxSizeInBytes == 0 || sizes.ScratchDataSizeInBytes == 0 || sizes.UpdateScratchDataSizeInBytes == 0 {
+        return Err("Driver did not provide both BLAS build and update sizes".into());
+    }
+    let rtas = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    let original = buffer(device, sizes.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, rtas)?;
+    let updated = buffer(device, sizes.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, rtas)?;
+    let scratch = buffer(device, sizes.ScratchDataSizeInBytes.max(sizes.UpdateScratchDataSizeInBytes),
+                         D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+    let mut build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+        DestAccelerationStructureData: address(&original),
+        ScratchAccelerationStructureData: address(&scratch),
+        Inputs: layout,
+        ..Default::default()
+    };
+    // SAFETY: the two descriptions use the same non-indexed triangle
+    // topology and flags. Their upload buffers remain alive until the
+    // fence. The UAV barrier orders both the source BLAS and reused
+    // scratch before the out-of-place update.
+    unsafe {
+        list.BuildRaytracingAccelerationStructure(&build, None);
+        uav_barrier(list);
+        layout.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        layout.Anonymous.pGeometryDescs = &triangles[1];
+        build.Inputs = layout;
+        build.SourceAccelerationStructureData = address(&original);
+        build.DestAccelerationStructureData = address(&updated);
+        list.BuildRaytracingAccelerationStructure(&build, None);
+        uav_barrier(list);
+    }
+    Ok(Refit { original, updated, _scratch: scratch })
+}
+
+fn run(root_path: &Path, shader_path: &Path, refit: bool) -> Result<()> {
     let root_blob = std::fs::read(root_path)?;
     let shader = std::fs::read(shader_path)?;
     let inputs = probes();
@@ -260,56 +310,72 @@ fn run(root_path: &Path, shader_path: &Path) -> Result<()> {
     assert_ne!(address(&bottom.scratch), 0);
     uav_barrier(&list);
 
-    let descs = |near_x| {
-        let mut near = instance(&bottom.structure, 11, 1, near_x, 2.0);
+    let shifted = VERTICES.map(|[x, y, z]| [x + 2.0, y, z]);
+    let moved_vertices = if refit { Some(upload(&device, &shifted)?) } else { None };
+    let refit = moved_vertices.as_ref().map(|moved_vertices| {
+        let shifted = native_blas::triangles(
+            address(moved_vertices), VERTICES.len() as u32, None, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        ).ok_or("Invalid updated triangle buffer")?;
+        refit_triangle(&device, &list, [geometry, shifted])
+    }).transpose()?;
+    let descs = |near_blas, near_x| {
+        let mut near = instance(near_blas, 11, 1, near_x, 2.0);
         near._bitfield2 = (D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE.0 as u32) << 24;
         [near, instance(&bottom.structure, 22, 2, 0.0, 4.0)]
     };
-    let initial = upload(&device, &descs(0.0))?;
-    let moved = upload(&device, &descs(2.0))?;
+    let initial_blas = refit.as_ref().map_or(&bottom.structure, |pair| &pair.original);
+    let initial = upload(&device, &descs(initial_blas, 0.0))?;
+    let moved = upload(&device, &match &refit {
+        Some(pair) => descs(&pair.updated, 0.0),
+        None => descs(&bottom.structure, 2.0),
+    })?;
+    let expected_offsets: &[f32] = if refit.is_some() { &[0.0, 2.0, 0.0] } else { &[0.0, 2.0] };
+    let passes = expected_offsets.len();
+    let answer_bytes = passes as u64 * output_bytes;
     // SAFETY: initial is an aligned upload of two complete descriptors.
     // Their BLAS is ordered by the preceding UAV barrier and retained.
     let tlas = unsafe { native_tlas::TopLevel::record(&device, &list, address(&initial), 2, 0)? };
     let result = buffer(&device, output_bytes, D3D12_HEAP_TYPE_DEFAULT, uav)?;
-    let total_bytes = 2 * output_bytes + 8;
+    let total_bytes = answer_bytes + 8;
     let readback = buffer(&device, total_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
     let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
     // SAFETY: root views name live resources in the states required by
     // the shader. Each dispatch initializes one answer per input. Copies
-    // fit in the two answer slices and the trailing eight-byte slot.
+    // fit in each answer slice and the trailing eight-byte slot.
     unsafe {
         list.SetPipelineState(&pipeline);
         list.SetComputeRootSignature(&root);
         list.SetComputeRootShaderResourceView(0, address(&tlas.structure));
         list.SetComputeRootShaderResourceView(1, address(&probes));
         list.SetComputeRootUnorderedAccessView(2, address(&result));
-        for pass in 0..2 {
+        for pass in 0..passes {
             if pass > 0 {
-                assert!(tlas.update(&list, address(&moved), 1).is_err());
-                tlas.update(&list, address(&moved), 2)?;
+                let instances = if pass == 1 { &moved } else { &initial };
+                assert!(tlas.update(&list, address(instances), 1).is_err());
+                tlas.update(&list, address(instances), 2)?;
             }
             uav_barrier(&list);
             list.Dispatch(inputs.len() as u32, 1, 1);
             transition(&list, &result, uav, copy_source);
-            list.CopyBufferRegion(&readback, pass * output_bytes, &result, 0, output_bytes);
-            if pass == 0 {
+            list.CopyBufferRegion(&readback, pass as u64 * output_bytes, &result, 0, output_bytes);
+            if pass + 1 < passes {
                 transition(&list, &result, copy_source, uav);
                 uav_barrier(&list);
             }
         }
         transition(&list, &postbuild, uav, copy_source);
-        list.CopyBufferRegion(&readback, 2 * output_bytes, &postbuild, 0, 8);
+        list.CopyBufferRegion(&readback, answer_bytes, &postbuild, 0, 8);
         finish(&list, &queue, &fence)?;
     }
     let mut mapped: *mut c_void = null_mut();
     let range = D3D12_RANGE { Begin: 0, End: total_bytes as usize };
-    // SAFETY: finish observed the fence for both dispatches and all
+    // SAFETY: finish observed the fence for all dispatches and
     // copies. The mapping starts at the aligned buffer base, covers
-    // both answer arrays and the final u64, and stays valid until Unmap.
+    // every answer array and the final u64, and stays valid until Unmap.
     let (answers, built) = unsafe {
         readback.Map(0, Some(&range), Some(&mut mapped))?;
-        let answers = std::slice::from_raw_parts(mapped.cast::<Answer>(), 2 * inputs.len()).to_vec();
-        let built = mapped.cast::<u8>().add((2 * output_bytes) as usize).cast::<u64>().read_unaligned();
+        let answers = std::slice::from_raw_parts(mapped.cast::<Answer>(), passes * inputs.len()).to_vec();
+        let built = mapped.cast::<u8>().add(answer_bytes as usize).cast::<u64>().read_unaligned();
         readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
         (answers, built)
     };
@@ -317,7 +383,7 @@ fn run(root_path: &Path, shader_path: &Path) -> Result<()> {
     let capacity = unsafe { bottom.structure.GetDesc().Width };
     assert!(built > 0 && built <= capacity);
     let mut failures = 0;
-    for (pass, near_x) in [0.0, 2.0].into_iter().enumerate() {
+    for (pass, &near_x) in expected_offsets.iter().enumerate() {
         for (i, input) in inputs.iter().enumerate() {
             let observed = answers[pass * inputs.len() + i];
             let expected = software(*input, near_x);
@@ -337,14 +403,21 @@ fn run(root_path: &Path, shader_path: &Path) -> Result<()> {
     assert_eq!(answers[10][1], 11, "accepted near material must be the nearest hit");
     assert_eq!(answers[11][0], 0, "a transparent hit without a rear candidate must miss");
     assert_eq!(answers[inputs.len() + 12][1], 11, "the moved non-opaque instance must accept the same material");
-    println!("{} exact GPU results; {} rays changed after the in-place TLAS update", answers.len(), changed);
+    if refit.is_some() {
+        assert_eq!(&answers[..inputs.len()], &answers[2 * inputs.len()..]);
+        println!("{} exact GPU results; {} rays changed after BLAS refit; the original BLAS still agrees", answers.len(), changed);
+    } else {
+        println!("{} exact GPU results; {} rays changed after the in-place TLAS update", answers.len(), changed);
+    }
     Ok(())
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.len() != 3 {
-        return Err("usage: bvh64-native-check ROOT_SIGNATURE SHADER".into());
+    let refit = args.get(3).is_some_and(|arg| arg == "refit");
+    let expected_args = if refit { 4 } else { 3 };
+    if args.len() != expected_args {
+        return Err("usage: bvh64-native-check ROOT_SIGNATURE SHADER [refit]".into());
     }
-    run(Path::new(&args[1]), Path::new(&args[2]))
+    run(Path::new(&args[1]), Path::new(&args[2]), refit)
 }

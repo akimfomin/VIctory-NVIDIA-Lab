@@ -1,6 +1,7 @@
 param(
     [string]$Dxc = 'dxc.exe',
-    [string]$Dxv = 'dxv.exe'
+    [string]$Dxv = 'dxv.exe',
+    [switch]$Refit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,13 +28,19 @@ if ($LASTEXITCODE) { throw 'Root signature extraction failed' }
 cargo build --locked --release --manifest-path (Join-Path $root 'Cargo.toml') --target-dir $target
 if ($LASTEXITCODE) { throw 'Material test build failed' }
 $probe = Join-Path $target 'release/bvh64-native-check.exe'
-& $probe $signature (Join-Path $shaderDirectory 'material.dxil')
+$scenario = @()
+$expectedMismatches = 2
+if ($Refit) {
+    $scenario = @('refit')
+    $expectedMismatches = 3
+}
+& $probe $signature (Join-Path $shaderDirectory 'material.dxil') @scenario
 if ($LASTEXITCODE) { throw 'Material parity failed' }
 
-$negative = & $probe $signature (Join-Path $shaderDirectory 'material-negative.dxil') 2>&1
-if ($LASTEXITCODE -eq 0 -or ($negative -join [Environment]::NewLine) -notmatch '2 GPU results differed') {
+$negative = & $probe $signature (Join-Path $shaderDirectory 'material-negative.dxil') @scenario 2>&1
+if ($LASTEXITCODE -eq 0 -or ($negative -join [Environment]::NewLine) -notmatch "\b$expectedMismatches GPU results differed\b") {
     $negative
-    throw 'The negative control did not report the two material mismatches'
+    throw "The negative control did not report $expectedMismatches material mismatches"
 }
-Write-Output 'Negative control detected two missing material acceptances.'
+Write-Output "Negative control detected $expectedMismatches missing material acceptances."
 exit 0

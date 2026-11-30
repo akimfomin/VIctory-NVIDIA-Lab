@@ -59,19 +59,29 @@ if ($Fallback) {
     $native = Join-Path $shaderDirectory 'material.dxil'
     $reference = Join-Path $shaderDirectory 'fallback.dxil'
     $previousFallback = $env:VICTORY_RT_CHECK_FALLBACK_SHADER
+    $previousSwap = $env:VICTORY_RT_CHECK_SWAP_TLAS
     try {
         $env:VICTORY_RT_CHECK_FALLBACK_SHADER = $reference
+        $env:VICTORY_RT_CHECK_SWAP_TLAS = '0'
         & $probe $signature $native 'queue-indirect'
         if ($LASTEXITCODE) { throw 'Exact GPU path selection failed' }
         $wrong = & $probe $signature $native 'queue-indirect-stale' 2>&1
-        if ($LASTEXITCODE -eq 0 -or ($wrong -join [Environment]::NewLine) -notmatch '\b2 GPU results differed in queue order\b') {
+        if ($LASTEXITCODE -eq 0 -or ($wrong -join [Environment]::NewLine) -notmatch '\b6 GPU results differed in queue order\b') {
             $wrong
-            throw 'Wrongly accepting the old scene did not change the expected two hits'
+            throw 'Wrongly accepting the old scene did not change the expected six hits'
         }
+        $env:VICTORY_RT_CHECK_SWAP_TLAS = '1'
+        $wrong = & $probe $signature $native 'queue-indirect' 2>&1
+        if ($LASTEXITCODE -eq 0 -or ($wrong -join [Environment]::NewLine) -notmatch '\b28 GPU results differed in queue order\b') {
+            $wrong
+            throw 'Swapping two distinct scene bindings did not change the expected results'
+        }
+        $wrong
     } finally {
         $env:VICTORY_RT_CHECK_FALLBACK_SHADER = $previousFallback
+        $env:VICTORY_RT_CHECK_SWAP_TLAS = $previousSwap
     }
-    Write-Output 'Negative control detected two changed hits when the old scene was allowed.'
+    Write-Output 'Negative controls detected a stale generation and swapped scene bindings.'
     exit 0
 }
 $scenario = @()

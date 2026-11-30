@@ -19,7 +19,7 @@ struct Answer {
 };
 
 #if defined(PROBE_SELECTION) || defined(PROBE_FALLBACK)
-#define PROBE_ROOT "SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define PROBE_ROOT "SRV(t0), SRV(t1), SRV(t2), SRV(t3), UAV(u0), UAV(u1)"
 RWStructuredBuffer<uint> visits : register(u1);
 #else
 #define PROBE_ROOT "SRV(t0), SRV(t1), UAV(u0)"
@@ -40,12 +40,22 @@ void main(uint3 thread : SV_DispatchThreadID)
 #else
 RaytracingAccelerationStructure scene : register(t0);
 StructuredBuffer<Probe> probes : register(t1);
+#ifdef PROBE_SELECTION
+RaytracingAccelerationStructure second : register(t2);
+RaytracingAccelerationStructure third : register(t3);
+#endif
 
 [RootSignature(PROBE_ROOT)]
 [numthreads(1, 1, 1)]
 void main(uint3 thread : SV_DispatchThreadID)
 {
+#ifdef PROBE_SELECTION
+    const uint rays_per_scene = 15;
+    uint source = thread.x / rays_per_scene;
+    Probe input = probes[thread.x % rays_per_scene];
+#else
     Probe input = probes[thread.x];
+#endif
     RayDesc ray;
     ray.Origin = input.origin;
     ray.TMin = input.tmin;
@@ -53,7 +63,16 @@ void main(uint3 thread : SV_DispatchThreadID)
     ray.TMax = input.extent;
 
     RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(scene, input.flags, input.mask, ray);
+#ifdef PROBE_SELECTION
+    if (source == 2) {
+        query.TraceRayInline(third, input.flags, input.mask, ray);
+    } else if (source == 1) {
+        query.TraceRayInline(second, input.flags, input.mask, ray);
+    } else
+#endif
+    {
+        query.TraceRayInline(scene, input.flags, input.mask, ray);
+    }
     while (query.Proceed()) {
         if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
             query.CandidateInstanceID() == 11 &&

@@ -1,0 +1,951 @@
+{
+  "stacks": {
+    "hardware-rt": {
+      "base": "98b744efdb4425294d314e76fd1ea02811cd685b",
+      "target": "b61e1c3d50a89094e6f38f3ab64decb3a85e6496",
+      "tree": "3453f6e6784987c3cd9fcc601dfa19afce0e73a6",
+      "commits": [
+        "13d9a441f776e4c93c84fa179f50bd87d53b054e",
+        "79ccfa92c66a81127833041de9b714e33ea78f0d",
+        "3c4d1dbe1a03dc1213ffdccb91f2b4e5190f14f8",
+        "d5a01fe6ae02e482a4fa1cb085e3f92114247d0e",
+        "134e4f1ce1a1fc966d1b3f3b0a2dcfa920d8b910",
+        "023289b2d90014ebe1eeabe23500d7268d03e86f",
+        "f87b4e7681af66a28cf89d5604d71425526ab7e3",
+        "68ccdde7aceb9871e32d364c7eb72439b5ab6c3f",
+        "89dcff470b65a5a4eaf07e7d4a42ae2040590190",
+        "926d00b374f319a9d0c05e1ae147ea5146bfd7bc",
+        "656128ad80f48420f0e5a99efb33cebbdd4a28f3",
+        "a64ad9a01dcce9b0fb6f151d4815acd833467cc4",
+        "887c8822f7ab96b0360996fb6a22a06e5cc3bf95",
+        "3f19944898ad75e293271a09602519e35cf2fcf2",
+        "16ca147e3c7a8fbf159696b2b9ee548361361629",
+        "349d77b90ca95cacccb971a9e7ca1fb67c3db88a",
+        "4698d0b07f8e8e2d8e41c52fdfd7b207d40ae621",
+        "c592eed44c23b6cc8198977d7e1f15cd541627a9",
+        "f5fd390cd01340bb1c06ef6e3f928a1b7b7d6022",
+        "36c22ca35a24da5d3e09dc4a5412892baa10eb4b",
+        "d9386fa55584988f2b4cf6a157a8646783289f59",
+        "11ec3434eac03c25a638ae805b59db9ca616da7f",
+        "f8bd785f9f536172556586c0d88c7b0eb4201dfb",
+        "6f5c547a58a6fe162c3e67323b960ab8830379d4",
+        "15c1ecc6c270e5e8cabd844ffe8691581eb36dc6",
+        "a561215b7900d80a4f1b2356cd957008879fbb23",
+        "d8ecdd202eb7bfe7bd6d4bf3198d2cb3b9c07b67",
+        "15d6d9c8b0488dc88337f5e192e4db6a8b606051",
+        "f78215ab2fca64fe5d4e4b46efb74939f66d37f1",
+        "1047edda1ad9690f4cbc37c2bd3f56ec48a29772",
+        "264ffd9a4512bff3cca48774dc87121330690b99",
+        "7d528d6402e033e783ee79a473bfdddb8b95cfa2",
+        "8fdf591aa45054f168aa8bd8237c7bf64b8d284a",
+        "1f317e1269ff592a8443de38830aac0cd1888677",
+        "603405733f964aa00c3bed205b9dbad079f66768",
+        "d50641bcfbf853fc2ff9e2096ff617ac9e86df39",
+        "2eed99028e8c1455af872cc58f2ce479c6cd4eed",
+        "2e6ad933f1b4cd17d5b98338e249f5eadcf85f34",
+        "f5bd457721ac1a28cc7eaa117407515eaea6d607",
+        "12e1a20124f551ee2e540ceff6710b3c5f5283f8",
+        "9992fc1fec2bf36424bccfba25ba6d4599a3d70a",
+        "63cbea1a92c9d8799e4e162cc64a275a31902b26",
+        "2258272323954f9b6598bbc646ad4218eb516993",
+        "bff0efd28d55b3ec53d1b837be33d406b07495c4",
+        "584285426915b028035db3bff550f0d922703c0d",
+        "8d4f535af82b54d7325af5ab376c04b92c7dabcb",
+        "574a4eecab284cc3a0c1ae72bc56a86fc15b85ed",
+        "80236915a5d1cd36b4199714b4088291e02460bb",
+        "8e16bca88e1fdb4c3cd7a09e020f3ed2c4401237",
+        "d71e167c14fafea2f9d4103d28ed70055bba1cb4",
+        "47561ec5c0a90b0f9bb95e49f2297003b74cf126",
+        "b61e1c3d50a89094e6f38f3ab64decb3a85e6496"
+      ],
+      "files": [
+        "handoff/patches/hardware-rt/001.mbox",
+        "handoff/patches/hardware-rt/002.mbox",
+        "handoff/patches/hardware-rt/003.mbox",
+        "handoff/patches/hardware-rt/004.mbox",
+        "handoff/patches/hardware-rt/005.mbox",
+        "handoff/patches/hardware-rt/006.mbox",
+        "handoff/patches/hardware-rt/007.mbox",
+        "handoff/patches/hardware-rt/008.mbox",
+        "handoff/patches/hardware-rt/009.mbox",
+        "handoff/patches/hardware-rt/010.mbox",
+        "handoff/patches/hardware-rt/011.mbox",
+        "handoff/patches/hardware-rt/012.mbox",
+        "handoff/patches/hardware-rt/013.mbox",
+        "handoff/patches/hardware-rt/014.mbox",
+        "handoff/patches/hardware-rt/015.mbox",
+        "handoff/patches/hardware-rt/016.mbox",
+        "handoff/patches/hardware-rt/017.mbox",
+        "handoff/patches/hardware-rt/018.mbox"
+      ]
+    },
+    "moving-performance": {
+      "base": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "target": "5d9476af60afb2b835d95b6413439d27ab87275a",
+      "tree": "f3a72e9ad13128afe8bc0e50b03b1865ee97ecd4",
+      "commits": [
+        "5d9476af60afb2b835d95b6413439d27ab87275a"
+      ],
+      "files": [
+        "handoff/patches/moving-performance/001.mbox"
+      ]
+    },
+    "combined-rejected": {
+      "base": "bff0efd28d55b3ec53d1b837be33d406b07495c4",
+      "target": "b8f1235788532b9956c95be1711531351bbc3338",
+      "tree": "0b092151c5631fca7b276de695a800b4d9f4d525",
+      "commits": [
+        "b8f1235788532b9956c95be1711531351bbc3338"
+      ],
+      "files": [
+        "handoff/patches/combined-rejected/001.mbox"
+      ]
+    }
+  },
+  "archive": [
+    {
+      "commit": "b8d9f69aa7e03318c9c0dc814fe429d79b37557e",
+      "parent": "829188e969ffd2907e5867c5d9aca29bd91cb1b6",
+      "subject": "Apply upstream #1561 to the pinned control for isolated comparison"
+    },
+    {
+      "commit": "474fe7a03f3f9484b15455d9a1d902a90e4e3340",
+      "parent": "829188e969ffd2907e5867c5d9aca29bd91cb1b6",
+      "subject": "Apply PortBridge diagnostics compile fixes to a separate baseline"
+    },
+    {
+      "commit": "03207a3de9a39a32f8762e9f1dfbc651c3fc61dd",
+      "parent": "829188e969ffd2907e5867c5d9aca29bd91cb1b6",
+      "subject": "Load the BCPack table from an external local input in the runtime build"
+    },
+    {
+      "commit": "230d8c0be82fbe80b4f686f908b618f0be3f41f6",
+      "parent": "829188e969ffd2907e5867c5d9aca29bd91cb1b6",
+      "subject": "shader: try exact Wave32 lowerings before folding and cap eager fold at 255 host VGPRs"
+    },
+    {
+      "commit": "d0856370ae021b35069e2899583a970d9bf9f941",
+      "parent": "230d8c0be82fbe80b4f686f908b618f0be3f41f6",
+      "subject": "Keep folded EXEC branches converged across scalar mask restores"
+    },
+    {
+      "commit": "7aa52c4d541789b464a7c2d02cb332997b173c77",
+      "parent": "d0856370ae021b35069e2899583a970d9bf9f941",
+      "subject": "End pipeline waits when a compile is deferred"
+    },
+    {
+      "commit": "93859819c4bf4f25360df3d853829da8c300ef97",
+      "parent": "d7ffe3c15fb994d36fcea19d490fbb57a760ef42",
+      "subject": "shader: fold shift-mask, masked bitwise, associative mul, and complement ops in DXIL opt"
+    },
+    {
+      "commit": "d0e04cd33e0088484422eab56b3709d876fe4ef1",
+      "parent": "93859819c4bf4f25360df3d853829da8c300ef97",
+      "subject": "gpu: scope indirect clamp UAV barriers to source, count, and budget buffers"
+    },
+    {
+      "commit": "7ab6a26bfcc3c10f188d699b736e641720b32439",
+      "parent": "873bf8d9046919c234a1da04896cab9bfa46fef8",
+      "subject": "Apply PortBridge diagnostics compile fixes to a separate baseline"
+    },
+    {
+      "commit": "df2b706247947e3461dfb0179653e746c2b83560",
+      "parent": "873bf8d9046919c234a1da04896cab9bfa46fef8",
+      "subject": "perf(shadow): avoid redundant locks, wide_each allocs, and per-page dirty/counter churn in refresh hot path"
+    },
+    {
+      "commit": "0a2972e1d0fd357552ef31051c2e5fb306958835",
+      "parent": "df2b706247947e3461dfb0179653e746c2b83560",
+      "subject": "perf(watch): single-pass ask_once with hoisted OWNED/tell_watch and KEPT fast-path skips"
+    },
+    {
+      "commit": "07484e3b9f82ca1fe889128e7d99dc56cc7e5e23",
+      "parent": "873bf8d9046919c234a1da04896cab9bfa46fef8",
+      "subject": "gpu: a pipeline refused for want of memory is asked for again, not refused for the run"
+    },
+    {
+      "commit": "ae62660bca654ad0651bbfa70d13511b6570f6ab",
+      "parent": "07484e3b9f82ca1fe889128e7d99dc56cc7e5e23",
+      "subject": "gpu: track pipeline memory refusals on the compiling worker"
+    },
+    {
+      "commit": "cb240357b9b84261e381c3097cff7e6d0cf4f77a",
+      "parent": "873bf8d9046919c234a1da04896cab9bfa46fef8",
+      "subject": "fix(shadow): reclaim snapshot pool buffers under memory pressure (#1620)"
+    },
+    {
+      "commit": "5e64b687b950e7edaa673d921336ec77b60eb8e8",
+      "parent": "cb240357b9b84261e381c3097cff7e6d0cf4f77a",
+      "subject": "fix(shadow): keep recently reused snapshots under pressure"
+    },
+    {
+      "commit": "9a870bd19195f534f48dae54f1bc5e2fd361143b",
+      "parent": "5e64b687b950e7edaa673d921336ec77b60eb8e8",
+      "subject": "fix(shadow): count idle snapshots in diagnostics"
+    },
+    {
+      "commit": "c38a34eadb23de05b44ef1a86584e85c182fc145",
+      "parent": "9a870bd19195f534f48dae54f1bc5e2fd361143b",
+      "subject": "fix(gpu): trim idle detile buffers at the local budget"
+    },
+    {
+      "commit": "b32d4a48e42f46c1f58e0f7df8817a625e6dd7a8",
+      "parent": "c38a34eadb23de05b44ef1a86584e85c182fc145",
+      "subject": "Keep recently used detile buffers under memory pressure"
+    },
+    {
+      "commit": "beb3b869c2068cb39d1c9627f42f70b0c05d5d49",
+      "parent": "1bb300ab5d6228e9cf7b3ecb146d2f91f7ac6089",
+      "subject": "Keep folded EXEC branches converged across scalar mask restores"
+    },
+    {
+      "commit": "6c0b3cc5a023ee459044dc72cb63d149e4bf89b4",
+      "parent": "1bb300ab5d6228e9cf7b3ecb146d2f91f7ac6089",
+      "subject": "Eliminate per-submission allocation churn and O(N^2) grouping in card_before, card_record, and send::take"
+    },
+    {
+      "commit": "ee2241b2259d015e26ea0462261540a2dbe7f997",
+      "parent": "f81ce07a9df1e8916b322ee5149e7f67399a8451",
+      "subject": "Keep folded EXEC branches converged across scalar mask restores"
+    },
+    {
+      "commit": "4ff217df2fecdd7d555db9fab0bd760df36475b4",
+      "parent": "ee2241b2259d015e26ea0462261540a2dbe7f997",
+      "subject": "Shaders: a folded program reads the joins of its lane masks"
+    },
+    {
+      "commit": "8e1e7108aa2c1da8e90f8ac636c0385ebf25cb08",
+      "parent": "4ff217df2fecdd7d555db9fab0bd760df36475b4",
+      "subject": "GPU: attribute timed pipeline rebinds on a command list"
+    },
+    {
+      "commit": "627415333465da421a3d421ccf7073c326e55d3f",
+      "parent": "15ae8a097aed87245a9c98ac9e6a7053465cb2ff",
+      "subject": "shadow: credit free texture-pool space in window_room_for up to real budget margin"
+    },
+    {
+      "commit": "cf333b57e8f0453a468091e3a405a863fd09a5be",
+      "parent": "627415333465da421a3d421ccf7073c326e55d3f",
+      "subject": "Limit descriptor heap sync to the host-visible title slots"
+    },
+    {
+      "commit": "3477cf17d46d7d835e3d08205a8e0e115e3bda39",
+      "parent": "cf333b57e8f0453a468091e3a405a863fd09a5be",
+      "subject": "Use the Win32 write-watch allocation flag in the descriptor test"
+    },
+    {
+      "commit": "3efddaaffcb49fb40f8d39c0196f92cc0bbfc4bf",
+      "parent": "3477cf17d46d7d835e3d08205a8e0e115e3bda39",
+      "subject": "port: keep VICTORY_PORT_CONSTANTS off by default across GPU generations"
+    },
+    {
+      "commit": "52eb4f8c5590d5c55e97c0574c027e256d00d1da",
+      "parent": "3efddaaffcb49fb40f8d39c0196f92cc0bbfc4bf",
+      "subject": "Limit split write-watch probes to their merged page range"
+    },
+    {
+      "commit": "32d22c79dc2eea5445a2b9f31d50267a435117aa",
+      "parent": "52eb4f8c5590d5c55e97c0574c027e256d00d1da",
+      "subject": "Allow dedicated shared allocations for growing buffer windows"
+    },
+    {
+      "commit": "3e7bbae16a866f501caf86b063d5c7438d776c52",
+      "parent": "15ae8a097aed87245a9c98ac9e6a7053465cb2ff",
+      "subject": "Shaders: f16 arithmetic in native half on cards with 16-bit operations"
+    },
+    {
+      "commit": "379c21f565780718c64b6fe77e912cc230be3d8b",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "GPU: cut redundant dependency scans during command planning"
+    },
+    {
+      "commit": "c95afac0690f4505925c13ff79c11c4d085e616f",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "Shaders: simplify provably redundant float guards"
+    },
+    {
+      "commit": "4ebf6c601120bc4024914af95232ae5392fee9f6",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "GPU: coalesce texture remaps and advance empty refreshes"
+    },
+    {
+      "commit": "75c0c6faf8662d7fadaab765dd7e2660e12b018c",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "gpu: batch landing jobs per copy and coalesce guard opens per run"
+    },
+    {
+      "commit": "ce96c233c1c00b1e9c16dcd8a76c213a0e844664",
+      "parent": "75c0c6faf8662d7fadaab765dd7e2660e12b018c",
+      "subject": "Keep the landing job test callable after its first check"
+    },
+    {
+      "commit": "dbd4ca6a6dce35ecc04c3d38835c88ab0e05ea84",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "perf(gpu): fuse copy_spans with refresh_front and skip Batch::add when front_complete"
+    },
+    {
+      "commit": "906e562444149fc92aab16498467929c35c6dd8d",
+      "parent": "9120863935a8ae832674e05ee4d84cd1b216e4c5",
+      "subject": "Import experimental hardware RT source at 98b744ef"
+    },
+    {
+      "commit": "b823d0551c39e0ea9f1bd4b0a7fe81b01571f0b9",
+      "parent": "906e562444149fc92aab16498467929c35c6dd8d",
+      "subject": "Track specialized DXR copies in the private scene"
+    },
+    {
+      "commit": "67b85f5c7a1bf34239588f7f9c2e973400fb2c5f",
+      "parent": "d5a01fe6ae02e482a4fa1cb085e3f92114247d0e",
+      "subject": "Allow a larger bounded dynamic BLAS census"
+    },
+    {
+      "commit": "04fb7a26fefe3b1df848bd43a23d0530726348d3",
+      "parent": "d5a01fe6ae02e482a4fa1cb085e3f92114247d0e",
+      "subject": "Reuse native dynamic build credits after GPU completion"
+    },
+    {
+      "commit": "685fa17c8e44aca3917f77d5d4e38fd5ca50b329",
+      "parent": "04fb7a26fefe3b1df848bd43a23d0530726348d3",
+      "subject": "Prioritize native BLAS producers named by typed copies"
+    },
+    {
+      "commit": "03c90d84b0fa62940c9308164e2bf5919c405c78",
+      "parent": "04fb7a26fefe3b1df848bd43a23d0530726348d3",
+      "subject": "Reserve native BLAS work for fresh compaction candidates"
+    },
+    {
+      "commit": "0f05a7376d96610d0a0387442628aa49f939912e",
+      "parent": "b823d0551c39e0ea9f1bd4b0a7fe81b01571f0b9",
+      "subject": "Publish experimental native scene allocation and copy diagnostics"
+    },
+    {
+      "commit": "24d477e6f557d4a09e00feed77057905243cc6e7",
+      "parent": "f87b4e7681af66a28cf89d5604d71425526ab7e3",
+      "subject": "Check common header bounds for live updateable BLAS"
+    },
+    {
+      "commit": "db0ecb08c7af06f3b255ea9c86cbb37157153722",
+      "parent": "89dcff470b65a5a4eaf07e7d4a42ae2040590190",
+      "subject": "Reserve bounded native builds for fresh geometry without size queries"
+    },
+    {
+      "commit": "d082cc217ca98421ee126221b0abfcde635e24d8",
+      "parent": "89dcff470b65a5a4eaf07e7d4a42ae2040590190",
+      "subject": "Time generated inline ray queries on the private live TLAS"
+    },
+    {
+      "commit": "67b9c189a5b88224799884a3f24fc9f17c6841c8",
+      "parent": "656128ad80f48420f0e5a99efb33cebbdd4a28f3",
+      "subject": "Preserve compacted BLAS producers past the ordinary batch limit"
+    },
+    {
+      "commit": "3b47db173a9dfbffe538ebdf7027b7ffc93e3425",
+      "parent": "a64ad9a01dcce9b0fb6f151d4815acd833467cc4",
+      "subject": "Allow the observed burst of simultaneous compactable builds"
+    },
+    {
+      "commit": "9aee8494711ac1564d64b42f91b556efeaf460a0",
+      "parent": "0f05a7376d96610d0a0387442628aa49f939912e",
+      "subject": "Batch compaction proofs and track native scene coverage at submission"
+    },
+    {
+      "commit": "6049996f8fac9077be0b8dd0f5eb6d5b2e26479e",
+      "parent": "3b47db173a9dfbffe538ebdf7027b7ffc93e3425",
+      "subject": "Reuse native BLAS scratch inside one command recording"
+    },
+    {
+      "commit": "cd20c65cd32875568693fe0c3cc4f4352b781f11",
+      "parent": "3f19944898ad75e293271a09602519e35cf2fcf2",
+      "subject": "Audit actual ray masks and classify missing scene keys"
+    },
+    {
+      "commit": "60d670e41a0eb392bcc7d71907f4ad8a8ca4e355",
+      "parent": "4698d0b07f8e8e2d8e41c52fdfd7b207d40ae621",
+      "subject": "Rebuild typed compaction sources with explicit update size queries"
+    },
+    {
+      "commit": "d9e72cd32e061bea38fb86e7486af492d158a429",
+      "parent": "4698d0b07f8e8e2d8e41c52fdfd7b207d40ae621",
+      "subject": "Correlate native scene generations with the hot trace passes"
+    },
+    {
+      "commit": "f32f1f47d66a4ad1f10cb955bfce624dc1881bcf",
+      "parent": "d9e72cd32e061bea38fb86e7486af492d158a429",
+      "subject": "Trace live RayQuery inputs by their exact title scene"
+    },
+    {
+      "commit": "5e758b34ae85af43f39f93c58a1923abf192bd1c",
+      "parent": "41adb55167fa778fcaa5dc36fa18a1fa8dacd657",
+      "subject": "Read the shader fingerprint source root from the running Cargo build"
+    },
+    {
+      "commit": "22932692271bd19831a624728526d61e6a6903dc",
+      "parent": "15c1ecc6c270e5e8cabd844ffe8691581eb36dc6",
+      "subject": "Reuse native BLAS scratch inside one command recording"
+    },
+    {
+      "commit": "dde9f127e149ff6f74102e7149717fe5ff114c3b",
+      "parent": "22932692271bd19831a624728526d61e6a6903dc",
+      "subject": "Raise bounded native geometry build allowance with scratch reuse"
+    },
+    {
+      "commit": "d07fa7511345c66b5211218c411b6062f8ef0e71",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "Skip the range epoch scan for a verified current page"
+    },
+    {
+      "commit": "8df6b417a7bf898f20f5749d3d772c8f4ef3eb65",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "Copies remember the ranges they took whole in a memo of their own: a part of a 64 KiB page that draws ask for again in every submission is no longer read again unless it was written (VICTORY_RANGE_MEMO=0: the last and the longest range only)"
+    },
+    {
+      "commit": "bdca7c47dc2193aec1652dca828055dfb36c56db",
+      "parent": "8df6b417a7bf898f20f5749d3d772c8f4ef3eb65",
+      "subject": "Range memo: its saved count only in diagnostics builds (the count looked again with the slots alone on nearly every look, taking the watch's locks a second time)"
+    },
+    {
+      "commit": "c1b8a65754bae997bb983ec8c2893500ea2301e5",
+      "parent": "9aee8494711ac1564d64b42f91b556efeaf460a0",
+      "subject": "Verify compact BLAS aliases against the untouched destination prefix"
+    },
+    {
+      "commit": "e95932cde5fdb4d658c6ed9eead77ec5f1749b2f",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "Shaders: a folded program reads the joins of its lane masks"
+    },
+    {
+      "commit": "eb06f15529c9b304863e3bdfd9529d0adafca8ca",
+      "parent": "e95932cde5fdb4d658c6ed9eead77ec5f1749b2f",
+      "subject": "Shaders: a synthetic loop that reads a mask join over its back edge"
+    },
+    {
+      "commit": "844200e93b0b3b57c07793747a4771b30de34ff8",
+      "parent": "41adb55167fa778fcaa5dc36fa18a1fa8dacd657",
+      "subject": "Shaders: dword scalar and buffer accesses drop the two low address bits, as the console does"
+    },
+    {
+      "commit": "9392d390ec760c0b12143aaa12d9b6432a3dba18",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "Submission split: card_record reads each copy's \"before\" hashes once"
+    },
+    {
+      "commit": "af91e7508220ec488d8a0c7b55c1822b99728ada",
+      "parent": "9392d390ec760c0b12143aaa12d9b6432a3dba18",
+      "subject": "Use card hash buffers in their submission order"
+    },
+    {
+      "commit": "4312728d04b45984022722f527623de515f966d9",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "Check scalar buffer offsets across a dword boundary"
+    },
+    {
+      "commit": "045b7fb7ed721a45048a1f7e7111dfd8264fa31d",
+      "parent": "4312728d04b45984022722f527623de515f966d9",
+      "subject": "Shaders: dword scalar and buffer accesses drop the two low address bits, as the console does"
+    },
+    {
+      "commit": "03d5c341a87ce1e8c5333a71215575553352e999",
+      "parent": "844200e93b0b3b57c07793747a4771b30de34ff8",
+      "subject": "Check scalar buffer offsets across a dword boundary"
+    },
+    {
+      "commit": "64c2a677a402949b5f702749341dcce98db666e5",
+      "parent": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "subject": "Submission split: card_record reads each copy's \"before\" hashes once"
+    },
+    {
+      "commit": "9524a38cba035beab925fa789a91ea236dfdcf0c",
+      "parent": "64c2a677a402949b5f702749341dcce98db666e5",
+      "subject": "Use card hash buffers in their submission order"
+    },
+    {
+      "commit": "635f74951db0d722977941c4bb7738101d6c766c",
+      "parent": "9524a38cba035beab925fa789a91ea236dfdcf0c",
+      "subject": "Skip the range epoch scan for a verified current page"
+    },
+    {
+      "commit": "710d7d982505068bc3ea777207a9c98301d4e91d",
+      "parent": "635f74951db0d722977941c4bb7738101d6c766c",
+      "subject": "Skip unused raw twins for cached list views"
+    }
+  ],
+  "working_refs": [
+    {
+      "ref": "candidate-1561",
+      "commit": "b8d9f69aa7e03318c9c0dc814fe429d79b37557e"
+    },
+    {
+      "ref": "codex/batched-command-prep",
+      "commit": "0a2972e1d0fd357552ef31051c2e5fb306958835"
+    },
+    {
+      "ref": "codex/bvh-loads",
+      "commit": "32fe32845b0d94eb2c1107f801dcd5407ba09c80"
+    },
+    {
+      "ref": "codex/compact-prefix-public",
+      "commit": "c1b8a65754bae997bb983ec8c2893500ea2301e5"
+    },
+    {
+      "ref": "codex/cpufix",
+      "commit": "9ab0e59412539d9e1946672e8c3f037482811f12"
+    },
+    {
+      "ref": "codex/frame-diagnostics",
+      "commit": "7ab6a26bfcc3c10f188d699b736e641720b32439"
+    },
+    {
+      "ref": "codex/framefix",
+      "commit": "7aa52c4d541789b464a7c2d02cb332997b173c77"
+    },
+    {
+      "ref": "codex/fullrender",
+      "commit": "ec4083d38c325fbabd799b50542b9276a5e3ef4f"
+    },
+    {
+      "ref": "codex/gpu-scoped-barriers",
+      "commit": "d0e04cd33e0088484422eab56b3709d876fe4ef1"
+    },
+    {
+      "ref": "codex/house-bvh-admission-reasons",
+      "commit": "a64ad9a01dcce9b0fb6f151d4815acd833467cc4"
+    },
+    {
+      "ref": "codex/house-bvh-all-bound-scenes",
+      "commit": "15c1ecc6c270e5e8cabd844ffe8691581eb36dc6"
+    },
+    {
+      "ref": "codex/house-bvh-allocation-epochs",
+      "commit": "68ccdde7aceb9871e32d364c7eb72439b5ab6c3f"
+    },
+    {
+      "ref": "codex/house-bvh-batched-copy-proof",
+      "commit": "656128ad80f48420f0e5a99efb33cebbdd4a28f3"
+    },
+    {
+      "ref": "codex/house-bvh-budget-test",
+      "commit": "67b85f5c7a1bf34239588f7f9c2e973400fb2c5f"
+    },
+    {
+      "ref": "codex/house-bvh-builder-copy",
+      "commit": "79ccfa92c66a81127833041de9b714e33ea78f0d"
+    },
+    {
+      "ref": "codex/house-bvh-compact-admission-room",
+      "commit": "3b47db173a9dfbffe538ebdf7027b7ffc93e3425"
+    },
+    {
+      "ref": "codex/house-bvh-compact-request-index",
+      "commit": "4698d0b07f8e8e2d8e41c52fdfd7b207d40ae621"
+    },
+    {
+      "ref": "codex/house-bvh-compact-updated-sources",
+      "commit": "60d670e41a0eb392bcc7d71907f4ad8a8ca4e355"
+    },
+    {
+      "ref": "codex/house-bvh-compaction-intent",
+      "commit": "03c90d84b0fa62940c9308164e2bf5919c405c78"
+    },
+    {
+      "ref": "codex/house-bvh-compaction-proof",
+      "commit": "926d00b374f319a9d0c05e1ae147ea5146bfd7bc"
+    },
+    {
+      "ref": "codex/house-bvh-copy-extent",
+      "commit": "58ce9bbefb32038e5b3c7bff9fdf70329cd56d1a"
+    },
+    {
+      "ref": "codex/house-bvh-copy-headers",
+      "commit": "023289b2d90014ebe1eeabe23500d7268d03e86f"
+    },
+    {
+      "ref": "codex/house-bvh-copy-memory",
+      "commit": "98b744efdb4425294d314e76fd1ea02811cd685b"
+    },
+    {
+      "ref": "codex/house-bvh-copy-origin",
+      "commit": "3c4d1dbe1a03dc1213ffdccb91f2b4e5190f14f8"
+    },
+    {
+      "ref": "codex/house-bvh-copy-priority",
+      "commit": "685fa17c8e44aca3917f77d5d4e38fd5ca50b329"
+    },
+    {
+      "ref": "codex/house-bvh-coverage",
+      "commit": "8031c0dc8d94a185a969f8a6085a5c340b6babe3"
+    },
+    {
+      "ref": "codex/house-bvh-dual-pipelines",
+      "commit": "f8bd785f9f536172556586c0d88c7b0eb4201dfb"
+    },
+    {
+      "ref": "codex/house-bvh-dynamic-budget",
+      "commit": "26834130ed9ce5cd95abb2787e97c8968db33b68"
+    },
+    {
+      "ref": "codex/house-bvh-extra-copy-budget",
+      "commit": "134e4f1ce1a1fc966d1b3f3b0a2dcfa920d8b910"
+    },
+    {
+      "ref": "codex/house-bvh-fresh-builds",
+      "commit": "db0ecb08c7af06f3b255ea9c86cbb37157153722"
+    },
+    {
+      "ref": "codex/house-bvh-header-detail",
+      "commit": "f87b4e7681af66a28cf89d5604d71425526ab7e3"
+    },
+    {
+      "ref": "codex/house-bvh-inflight-budget",
+      "commit": "04fb7a26fefe3b1df848bd43a23d0530726348d3"
+    },
+    {
+      "ref": "codex/house-bvh-live-budget",
+      "commit": "dde9f127e149ff6f74102e7149717fe5ff114c3b"
+    },
+    {
+      "ref": "codex/house-bvh-live-compact-evidence",
+      "commit": "349d77b90ca95cacccb971a9e7ca1fb67c3db88a"
+    },
+    {
+      "ref": "codex/house-bvh-live-header-layout",
+      "commit": "24d477e6f557d4a09e00feed77057905243cc6e7"
+    },
+    {
+      "ref": "codex/house-bvh-live-ray-meter",
+      "commit": "d082cc217ca98421ee126221b0abfcde635e24d8"
+    },
+    {
+      "ref": "codex/house-bvh-one-scene",
+      "commit": "1047edda1ad9690f4cbc37c2bd3f56ec48a29772"
+    },
+    {
+      "ref": "codex/house-bvh-pass-mask-audit",
+      "commit": "cd20c65cd32875568693fe0c3cc4f4352b781f11"
+    },
+    {
+      "ref": "codex/house-bvh-priority-compact-slots",
+      "commit": "67b9c189a5b88224799884a3f24fc9f17c6841c8"
+    },
+    {
+      "ref": "codex/house-bvh-publish-scene-generations",
+      "commit": "16ca147e3c7a8fbf159696b2b9ee548361361629"
+    },
+    {
+      "ref": "codex/house-bvh-queued-live",
+      "commit": "b61e1c3d50a89094e6f38f3ab64decb3a85e6496"
+    },
+    {
+      "ref": "codex/house-bvh-ray-mask-coverage",
+      "commit": "3f19944898ad75e293271a09602519e35cf2fcf2"
+    },
+    {
+      "ref": "codex/house-bvh-ray-query-lowering",
+      "commit": "36c22ca35a24da5d3e09dc4a5412892baa10eb4b"
+    },
+    {
+      "ref": "codex/house-bvh-rehydrate-alias",
+      "commit": "eadbe139a6f13928217856db7cab11a0bfe90eb6"
+    },
+    {
+      "ref": "codex/house-bvh-scene-dependencies",
+      "commit": "89dcff470b65a5a4eaf07e7d4a42ae2040590190"
+    },
+    {
+      "ref": "codex/house-bvh-scene-input-origin",
+      "commit": "6f5c547a58a6fe162c3e67323b960ab8830379d4"
+    },
+    {
+      "ref": "codex/house-bvh-scratch-per-recording",
+      "commit": "6049996f8fac9077be0b8dd0f5eb6d5b2e26479e"
+    },
+    {
+      "ref": "codex/house-bvh-source-census",
+      "commit": "d5a01fe6ae02e482a4fa1cb085e3f92114247d0e"
+    },
+    {
+      "ref": "codex/house-bvh-target-title-scenes",
+      "commit": "f32f1f47d66a4ad1f10cb955bfce624dc1881bcf"
+    },
+    {
+      "ref": "codex/house-bvh-title-pass-binds",
+      "commit": "d9e72cd32e061bea38fb86e7486af492d158a429"
+    },
+    {
+      "ref": "codex/house-bvhcopy-export",
+      "commit": "13d9a441f776e4c93c84fa179f50bd87d53b054e"
+    },
+    {
+      "ref": "codex/house-card-steps-plan",
+      "commit": "379c21f565780718c64b6fe77e912cc230be3d8b"
+    },
+    {
+      "ref": "codex/house-combined-rt",
+      "commit": "b8f1235788532b9956c95be1711531351bbc3338"
+    },
+    {
+      "ref": "codex/house-float-guards",
+      "commit": "c95afac0690f4505925c13ff79c11c4d085e616f"
+    },
+    {
+      "ref": "codex/house-folded-light-atlas",
+      "commit": "eb06f15529c9b304863e3bdfd9529d0adafca8ca"
+    },
+    {
+      "ref": "codex/house-folded-shaders",
+      "commit": "8e1e7108aa2c1da8e90f8ac636c0385ebf25cb08"
+    },
+    {
+      "ref": "codex/house-front-fuse",
+      "commit": "dbd4ca6a6dce35ecc04c3d38835c88ab0e05ea84"
+    },
+    {
+      "ref": "codex/house-land-batch",
+      "commit": "ce96c233c1c00b1e9c16dcd8a76c213a0e844664"
+    },
+    {
+      "ref": "codex/house-native-bvh64",
+      "commit": "0584b3e8f0dd253bb503b8e1a4d771c78729490f"
+    },
+    {
+      "ref": "codex/house-native-bvh64-bindings",
+      "commit": "7ec5aa5c9f71ead7133ec6c4dcc443533c00a2bd"
+    },
+    {
+      "ref": "codex/house-native-bvh64-build",
+      "commit": "e457c4984a48f129b9a6d49434ad0676feb0007d"
+    },
+    {
+      "ref": "codex/house-native-bvh64-codec",
+      "commit": "033023dc0e6a423ec1d80c9bd03e50f2010e7505"
+    },
+    {
+      "ref": "codex/house-native-bvh64-direct-indices",
+      "commit": "591ae95bae8bb749cd3286a5dca2511c851c0e61"
+    },
+    {
+      "ref": "codex/house-native-bvh64-gpu",
+      "commit": "058dea4a55e7566e7372465cf5aadc1a88524b2e"
+    },
+    {
+      "ref": "codex/house-native-bvh64-instances",
+      "commit": "b475e3fc0ea52c7a8db38b5acf30c465bc741c09"
+    },
+    {
+      "ref": "codex/house-native-bvh64-scene",
+      "commit": "15d4e755083e47db6d37230879aea66554aee5cb"
+    },
+    {
+      "ref": "codex/house-native-bvh64-scene-sizes",
+      "commit": "ff1ec9fbf0669b132b4d9fbd9b000553fee544f9"
+    },
+    {
+      "ref": "codex/house-native-bvh64-scene-validation",
+      "commit": "ef543c31779c6b79f5cc08acc63197376c06fded"
+    },
+    {
+      "ref": "codex/house-native-bvh64-targeted-build",
+      "commit": "fdc43d04d7a92ab981dafc39ad82aaec07f7acf4"
+    },
+    {
+      "ref": "codex/house-native-half",
+      "commit": "3e7bbae16a866f501caf86b063d5c7438d776c52"
+    },
+    {
+      "ref": "codex/house-play-candidate",
+      "commit": "710d7d982505068bc3ea777207a9c98301d4e91d"
+    },
+    {
+      "ref": "codex/house-present-and-memory",
+      "commit": "15ae8a097aed87245a9c98ac9e6a7053465cb2ff"
+    },
+    {
+      "ref": "codex/house-range-memo",
+      "commit": "bdca7c47dc2193aec1652dca828055dfb36c56db"
+    },
+    {
+      "ref": "codex/house-refresh-page-proof",
+      "commit": "d07fa7511345c66b5211218c411b6062f8ef0e71"
+    },
+    {
+      "ref": "codex/house-remap-queue",
+      "commit": "4ebf6c601120bc4024914af95232ae5392fee9f6"
+    },
+    {
+      "ref": "codex/house-rt-geometry",
+      "commit": "e660311e7f3f571e9fee64d153ec205fd183f678"
+    },
+    {
+      "ref": "codex/house-submit-and-barriers",
+      "commit": "f81ce07a9df1e8916b322ee5149e7f67399a8451"
+    },
+    {
+      "ref": "codex/house-submit-baseline",
+      "commit": "1fb4e9372d6c4798c0a7f43bcda96d407f2f7b00"
+    },
+    {
+      "ref": "codex/house-submit-buffer-snapshot",
+      "commit": "af91e7508220ec488d8a0c7b55c1822b99728ada"
+    },
+    {
+      "ref": "codex/house-unused-raw-views",
+      "commit": "5d9476af60afb2b835d95b6413439d27ab87275a"
+    },
+    {
+      "ref": "codex/house-vram-and-heap-sync",
+      "commit": "32d22c79dc2eea5445a2b9f31d50267a435117aa"
+    },
+    {
+      "ref": "codex/idle-buffer-pools",
+      "commit": "b32d4a48e42f46c1f58e0f7df8817a625e6dd7a8"
+    },
+    {
+      "ref": "codex/mapped-window-pressure",
+      "commit": "873bf8d9046919c234a1da04896cab9bfa46fef8"
+    },
+    {
+      "ref": "codex/native-folded-mask-correctness",
+      "commit": "beb3b869c2068cb39d1c9627f42f70b0c05d5d49"
+    },
+    {
+      "ref": "codex/native-package-integration",
+      "commit": "1bb300ab5d6228e9cf7b3ecb146d2f91f7ac6089"
+    },
+    {
+      "ref": "codex/pipeline-memory-recovery",
+      "commit": "ae62660bca654ad0651bbfa70d13511b6570f6ab"
+    },
+    {
+      "ref": "codex/reuse-submit-scratch",
+      "commit": "6c0b3cc5a023ee459044dc72cb63d149e4bf89b4"
+    },
+    {
+      "ref": "codex/rt-memory",
+      "commit": "d0a4efb935085a9a8016606ccea192cdf237ffa3"
+    },
+    {
+      "ref": "codex/rt-node-fast",
+      "commit": "d7ffe3c15fb994d36fcea19d490fbb57a760ef42"
+    },
+    {
+      "ref": "codex/scalar-buffer-offset-fixture",
+      "commit": "045b7fb7ed721a45048a1f7e7111dfd8264fa31d"
+    },
+    {
+      "ref": "codex/upstream-scalar-buffer-carry",
+      "commit": "03d5c341a87ce1e8c5333a71215575553352e999"
+    },
+    {
+      "ref": "codex/upstream-shader-fingerprint",
+      "commit": "5e758b34ae85af43f39f93c58a1923abf192bd1c"
+    },
+    {
+      "ref": "codex/wavefix",
+      "commit": "230d8c0be82fbe80b4f686f908b618f0be3f41f6"
+    },
+    {
+      "ref": "control",
+      "commit": "829188e969ffd2907e5867c5d9aca29bd91cb1b6"
+    },
+    {
+      "ref": "diagnostics",
+      "commit": "474fe7a03f3f9484b15455d9a1d902a90e4e3340"
+    },
+    {
+      "ref": "experiment",
+      "commit": "829188e969ffd2907e5867c5d9aca29bd91cb1b6"
+    },
+    {
+      "ref": "local-runtime",
+      "commit": "03207a3de9a39a32f8762e9f1dfbc651c3fc61dd"
+    }
+  ],
+  "archive_files": [
+    "handoff/patches/side-experiments/001.mbox",
+    "handoff/patches/side-experiments/002.mbox",
+    "handoff/patches/side-experiments/003.mbox",
+    "handoff/patches/side-experiments/004.mbox",
+    "handoff/patches/side-experiments/005.mbox",
+    "handoff/patches/side-experiments/006.mbox",
+    "handoff/patches/side-experiments/007.mbox",
+    "handoff/patches/side-experiments/008.mbox",
+    "handoff/patches/side-experiments/009.mbox",
+    "handoff/patches/side-experiments/010.mbox",
+    "handoff/patches/side-experiments/011.mbox",
+    "handoff/patches/side-experiments/012.mbox",
+    "handoff/patches/side-experiments/013.mbox",
+    "handoff/patches/side-experiments/014.mbox",
+    "handoff/patches/side-experiments/015.mbox",
+    "handoff/patches/side-experiments/016.mbox",
+    "handoff/patches/side-experiments/017.mbox",
+    "handoff/patches/side-experiments/018.mbox",
+    "handoff/patches/side-experiments/019.mbox",
+    "handoff/patches/side-experiments/020.mbox",
+    "handoff/patches/side-experiments/021.mbox",
+    "handoff/patches/side-experiments/022.mbox",
+    "handoff/patches/side-experiments/023.mbox",
+    "handoff/patches/side-experiments/024.mbox",
+    "handoff/patches/side-experiments/025.mbox",
+    "handoff/patches/side-experiments/026.mbox",
+    "handoff/patches/side-experiments/027.mbox",
+    "handoff/patches/side-experiments/028.mbox"
+  ],
+  "withheld_for_publication": [
+    {
+      "commit": "ac5803b39873a10ff8e4dff0ccbd1f3c1280be31",
+      "parent": "0a2972e1d0fd357552ef31051c2e5fb306958835 ae62660bca654ad0651bbfa70d13511b6570f6ab",
+      "subject": "Integrate bounded pipeline recovery on the native quality baseline"
+    },
+    {
+      "commit": "1bb300ab5d6228e9cf7b3ecb146d2f91f7ac6089",
+      "parent": "ac5803b39873a10ff8e4dff0ccbd1f3c1280be31 b32d4a48e42f46c1f58e0f7df8817a625e6dd7a8",
+      "subject": "Integrate idle memory pool trimming in the native package candidate"
+    },
+    {
+      "commit": "9120863935a8ae832674e05ee4d84cd1b216e4c5",
+      "parent": "",
+      "subject": "Import reviewed control source at e660311e"
+    }
+  ],
+  "joined_files": {
+    "handoff/patches/hardware-rt/007.mbox": [
+      "handoff/patches/hardware-rt/007.mbox.part01",
+      "handoff/patches/hardware-rt/007.mbox.part02",
+      "handoff/patches/hardware-rt/007.mbox.part03",
+      "handoff/patches/hardware-rt/007.mbox.part04",
+      "handoff/patches/hardware-rt/007.mbox.part05",
+      "handoff/patches/hardware-rt/007.mbox.part06",
+      "handoff/patches/hardware-rt/007.mbox.part07",
+      "handoff/patches/hardware-rt/007.mbox.part08",
+      "handoff/patches/hardware-rt/007.mbox.part09",
+      "handoff/patches/hardware-rt/007.mbox.part10",
+      "handoff/patches/hardware-rt/007.mbox.part11"
+    ],
+    "handoff/patches/side-experiments/008.mbox": [
+      "handoff/patches/side-experiments/008.mbox.part01",
+      "handoff/patches/side-experiments/008.mbox.part02"
+    ],
+    "handoff/patches/side-experiments/011.mbox": [
+      "handoff/patches/side-experiments/011.mbox.part01",
+      "handoff/patches/side-experiments/011.mbox.part02"
+    ],
+    "handoff/patches/side-experiments/013.mbox": [
+      "handoff/patches/side-experiments/013.mbox.part01",
+      "handoff/patches/side-experiments/013.mbox.part02",
+      "handoff/patches/side-experiments/013.mbox.part03"
+    ],
+    "handoff/patches/side-experiments/017.mbox": [
+      "handoff/patches/side-experiments/017.mbox.part01",
+      "handoff/patches/side-experiments/017.mbox.part02",
+      "handoff/patches/side-experiments/017.mbox.part03",
+      "handoff/patches/side-experiments/017.mbox.part04"
+    ],
+    "handoff/patches/side-experiments/020.mbox": [
+      "handoff/patches/side-experiments/020.mbox.part01",
+      "handoff/patches/side-experiments/020.mbox.part02"
+    ],
+    "handoff/patches/side-experiments/022.mbox": [
+      "handoff/patches/side-experiments/022.mbox.part01",
+      "handoff/patches/side-experiments/022.mbox.part02"
+    ]
+  }
+}

@@ -1,0 +1,501 @@
+From 2258272323954f9b6598bbc646ad4218eb516993 Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:05:35 +0300
+Subject: [PATCH] DXR audit: retain current producer ancestry through typed
+ copies
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index b3cfe200..c8d2971e 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -194,7 +194,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     let rehydrate = addresses.is_some();
+     let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 3072, &STATIC_BUILDS) }
+-        else { (ELEMENT_BYTES, 1024, &DYNAMIC_BUILDS) };
++        else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
+     let budget_spent = if rehydrate { BuildEvidence::StaticBudgetSpent } else { BuildEvidence::BuildBudgetSpent };
+     let count = count.min(4096) as usize;
+     let mut work = Vec::new();
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index df73e295..9eb9c304 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -8,7 +8,7 @@ use super::native_bindings::{AllocationEpochs, Bindings, CompactPending, Extent,
+ use super::native_tlas::TopLevel;
+ use super::Inputs;
+ use crate::host::{HostList, host, transition};
+-use std::collections::{BTreeSet, HashMap, HashSet};
++use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Release, AcqRel, Relaxed}};
+ use windows::Win32::Graphics::Direct3D12::*;
+@@ -141,7 +141,7 @@ struct Ledger {
+     bindings: Bindings<ID3D12Resource>,
+     scenes: Bindings<NativeScene>,
+     copy_origins: HashMap<u64, CopyOrigin>,
+-    build_origins: HashMap<u64, BuildEvidence>,
++    build_origins: BTreeMap<u64, BuildOrigin>,
+     scene_tags: HashMap<u64, u16>,
+     scene_builds: HashMap<u64, SceneBuilds>,
+     target_checks: TargetChecks,
+@@ -489,6 +489,35 @@ pub(super) enum BuildEvidence {
+     Submitted,
+ }
+ 
++#[derive(Clone, Copy)]
++struct BuildOrigin {
++    end: u64,
++    frame: u64,
++    evidence: BuildEvidence,
++    copies: u16,
++}
++
++impl BuildOrigin {
++    fn copied(self, at: u64, bytes: u64) -> Self {
++        Self { end: at.saturating_add(bytes), copies: self.copies.saturating_add(1), ..self }
++    }
++}
++
++fn forget_build_origins(origins: &mut BTreeMap<u64, BuildOrigin>, at: u64, bytes: u64) {
++    if bytes == 0 {
++        return;
++    }
++    if let Some((&start, entry)) = origins.range(..at).next_back()
++        && entry.end > at
++    {
++        origins.remove(&start);
++    }
++    let end = at.saturating_add(bytes);
++    while let Some((&start, _)) = origins.range(at..end).next() {
++        origins.remove(&start);
++    }
++}
++
+ impl Ledger {
+     /// Run-local labels correlate observations without recording addresses.
+     fn scene_tag(&mut self, at: u64) -> Option<u16> {
+@@ -503,13 +532,19 @@ impl Ledger {
+         Some(tag)
+     }
+ 
+-    fn note_build(&mut self, at: u64, evidence: BuildEvidence) {
+-        if self.build_origins.len() < MAX_BUILD_ORIGINS || self.build_origins.contains_key(&at) {
+-            self.build_origins.insert(at, evidence);
++    fn note_build(&mut self, at: u64, bytes: u64, evidence: BuildEvidence) {
++        if bytes != 0 && self.build_origins.len() < MAX_BUILD_ORIGINS {
++            self.build_origins.insert(at, BuildOrigin {
++                end: at.saturating_add(bytes),
++                frame: crate::frame::current(),
++                evidence,
++                copies: 0,
++            });
+         }
+     }
+ 
+     fn record_alias_removal(&mut self, at: u64, bytes: u64, cause: AliasRemoval) {
++        forget_build_origins(&mut self.build_origins, at, bytes);
+         for (guest, exact) in self.bindings.evicted_by(at, bytes) {
+             if let Some(copy) = self.copy_origins.get_mut(&guest)
+                 && copy.aliased && copy.removed.is_none()
+@@ -547,6 +582,8 @@ struct CopyOrigin {
+     source: u64,
+     aliased: bool,
+     source_build: Option<BuildEvidence>,
++    source_build_age: Option<u64>,
++    source_copy_depth: u16,
+     removed: Option<(AliasRemoval, bool)>,
+ }
+ 
+@@ -554,7 +591,7 @@ static LEDGER: LazyLock<Mutex<Ledger>> =
+     LazyLock::new(|| Mutex::new(Ledger {
+         generation: 0, allocation_epochs: AllocationEpochs::default(),
+         bindings: Bindings::new(), scenes: Bindings::new(), copy_origins: HashMap::new(),
+-        build_origins: HashMap::new(),
++        build_origins: BTreeMap::new(),
+         scene_tags: HashMap::new(), scene_builds: HashMap::new(),
+         target_checks: TargetChecks::new(), title_scene_addresses: Default::default(),
+         single_seeds: HashMap::new(), recorded_single: HashMap::new(),
+@@ -839,6 +876,7 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+                     return;
+                 }
+                 let missing_source = !state.bindings.contains(from);
++                let source_build = state.build_origins.get(&from).copied();
+                 let before = state.bindings.len();
+                 state.scenes.forget_range(to, span);
+                 state.submitted_single.forget_range(to, span);
+@@ -851,8 +889,19 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+                     *phase = Flight::Sent(state.bindings.prepare_compact_extent(to, from));
+                 }
+                 if state.copy_origins.len() < MAX_COPY_DESTINATIONS || state.copy_origins.contains_key(&to) {
+-                    let source_build = state.build_origins.get(&from).copied();
+-                    state.copy_origins.insert(to, CopyOrigin { source: from, aliased, source_build, removed: None });
++                    state.copy_origins.insert(to, CopyOrigin {
++                        source: from, aliased,
++                        source_build: source_build.map(|entry| entry.evidence),
++                        source_build_age: source_build.map(|entry| crate::frame::current().saturating_sub(entry.frame)),
++                        source_copy_depth: source_build.map_or(0, |entry| entry.copies),
++                        removed: None,
++                    });
++                }
++                if let Some(origin) = source_build
++                    && written != 0 && state.build_origins.len() < MAX_BUILD_ORIGINS
++                {
++                    let origin = if to == from { origin } else { origin.copied(to, written) };
++                    state.build_origins.insert(to, origin);
+                 }
+                 if aliased || before != state.bindings.len() {
+                     state.generation = state.generation.wrapping_add(1);
+@@ -914,10 +963,10 @@ fn forget_with_evidence(list: &HostList, at: u64, bytes: u64, evidence: Option<B
+         if !state.allocation_epochs.still_owned(epoch, at, bytes) {
+             return;
+         }
++        state.forget_range(at, bytes, AliasRemoval::SkippedModelBuild);
+         if let Some(evidence) = evidence {
+-            state.note_build(at, evidence);
++            state.note_build(at, bytes, evidence);
+         }
+-        state.forget_range(at, bytes, AliasRemoval::SkippedModelBuild);
+     });
+ }
+ 
+@@ -950,10 +999,10 @@ pub(super) fn prepare_bottom(
+         let prior = std::mem::replace(&mut *phase, Flight::Used);
+         if matches!(prior, Flight::Unsent) && state.bindings.len() < MAX_BINDINGS {
+             let pending = state.bindings.reserve(at, extent);
+-            state.note_build(at, if pending.is_some() { BuildEvidence::Submitted } else { BuildEvidence::RecordFailed });
++            state.note_build(at, bytes, if pending.is_some() { BuildEvidence::Submitted } else { BuildEvidence::RecordFailed });
+             *phase = Flight::Sent(pending);
+         } else {
+-            state.note_build(at, if matches!(prior, Flight::Unsent) { BuildEvidence::RegistryFull } else { BuildEvidence::RecordFailed });
++            state.note_build(at, bytes, if matches!(prior, Flight::Unsent) { BuildEvidence::RegistryFull } else { BuildEvidence::RecordFailed });
+         }
+     });
+     move |status, guest_bytes, native_bytes| {
+@@ -1385,6 +1434,16 @@ fn record_scene(
+             let missing: HashSet<_> = missing_hits.keys().copied()
+                 .filter(|&at| !state.bindings.contains(at)).collect();
+             let origins: Vec<_> = missing.iter().filter_map(|at| state.copy_origins.get(at)).collect();
++            let budget_age: Vec<_> = origins.iter().filter(|origin| !origin.aliased
++                && matches!(origin.source_build, Some(BuildEvidence::BuildBudgetSpent)))
++                .filter_map(|origin| origin.source_build_age).collect();
++            if let (Some(min), Some(max)) = (budget_age.iter().min(), budget_age.iter().max()) {
++                let same_frame = budget_age.iter().filter(|&&age| age == 0).count();
++                let via_copy = origins.iter().filter(|origin| !origin.aliased && origin.source_copy_depth != 0
++                    && matches!(origin.source_build, Some(BuildEvidence::BuildBudgetSpent))).count();
++                tracing::info!(?scene_tag, same_frame, via_copy, total = budget_age.len(), min, max,
++                    "bvh dynamic budget source age at typed copy submission");
++            }
+             let aliased = origins.iter().filter(|origin| origin.aliased).count();
+             if aliased != 0 {
+                 let mut removals = std::collections::BTreeMap::new();
+@@ -1487,6 +1546,19 @@ fn used_slot_changes(changed: &[u64], used: &[u64]) -> Option<u32> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn overwritten_build_origins_are_not_evidence_for_later_copies() {
++        let first = BuildOrigin { end: 192, frame: 1, evidence: BuildEvidence::BuildBudgetSpent, copies: 0 };
++        let second = BuildOrigin { end: 384, frame: 2, evidence: BuildEvidence::Submitted, copies: 0 };
++        let mut origins = BTreeMap::from([(128, first), (256, second)]);
++        forget_build_origins(&mut origins, 192, 64);
++        assert_eq!(origins.len(), 2);
++        forget_build_origins(&mut origins, 160, 112);
++        assert!(origins.is_empty());
++        let copy = first.copied(384, 64).copied(512, 96);
++        assert_eq!((copy.frame, copy.end, copy.copies), (1, 608, 2));
++    }
++
+     #[test]
+     fn only_changed_slots_read_by_the_gpu_make_a_snapshot_stale() {
+         assert_eq!(used_slot_changes(&[0b1000, 0b0010], &[0b0011, 0b0100]), Some(0));
+From bff0efd28d55b3ec53d1b837be33d406b07495c4 Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:16:41 +0300
+Subject: [PATCH] Audit native scene bindings for six profiled ray passes
+
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index f8113924..896e528e 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2386,14 +2386,14 @@ impl State {
+     }
+ 
+     fn audit_title_scene(&self, list: &HostList, stage: &crate::pipeline::host::Stage) {
++        use crate::dxr::native_scene::PROFILED_RAY_PASSES;
+         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+-        let pass = match stage.shader.hash.as_str() {
+-            "f22a76fcb967ee59" => 0,
+-            "6d7fe7745ab9c6d8" => 1,
+-            _ => return,
++        let Some(pass) = PROFILED_RAY_PASSES.iter().position(|&hash| hash == stage.shader.hash) else {
++            return;
+         };
+         let frame = crate::frame::current();
+-        static NEXT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++        static NEXT: [AtomicU64; PROFILED_RAY_PASSES.len()] =
++            [const { AtomicU64::new(0) }; PROFILED_RAY_PASSES.len()];
+         if NEXT[pass].fetch_update(Relaxed, Relaxed, |next| (frame >= next).then_some(frame.saturating_add(96))).is_err() {
+             return;
+         }
+@@ -2409,7 +2409,7 @@ impl State {
+                 views.insert((word.slot, word.dword), address);
+             }
+         }
+-        crate::dxr::native_scene::audit_title_scene(list, pass as u32, views.into_values().collect());
++        crate::dxr::native_scene::audit_title_scene(list, pass, views.into_iter().collect());
+     }
+ 
+     /// For a shader that reads title memory by address
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 9eb9c304..780edd3e 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -29,6 +29,14 @@ const REQUEST_LIFETIME: u64 = 240;
+ const REBUILDS_PER_FRAME: u32 = 16;
+ const MAX_COPY_DESTINATIONS: usize = 65_536;
+ const MAX_BUILD_ORIGINS: usize = 65_536;
++pub(crate) const PROFILED_RAY_PASSES: [&str; 6] = [
++    "f22a76fcb967ee59",
++    "6d7fe7745ab9c6d8",
++    "b58eb3ca6ee46427",
++    "3592426e3e9142d8",
++    "36f04a4ed0ad1d9b",
++    "f607780aa8e502d0",
++];
+ static PUBLISHED: AtomicU32 = AtomicU32::new(0);
+ static LAST_PUBLISHED: AtomicU64 = AtomicU64::new(0);
+ static CADENCE: Mutex<SceneCadence> = Mutex::new(SceneCadence::new());
+@@ -145,7 +153,7 @@ struct Ledger {
+     scene_tags: HashMap<u64, u16>,
+     scene_builds: HashMap<u64, SceneBuilds>,
+     target_checks: TargetChecks,
+-    title_scene_addresses: [Vec<u64>; 2],
++    title_scene_addresses: [Vec<u64>; PROFILED_RAY_PASSES.len()],
+     single_seeds: HashMap<u64, u64>,
+     recorded_single: HashMap<u64, Arc<QueuedScene>>,
+     submitted_single: Bindings<Arc<QueuedScene>>,
+@@ -607,11 +615,11 @@ pub(crate) fn enabled() -> bool {
+     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_BVH_NATIVE_SCENE").is_some_and(|v| v == "1"))
+ }
+ 
+-pub(crate) fn audit_title_scene(list: &HostList, pass: u32, addresses: Vec<u64>) {
++pub(crate) fn audit_title_scene(list: &HostList, pass: usize, bindings: Vec<((u8, u32), u64)>) {
+     list.defer_host(move || {
+         let mut state = ledger();
+-        let mut scene_views = Vec::with_capacity(addresses.len());
+-        for &address in &addresses {
++        let mut scene_views = Vec::with_capacity(bindings.len());
++        for &(table, address) in &bindings {
+             let tag = state.scene_tag(address);
+             let status = match state.scenes.ready(address) {
+                 Some(scene) if state.bindings.still_current(&scene.models) => ("current", scene.opaque_mask),
+@@ -622,11 +630,12 @@ pub(crate) fn audit_title_scene(list: &HostList, pass: u32, addresses: Vec<u64>)
+             let builds = state.scene_builds.get(&address).copied().unwrap_or_default();
+             let typed_copy = state.copy_origins.get(&address).copied();
+             let copy_source = typed_copy.and_then(|origin| state.scene_tag(origin.source));
+-            scene_views.push((tag, status.0, status.1, builds, copy_source));
++            scene_views.push((table, tag, status.0, status.1, builds, copy_source));
+         }
+-        tracing::info!(pass, views = ?scene_views, "bvh title pass scene bindings");
+-        if let Some(views) = state.title_scene_addresses.get_mut(pass as usize) {
+-            views.clone_from(&addresses);
++        tracing::info!(pass, shader = PROFILED_RAY_PASSES[pass], views = ?scene_views, "bvh title pass scene bindings");
++        if let Some(views) = state.title_scene_addresses.get_mut(pass) {
++            views.clear();
++            views.extend(bindings.iter().map(|(_, address)| *address));
+         }
+     });
+ }
+From 584285426915b028035db3bff550f0d922703c0d Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 14:30:06 +0300
+Subject: [PATCH] Pace private dynamic builds beyond the startup cap
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index c8d2971e..db00be9e 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -7,7 +7,7 @@ use super::native_bindings::Extent;
+ use super::packed_mesh::{MESHLET_INDEX_FORMAT, PACKED_POSITION_FORMAT};
+ use super::{BUILD_DESC_BYTES, ELEMENT_BYTES, BuildDesc, Geometry, Inputs, SizeAnswer, TOLD_SIZES, dword, geometries, qword, title_bytes};
+ use crate::host::{Host, HostList, host, transition};
+-use std::sync::OnceLock;
++use std::sync::{Mutex, OnceLock};
+ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::core::Interface;
+@@ -139,29 +139,64 @@ enum SceneWork {
+ const COMPACTION_IN_FLIGHT: u32 = 384;
+ static COMPACTION_PENDING: AtomicU32 = AtomicU32::new(0);
+ 
+-struct CopyBuildCredit {
++struct BuildCredit {
++    pending: &'static AtomicU32,
+     returned: AtomicBool,
+ }
+ 
+-impl CopyBuildCredit {
+-    fn acquire() -> Option<Self> {
+-        COMPACTION_PENDING.fetch_update(Relaxed, Relaxed, |n| (n < COMPACTION_IN_FLIGHT).then_some(n + 1)).ok()?;
+-        Some(Self { returned: AtomicBool::new(false) })
++impl BuildCredit {
++    fn acquire(pending: &'static AtomicU32, limit: u32) -> Option<Self> {
++        pending.fetch_update(Relaxed, Relaxed, |n| (n < limit).then_some(n + 1)).ok()?;
++        Some(Self { pending, returned: AtomicBool::new(false) })
+     }
+ 
+     fn finish(&self) {
+         if !self.returned.swap(true, Relaxed) {
+-            COMPACTION_PENDING.fetch_sub(1, Relaxed);
++            self.pending.fetch_sub(1, Relaxed);
+         }
+     }
+ }
+ 
+-impl Drop for CopyBuildCredit {
++impl Drop for BuildCredit {
+     fn drop(&mut self) {
+         self.finish();
+     }
+ }
+ 
++const PACED_BUILDS_PER_FRAME: u32 = 8;
++const PACED_BUILDS_IN_FLIGHT: u32 = 32;
++
++#[derive(Default)]
++struct FrameAdmission {
++    frame: u64,
++    used: u32,
++}
++
++impl FrameAdmission {
++    fn take(&mut self, frame: u64) -> bool {
++        if frame < self.frame {
++            return false;
++        }
++        if frame > self.frame {
++            self.frame = frame;
++            self.used = 0;
++        }
++        if self.used == PACED_BUILDS_PER_FRAME {
++            return false;
++        }
++        self.used += 1;
++        true
++    }
++}
++
++fn take_paced_build() -> Option<BuildCredit> {
++    static FRAMES: Mutex<FrameAdmission> = Mutex::new(FrameAdmission { frame: 0, used: 0 });
++    static PENDING: AtomicU32 = AtomicU32::new(0);
++    let credit = BuildCredit::acquire(&PENDING, PACED_BUILDS_IN_FLIGHT)?;
++    let mut admission = FRAMES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++    admission.take(crate::frame::current()).then_some(credit)
++}
++
+ fn compaction_intent(desc: &BuildDesc, answered: Option<u64>) -> bool {
+     answered.is_some() && desc.source == 0 && desc.inputs.flags & super::PERFORM_UPDATE == 0
+ }
+@@ -193,6 +228,10 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     static STATIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     let rehydrate = addresses.is_some();
++    static PACED: OnceLock<bool> = OnceLock::new();
++    let paced = !rehydrate && *PACED.get_or_init(|| {
++        std::env::var_os("VICTORY_BVH_PACED_BUILDS").is_some_and(|value| value == "1")
++    });
+     let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 3072, &STATIC_BUILDS) }
+         else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
+     let budget_spent = if rehydrate { BuildEvidence::StaticBudgetSpent } else { BuildEvidence::BuildBudgetSpent };
+@@ -275,7 +314,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+             let compaction = !rehydrate && compaction_intent(&desc, answered);
+             let limit = if builds >= 24 {
+                 Some(BuildEvidence::RecordingBatchFull)
+-            } else if !requested && !compaction && counter.load(Relaxed) >= budget {
++            } else if !requested && !compaction && !paced && counter.load(Relaxed) >= budget {
+                 Some(budget_spent)
+             } else {
+                 None
+@@ -312,20 +351,32 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                     if slot == Some(budget - 1) {
+                         tracing::info!(rehydrate, budget, "bvh scene build budget reached");
+                     }
+-                    let credit = if slot.is_none() && !targeted && compaction {
+-                        CopyBuildCredit::acquire()
+-                    } else { None };
++                    let additional = slot.is_none() && !targeted;
++                    let compact_credit = additional && compaction;
++                    let credit = if compact_credit {
++                        BuildCredit::acquire(&COMPACTION_PENDING, COMPACTION_IN_FLIGHT)
++                    } else if additional && paced {
++                        take_paced_build()
++                    } else {
++                        None
++                    };
+                     let supplemental = credit.is_some();
+                     let mut evidence = if compaction { BuildEvidence::CompactionBusy } else { budget_spent };
+                     if targeted || slot.is_some() || supplemental {
+                         match record(list, state, &samples, Some((at, span, allocation_epoch)), credit) {
+                             Ok(()) => {
+-                                if supplemental {
++                                if supplemental && compact_credit {
+                                     static COPIES: AtomicU32 = AtomicU32::new(0);
+                                     let count = COPIES.fetch_add(1, Relaxed) + 1;
+                                     if count.is_power_of_two() {
+                                         tracing::info!(count, "bvh supplemental compaction builds submitted");
+                                     }
++                                } else if supplemental {
++                                    static PACED: AtomicU32 = AtomicU32::new(0);
++                                    let count = PACED.fetch_add(1, Relaxed) + 1;
++                                    if count.is_power_of_two() {
++                                        tracing::info!(count, "bvh paced dynamic builds recorded");
++                                    }
+                                 }
+                                 if targeted {
+                                     static TARGETED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+@@ -438,7 +489,7 @@ impl PreparedGeometry {
+ 
+ fn record(
+     list: &HostList, state: &crate::draw::State, samples: &[Sample],
+-    origin: Option<(u64, Extent, u64)>, credit: Option<CopyBuildCredit>,
++    origin: Option<(u64, Extent, u64)>, credit: Option<BuildCredit>,
+ ) -> Result<(), &'static str> {
+     let heap = super::native_scene::view_heap(state).ok_or("heap")?;
+     let host = host().ok_or("device")?;
+@@ -544,14 +595,27 @@ mod tests {
+ 
+     #[test]
+     fn supplemental_credit_is_returned_after_gpu_or_on_abandonment() {
+-        let first = CopyBuildCredit::acquire().unwrap();
+-        assert_eq!(COMPACTION_PENDING.load(Relaxed), 1);
++        static PENDING: AtomicU32 = AtomicU32::new(0);
++        let first = BuildCredit::acquire(&PENDING, 1).unwrap();
++        assert!(BuildCredit::acquire(&PENDING, 1).is_none());
+         first.finish();
+-        let second = CopyBuildCredit::acquire().unwrap();
++        let second = BuildCredit::acquire(&PENDING, 1).unwrap();
+         drop(first);
+-        assert_eq!(COMPACTION_PENDING.load(Relaxed), 1);
++        assert_eq!(PENDING.load(Relaxed), 1);
+         drop(second);
+-        assert_eq!(COMPACTION_PENDING.load(Relaxed), 0);
++        assert_eq!(PENDING.load(Relaxed), 0);
++    }
++
++    #[test]
++    fn paced_builds_do_not_borrow_from_other_frames() {
++        let mut admission = FrameAdmission::default();
++        for _ in 0..PACED_BUILDS_PER_FRAME {
++            assert!(admission.take(77));
++        }
++        assert!(!admission.take(77));
++        assert!(admission.take(78));
++        assert!(!admission.take(77));
++        assert_eq!(admission.used, 1);
+     }
+ 
+     #[test]

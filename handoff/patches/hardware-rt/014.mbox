@@ -1,0 +1,523 @@
+From 2e6ad933f1b4cd17d5b98338e249f5eadcf85f34 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:44:52 +0300
+Subject: [PATCH] Audit stock RT sizes and address alignment without raw
+ addresses
+
+
+diff --git a/crates/victory-gpu/src/dxr.rs b/crates/victory-gpu/src/dxr.rs
+index 6619b79a..0d91dadd 100644
+--- a/crates/victory-gpu/src/dxr.rs
++++ b/crates/victory-gpu/src/dxr.rs
+@@ -298,6 +298,58 @@ const REHYDRATE: usize = 2;
+ #[cfg(windows)]
+ const COPY: usize = 3;
+ 
++#[cfg(windows)]
++#[derive(Default)]
++struct AlignmentAudit {
++    count: u64,
++    bins: [[u64; 5]; 3],
++}
++
++#[cfg(windows)]
++fn stock_alignment_audit_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_BVH_STOCK_SIZE_AUDIT"))
++}
++
++#[cfg(windows)]
++enum AlignmentCall {
++    Prebuild(Inputs, bool),
++    Build(BuildDesc, bool),
++}
++
++#[cfg(windows)]
++fn record_stock_alignment(call: AlignmentCall, values: [u64; 3]) {
++    static AUDIT: std::sync::LazyLock<[Mutex<AlignmentAudit>; 8]> =
++        std::sync::LazyLock::new(|| std::array::from_fn(|_| Mutex::new(AlignmentAudit::default())));
++    let (family, top, alternate, fields) = match call {
++        AlignmentCall::Prebuild(inputs, stream) => (0, inputs.top, stream, ["result", "scratch", "update_scratch"]),
++        AlignmentCall::Build(desc, rehydrate) => (1, desc.inputs.top, rehydrate, ["destination", "scratch", "source"]),
++    };
++    let index = 4 * family + 2 * usize::from(top) + usize::from(alternate);
++    let mut stats = AUDIT[index].lock().unwrap_or_else(|e| e.into_inner());
++    stats.count += 1;
++    for (bins, value) in stats.bins.iter_mut().zip(values) {
++        let bucket = match value {
++            0 => 0,
++            n if n.is_multiple_of(256) => 4,
++            n if n.is_multiple_of(64) => 3,
++            n if n.is_multiple_of(16) => 2,
++            _ => 1,
++        };
++        bins[bucket] += 1;
++    }
++    if stats.count.is_power_of_two() || stats.count.is_multiple_of(1024) {
++        let call = match (family, alternate) {
++            (0, false) => "prebuild",
++            (0, true) => "prebuild_with_stream",
++            (1, false) => "batched_build",
++            _ => "rehydrate",
++        };
++        tracing::info!(call, top, count = stats.count, ?fields, bins = ?stats.bins,
++            "stock RT alignment buckets [zero, below 16, 16 to 63, 64 to 255, 256 or greater]");
++    }
++}
++
+ /// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`: the
+ /// sizes the builder says a structure and its scratch memory need.
+ extern "system" fn prebuild(this: *mut c_void, inputs: *const c_void, stream: *const c_void, info: *mut u64) {
+@@ -311,6 +363,10 @@ extern "system" fn prebuild(this: *mut c_void, inputs: *const c_void, stream: *c
+     STREAMS[usize::from(!stream.is_null())].fetch_add(1, Ordering::Relaxed);
+     let read = title_bytes(inputs as u64, INPUTS_BYTES).as_deref().and_then(Inputs::parse);
+     let said = title_bytes(info as u64, 24).map(|b| [0, 8, 16].map(|at| qword(&b, at)));
++    #[cfg(windows)]
++    if stock_alignment_audit_enabled() && let (Some(inputs), Some(sizes)) = (read, said) {
++        record_stock_alignment(AlignmentCall::Prebuild(inputs, !stream.is_null()), sizes);
++    }
+     let key = read.as_ref().and_then(|i| Some(i.key(&geometries(i)?)));
+     if let (Some(key), Some([size, ..])) = (key, said) {
+         TOLD_SIZES.lock().unwrap_or_else(|e| e.into_inner()).put(key, size);
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index b40d532f..05103d70 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -208,6 +208,11 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     for i in 0..count {
+         let Some(raw) = descs.checked_add((i * stride) as u64).and_then(|at| title_bytes(at, stride)) else { continue };
+         let Some(desc) = BuildDesc::parse(&raw) else { continue };
++        if super::stock_alignment_audit_enabled() {
++            super::record_stock_alignment(
++                super::AlignmentCall::Build(desc, rehydrate), [desc.dest, desc.scratch, desc.source],
++            );
++        }
+         if !(1 << 32..1 << 40).contains(&desc.dest) || !desc.dest.is_multiple_of(256) {
+             continue;
+         }
+From f5bd457721ac1a28cc7eaa117407515eaea6d607 Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:22:28 +0300
+Subject: [PATCH] DXR audit: relate stock builder ranges to a compute consumer
+
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index d36832dd..f8113924 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -8,7 +8,7 @@
+ //! stencil reference, topology, targets) is set on the host list as the
+ //! title sets it.
+ 
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+ 
+ /// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
+ /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
+@@ -4737,6 +4737,30 @@ impl State {
+         Some((pair, gate))
+     }
+ 
++    fn audit_stock_builder_consumer(&self, list: &HostList, p: &HostPipeline) {
++        if !crate::dxr::stock_alignment_audit_enabled() {
++            return;
++        }
++        let Some(stage) = p.stages.first().filter(|stage| stage.shader.hash == "89d08e561897d4e5")
++            else { return };
++        static SEEN: AtomicU32 = AtomicU32::new(0);
++        if !(SEEN.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two() {
++            return;
++        }
++        let roots = self.roots_ref(true);
++        let views = stage.translated().used.iter().filter_map(|used| {
++            if !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) || used.root != RootType::Table {
++                return None;
++            }
++            let &Root::Table(table) = roots.get(usize::from(used.slot))? else { return None };
++            let handle = table.checked_add(u64::from(used.table_offset_dwords) * 4)?;
++            let view = crate::descriptor::view(handle)?;
++            let (address, bytes) = crate::descriptor::host::buffer_range(&view)?;
++            (bytes != 0).then_some((used.slot, used.table_offset_dwords, address, bytes))
++        }).collect();
++        crate::dxr::observe_stock_consumer(list, views);
++    }
++
+     /// Runs a dispatch on the host.
+     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+         // It may write the arguments a window holds clamped.
+@@ -4798,6 +4822,7 @@ impl State {
+             }
+         };
+         let [x, y, z] = groups;
++        self.audit_stock_builder_consumer(list, p);
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+         #[cfg(feature = "diagnostics")]
+@@ -6787,6 +6812,9 @@ impl State {
+         } else {
+             None
+         };
++        if kind == DISPATCH {
++            self.audit_stock_builder_consumer(list, p);
++        }
+         // Joined to the run before it, or weighed for the frame line
+         // (`crate::indirect::merge`).
+         use crate::indirect::merge;
+diff --git a/crates/victory-gpu/src/dxr.rs b/crates/victory-gpu/src/dxr.rs
+index 0d91dadd..bb94bebb 100644
+--- a/crates/victory-gpu/src/dxr.rs
++++ b/crates/victory-gpu/src/dxr.rs
+@@ -306,11 +306,67 @@ struct AlignmentAudit {
+ }
+ 
+ #[cfg(windows)]
+-fn stock_alignment_audit_enabled() -> bool {
++pub(crate) fn stock_alignment_audit_enabled() -> bool {
+     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ENABLED.get_or_init(|| crate::switch::on("VICTORY_BVH_STOCK_SIZE_AUDIT"))
+ }
+ 
++#[cfg(windows)]
++#[derive(Clone, Copy)]
++struct ObservedStockOutput {
++    start: u64,
++    end: u64,
++    kind: usize,
++}
++
++#[cfg(windows)]
++impl ObservedStockOutput {
++    fn at(start: u64, bytes: u64, kind: usize) -> Option<Self> {
++        let end = start.checked_add(bytes)?;
++        (start != 0 && end > start).then_some(Self { start, end, kind })
++    }
++}
++
++#[cfg(windows)]
++static STOCK_OUTPUTS: Mutex<VecDeque<ObservedStockOutput>> = Mutex::new(VecDeque::new());
++
++#[cfg(windows)]
++fn observe_stock_outputs(list: &crate::host::HostList, outputs: Vec<ObservedStockOutput>) {
++    if outputs.is_empty() {
++        return;
++    }
++    list.defer_host(move || {
++        const MAX_RECENT: usize = 8192;
++        let mut recent = STOCK_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
++        recent.extend(outputs.iter().copied());
++        let discard = recent.len().saturating_sub(MAX_RECENT);
++        recent.drain(..discard);
++    });
++}
++
++/// Compare descriptor ranges with earlier builder outputs in submission
++/// order. These are range candidates only. A shader's dynamic byte offset
++/// and the contents at that position are not inferred from the overlap.
++#[cfg(windows)]
++pub(crate) fn observe_stock_consumer(list: &crate::host::HostList, views: Vec<(u8, u32, u64, u64)>) {
++    list.defer_host(move || {
++        let recent = STOCK_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
++        for &(slot, dwords, address, bytes) in &views {
++            let Some(end) = address.checked_add(bytes) else { continue };
++            let mut intersects = [0usize; 3];
++            let mut covers_view = [0usize; 3];
++            for output in recent.iter().filter(|output| output.start < end && address < output.end) {
++                intersects[output.kind] += 1;
++                if output.start <= address && output.end >= end {
++                    covers_view[output.kind] += 1;
++                }
++            }
++            tracing::info!(slot, dwords, bytes, recent = recent.len(), ?intersects, ?covers_view,
++                "stock RT consumer and prior builder regions [batched, rehydrate, typed-copy prefix]");
++        }
++    });
++}
++
+ #[cfg(windows)]
+ enum AlignmentCall {
+     Prebuild(Inputs, bool),
+@@ -552,6 +608,14 @@ extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, to: u64,
+     // SAFETY: This exact imported method was bound with its native ABI.
+     let real: extern "system" fn(*mut c_void, *mut c_void, u64, u64, u32) = unsafe { std::mem::transmute(real) };
+     real(this, list, to, from, mode);
++    if stock_alignment_audit_enabled() && mode <= 1
++        && let Some(output) = ObservedStockOutput::at(to, 256, 2)
++    {
++        crate::list::external(list.cast(), Box::new(move |list, _| {
++            observe_stock_outputs(list, vec![output]);
++            false
++        }));
++    }
+     native_scene::record_structure_copy(list.cast(), to, from, mode);
+ }
+ 
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 05103d70..d84ec8bb 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -197,6 +197,8 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+         else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
+     let count = count.min(4096) as usize;
+     let mut work = Vec::new();
++    let mut stock_outputs = Vec::new();
++    let audit_stock = super::stock_alignment_audit_enabled();
+     let mut builds = 0;
+     let mut parsed = 0;
+     let mut have_extent = 0;
+@@ -208,12 +210,15 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     for i in 0..count {
+         let Some(raw) = descs.checked_add((i * stride) as u64).and_then(|at| title_bytes(at, stride)) else { continue };
+         let Some(desc) = BuildDesc::parse(&raw) else { continue };
+-        if super::stock_alignment_audit_enabled() {
++        if audit_stock {
+             super::record_stock_alignment(
+                 super::AlignmentCall::Build(desc, rehydrate), [desc.dest, desc.scratch, desc.source],
+             );
+         }
+         if !(1 << 32..1 << 40).contains(&desc.dest) || !desc.dest.is_multiple_of(256) {
++            if audit_stock && let Some(output) = super::ObservedStockOutput::at(desc.dest, 64, usize::from(rehydrate)) {
++                stock_outputs.push(output);
++            }
+             continue;
+         }
+         parsed += 1;
+@@ -256,6 +261,9 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+         };
+         have_extent += usize::from(!matches!(extent, Extent::AddressOnly));
+         let span = extent.bytes();
++        if audit_stock && let Some(output) = super::ObservedStockOutput::at(desc.dest, span, usize::from(rehydrate)) {
++            stock_outputs.push(output);
++        }
+         if desc.inputs.top {
+             tops += 1;
+             work.push(SceneWork::Top(desc.inputs, desc.dest, extent));
+@@ -285,10 +293,11 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     if log.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_ok() {
+         tracing::info!(rehydrate, count, parsed, have_extent, answered_extents, alias_addresses, alias_extents, tops, builds, "bvh native scene input batches");
+     }
+-    if work.is_empty() {
++    if work.is_empty() && stock_outputs.is_empty() {
+         return;
+     }
+     crate::list::external(list, Box::new(move |list, state| {
++        super::observe_stock_outputs(list, stock_outputs);
+         let mut changed = false;
+         for entry in work {
+             match entry {
+From 12e1a20124f551ee2e540ceff6710b3c5f5283f8 Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:31:04 +0300
+Subject: [PATCH] DXR: honor scene rebuild requests during rehydration
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index d84ec8bb..c8d2971e 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -195,6 +195,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     let rehydrate = addresses.is_some();
+     let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 3072, &STATIC_BUILDS) }
+         else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
++    let budget_spent = if rehydrate { BuildEvidence::StaticBudgetSpent } else { BuildEvidence::BuildBudgetSpent };
+     let count = count.min(4096) as usize;
+     let mut work = Vec::new();
+     let mut stock_outputs = Vec::new();
+@@ -268,12 +269,14 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+             tops += 1;
+             work.push(SceneWork::Top(desc.inputs, desc.dest, extent));
+         } else {
+-            let requested = !rehydrate && native_scene::wants_rebuild(desc.dest);
++            // A recently missing model can reappear through either original
++            // builder. Both paths share the same per-frame rebuild limit.
++            let requested = native_scene::wants_rebuild(desc.dest);
+             let compaction = !rehydrate && compaction_intent(&desc, answered);
+             let limit = if builds >= 24 {
+                 Some(BuildEvidence::RecordingBatchFull)
+             } else if !requested && !compaction && counter.load(Relaxed) >= budget {
+-                Some(BuildEvidence::BuildBudgetSpent)
++                Some(budget_spent)
+             } else {
+                 None
+             };
+@@ -313,7 +316,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                         CopyBuildCredit::acquire()
+                     } else { None };
+                     let supplemental = credit.is_some();
+-                    let mut evidence = if compaction { BuildEvidence::CompactionBusy } else { BuildEvidence::BuildBudgetSpent };
++                    let mut evidence = if compaction { BuildEvidence::CompactionBusy } else { budget_spent };
+                     if targeted || slot.is_some() || supplemental {
+                         match record(list, state, &samples, Some((at, span, allocation_epoch)), credit) {
+                             Ok(()) => {
+@@ -325,10 +328,10 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                                     }
+                                 }
+                                 if targeted {
+-                                    static TARGETED: AtomicU32 = AtomicU32::new(0);
+-                                    let count = TARGETED.fetch_add(1, Relaxed) + 1;
++                                    static TARGETED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
++                                    let count = TARGETED[usize::from(rehydrate)].fetch_add(1, Relaxed) + 1;
+                                     if count == 1 || count.is_multiple_of(64) {
+-                                        tracing::info!(count, "bvh scene requested models rebuilt");
++                                        tracing::info!(rehydrate, count, "bvh scene requested models rebuilt");
+                                     }
+                                 }
+                                 changed = true;
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 6fe2bf4c..c3a8d007 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -481,6 +481,7 @@ pub(crate) fn capture_draw_scene(view: u64, groups: [u32; 3]) -> Option<Arc<Draw
+ pub(super) enum BuildEvidence {
+     RecordingBatchFull,
+     BuildBudgetSpent,
++    StaticBudgetSpent,
+     CompactionBusy,
+     RegistryFull,
+     GeometryRejected,
+@@ -1374,7 +1375,7 @@ fn record_scene(
+             }
+             let sources: BTreeSet<_> = origins.iter().filter(|origin| !state.bindings.contains(origin.source))
+                 .map(|origin| origin.source).collect();
+-            let mut counts = [0; 8];
++            let mut counts = [0; 9];
+             for origin in origins.iter().filter(|origin| !origin.aliased) {
+                 let column = match origin.source_build {
+                     None => 0,
+@@ -1385,6 +1386,7 @@ fn record_scene(
+                     Some(BuildEvidence::GeometryRejected) => 5,
+                     Some(BuildEvidence::RecordFailed) => 6,
+                     Some(BuildEvidence::Submitted) => 7,
++                    Some(BuildEvidence::StaticBudgetSpent) => 8,
+                 };
+                 counts[column] += 1;
+             }
+@@ -1446,8 +1448,9 @@ fn record_scene(
+             sampled_ready = sampled.ready, sampled_pending = sampled.pending,
+             sampled_interior = sampled.interior, sampled_absent = sampled.absent, sampled_copy_destination,
+             sampled_copy_aliased, sampled_copy_sources_missing, sampled_unique, sampled_largest_repeat, sampled_nonzero,
+-            source_unseen = source_builds[0], source_limited = source_builds[1..5].iter().sum::<usize>(),
+-            source_batch_full = source_builds[1], source_budget_spent = source_builds[2],
++            source_unseen = source_builds[0], source_limited = source_builds[1..5].iter().sum::<usize>() + source_builds[8],
++            source_batch_full = source_builds[1], source_budget_spent = source_builds[2] + source_builds[8],
++            source_rehydrate_budget_spent = source_builds[8],
+             source_compaction_busy = source_builds[3], source_registry_full = source_builds[4],
+             source_geometry_rejected = source_builds[5], source_record_failed = source_builds[6],
+             source_submitted = source_builds[7], history_at_capacity,
+From 9992fc1fec2bf36424bccfba25ba6d4599a3d70a Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:41:21 +0300
+Subject: [PATCH] DXR audit: count missing models that arrive before submit
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 48869fc0..e3b9be8a 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -272,6 +272,15 @@ impl<Resource: Clone> Bindings<Resource> {
+             .collect()
+     }
+ 
++    pub(super) fn snapshot_exact_addresses(&self) -> Vec<u64> {
++        self.entries.iter()
++            .filter_map(|(&guest, entry)| {
++                (entry.available() && entry.confirmed_bytes.is_some() && entry.native.get().is_some())
++                    .then_some(guest)
++            })
++            .collect()
++    }
++
+     pub(super) fn still_current(&self, snapshot: &[(u64, Resource, bool)]) -> bool
+     where
+         Resource: PartialEq,
+@@ -524,9 +533,11 @@ mod tests {
+         let pending = table.reserve(source, Extent::CopyBound(512)).unwrap();
+         assert!(pending.publish(7));
+         assert_eq!(table.snapshot_with_proof(), [(source, 7, false)]);
++        assert!(table.snapshot_exact_addresses().is_empty());
+         assert!(table.confirm_extent(source, &pending, 256));
+         assert!(table.copy(destination, source, 512));
+         assert_eq!(table.snapshot_with_proof(), [(source, 7, true), (destination, 7, true)]);
++        assert_eq!(table.snapshot_exact_addresses(), [source, destination]);
+     }
+ 
+     #[test]
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index c3a8d007..df73e295 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -1289,6 +1289,7 @@ fn record_scene(
+     // the mapping's recorded order.
+     let issued = Arc::new(AtomicU8::new(0));
+     let changed_slots = Arc::new(OnceLock::new());
++    let exact_at_submit = Arc::new(OnceLock::new());
+     let mapped_models = entries.len();
+     let entries = Arc::new(entries);
+     let submitted_entries = entries.clone();
+@@ -1297,6 +1298,7 @@ fn record_scene(
+     let (guest, extent, epoch) = destination;
+     let submit = issued.clone();
+     let changed_at_submit = changed_slots.clone();
++    let submitted_exact = exact_at_submit.clone();
+     list.defer_host(move || {
+         if submit.compare_exchange(0, 1, AcqRel, Acquire).is_err() {
+             submit.store(2, Release);
+@@ -1318,6 +1320,7 @@ fn record_scene(
+             }
+         }
+         let _ = changed_at_submit.set(changed);
++        let _ = submitted_exact.set(state.bindings.snapshot_exact_addresses());
+     });
+     let header_counts = Arc::new(OnceLock::new());
+     let counts = header_counts.clone();
+@@ -1345,7 +1348,8 @@ fn record_scene(
+     list.defer_bvh_requests(back, request_capacity, usage_words, move |missing, counters, native_bytes, requests, used| {
+         let changed = changed_slots.get();
+         let used_changes = changed.and_then(|changed| used_slot_changes(changed, used));
+-        let stale = issued.swap(2, AcqRel) != 1 || used_changes != Some(0);
++        let submitted_once = issued.swap(2, AcqRel) == 1;
++        let stale = !submitted_once || used_changes != Some(0);
+         let used_models: u32 = used.iter().map(|word| word.count_ones()).sum();
+         let changed_models: u32 = changed.map_or(0, |words| words.iter().map(|word| word.count_ones()).sum());
+         let instances = input.count;
+@@ -1359,6 +1363,22 @@ fn record_scene(
+         let sampled_unique = missing_hits.len();
+         let sampled_nonzero = missing_hits.values().sum::<usize>();
+         let sampled_largest_repeat = missing_hits.values().copied().max().unwrap_or(0);
++        if submitted_once && let Some(submitted) = exact_at_submit.get() {
++            let mut late_keys = 0;
++            let mut late_samples = 0;
++            for (&address, &instances) in &missing_hits {
++                if submitted.binary_search(&address).is_ok()
++                    && entries.binary_search_by_key(&address, |entry| entry.0).is_err()
++                {
++                    late_keys += 1;
++                    late_samples += instances;
++                }
++            }
++            if sampled_nonzero != 0 {
++                tracing::info!(?scene_tag, late_keys, late_samples, sampled_nonzero, stale,
++                    "bvh missing samples with confirmed mappings added before submit");
++            }
++        }
+         let (sampled, sampled_copy_destination, sampled_copy_aliased, mut rebuild_sources, source_builds, history_at_capacity) = {
+             let state = ledger();
+             let sampled = state.bindings.classify_missing(requests);
+From 63cbea1a92c9d8799e4e162cc64a275a31902b26 Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:53:12 +0300
+Subject: [PATCH] DXR experiment: separate a 1024-build dynamic allowance
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index c8d2971e..b3cfe200 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -194,7 +194,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     let rehydrate = addresses.is_some();
+     let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 3072, &STATIC_BUILDS) }
+-        else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
++        else { (ELEMENT_BYTES, 1024, &DYNAMIC_BUILDS) };
+     let budget_spent = if rehydrate { BuildEvidence::StaticBudgetSpent } else { BuildEvidence::BuildBudgetSpent };
+     let count = count.min(4096) as usize;
+     let mut work = Vec::new();

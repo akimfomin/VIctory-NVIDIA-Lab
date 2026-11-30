@@ -1,0 +1,857 @@
+From 3e7bbae16a866f501caf86b063d5c7438d776c52 Mon Sep 17 00:00:00 2001
+From: Bobee <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:49:55 +0200
+Subject: [PATCH] Shaders: f16 arithmetic in native half on cards with 16-bit
+ operations
+
+Each console f16 operation was done in f32 and converted back with the
+host's f32tof16, which rounds toward zero on NVIDIA (unless
+VICTORY_F16_NEAREST=1). Where the card reports
+Native16BitShaderOpsSupported, v_add/sub/subrev/mul_f16, v_fma/fmac_f16,
+v_min/max/min3/max3/med3_f16 and v_pk_add/mul/fma/fmac/min/max_f16 are now
+DXIL half arithmetic, where the program rounds 16-bit results to nearest
+even (no MODE write, or round to nearest set). Sums, differences and
+products round once to nearest even, as the console does; fused
+multiply-adds round once on cards whose 16-bit FMad is fused (RTX 4070 Ti,
+5070 Ti, 5080), as v_fma_f16; minima, maxima and medians are the f32
+path's. Toward zero or an infinity, an unknown mode, output modifiers,
+conversions, v_mad/mac_f16, v_fma_mix* and the transcendental and rounding
+operations keep the f32 path. VICTORY_F16_IN_F32=1 keeps everything there.
+
+victory-gpu asks the device once and tells the translator
+(set_host_native16, beside set_host_rdna); the answer is in host_settings
+and translation_fingerprint, so one path's cached translations never serve
+the other. The half type, the 16-bit data layout, the low-precision flags
+and SFI0's native 16-bit bit are set only where half is used, and cleared
+with the optimiser's usage scan.
+
+Ported from Marvisak/VIctory#2825 (0xkn0wh3r3) onto this translator; its
+med3 takes the host's own minima and maxima, as this fork's f32 med3 does.
+
+Co-Authored-By: 0xkn0wh3r3 <360897260+0xkn0wh3r3@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <contributor@users.noreply.github.com>
+(cherry picked from commit 05ca77bd6062f2020517d7ca51ef24e7978f299e)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 615c152f..4a5d27d6 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1428,6 +1428,16 @@ fn create() -> anyhow::Result<Host> {
+             let forced = std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1");
+             victory_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+         }
++        // The console's f16 arithmetic in native `half` where the card runs 16-bit operations
++        // (`victory_shader::emit::set_host_native16`); `VICTORY_F16_IN_F32=1` keeps it in f32.
++        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
++        let native16 = device
++            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
++            .is_ok()
++            && o4.Native16BitShaderOpsSupported.as_bool()
++            && !std::env::var_os("VICTORY_F16_IN_F32").is_some_and(|v| v == "1");
++        tracing::info!(native16, "host native 16-bit float operations");
++        victory_shader::emit::set_host_native16(native16);
+         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
+         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
+         match crate::streamline::device_shader_model(&device) {
+diff --git a/crates/victory-shader/src/emit/bitcode.rs b/crates/victory-shader/src/emit/bitcode.rs
+index ef661dbd..9880f2eb 100644
+--- a/crates/victory-shader/src/emit/bitcode.rs
++++ b/crates/victory-shader/src/emit/bitcode.rs
+@@ -31,6 +31,8 @@ enum TypeDef {
+     Int(u32),
+     Float,
+     Double,
++    /// IEEE binary16 (native 16-bit operations, SM 6.2).
++    Half,
+     /// Pointee and address space.
+     Ptr(Ty, u32),
+     Struct(Option<String>, Vec<Ty>),
+@@ -231,6 +233,8 @@ pub(crate) struct Module {
+     tags: HashMap<u32, Tag>,
+     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
+     redirect: HashMap<usize, usize>,
++    /// The module uses native 16-bit types: written with their data layout.
++    pub native16: bool,
+ }
+ 
+ impl Module {
+@@ -292,6 +296,9 @@ impl Module {
+     pub fn double(&mut self) -> Ty {
+         self.ty(TypeDef::Double)
+     }
++    pub fn half(&mut self) -> Ty {
++        self.ty(TypeDef::Half)
++    }
+     pub fn ptr(&mut self, to: Ty) -> Ty {
+         self.ty(TypeDef::Ptr(to, 0))
+     }
+@@ -834,6 +841,7 @@ impl Module {
+                 TypeDef::Void => w.record(2, &[]),
+                 TypeDef::Float => w.record(3, &[]),
+                 TypeDef::Double => w.record(4, &[]),
++                TypeDef::Half => w.record(10, &[]),
+                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
+                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
+                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+@@ -858,11 +866,15 @@ impl Module {
+         w.exit();
+ 
+         w.record(2, &chars("dxil-ms-dx"));
++        // Native 16-bit types are laid out in 16 bits, minimum precision in
++        // 32 (the validator wants the layout that matches the flags).
+         w.record(
+             3,
+-            &chars(
+-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
+-            ),
++            &chars(if self.native16 {
++                "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
++            } else {
++                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
++            }),
+         );
+         let first_const = (self.globals.len() + self.funcs.len()) as u64;
+         for g in &self.globals {
+diff --git a/crates/victory-shader/src/emit/bitcode/opt.rs b/crates/victory-shader/src/emit/bitcode/opt.rs
+index beb95ca0..ce2f62e3 100644
+--- a/crates/victory-shader/src/emit/bitcode/opt.rs
++++ b/crates/victory-shader/src/emit/bitcode/opt.rs
+@@ -105,6 +105,8 @@ pub(crate) struct Usage {
+     pub heap_samplers: bool,
+     /// A 64-bit atomic.
+     pub atomic64: bool,
++    /// A native 16-bit float or integer, as a result or an operand.
++    pub native16: bool,
+ }
+ 
+ /// What makes two instructions without an effect the same value.
+@@ -1363,7 +1365,7 @@ impl Module {
+     fn is_scalar_ty(&self, ty: Ty) -> bool {
+         matches!(
+             self.types[ty.0 as usize],
+-            TypeDef::Int(_) | TypeDef::Float | TypeDef::Double | TypeDef::Ptr(..)
++            TypeDef::Int(_) | TypeDef::Float | TypeDef::Double | TypeDef::Half | TypeDef::Ptr(..)
+         )
+     }
+ 
+@@ -2655,6 +2657,8 @@ impl Module {
+         let mut u = Usage::default();
+         let reached = self.reached();
+         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
++        let narrow =
++            |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
+         // The first field of a handle's annotation: its kind, with the UAV
+         // bit; the second: the component type and count.
+         let annotation = |h: V| -> Option<(i64, i64)> {
+@@ -2683,7 +2687,11 @@ impl Module {
+             for &i in blk.phis.iter().chain(&blk.body) {
+                 let inst = &self.insts[i as usize];
+                 u.int64 |= wide(inst.ty);
+-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
++                u.native16 |= narrow(inst.ty);
++                for_each_operand(&inst.op, |v| {
++                    u.int64 |= wide(self.type_of(v));
++                    u.native16 |= narrow(self.type_of(v));
++                });
+                 let Op::Call(f, args) = &inst.op else {
+                     continue;
+                 };
+diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
+index 3e598522..d519c089 100644
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -381,6 +381,23 @@ impl Host {
+     }
+ 
+     /// A compute pipeline; user data is root parameter 0.
++    /// Whether this device runs native 16-bit operations (D3D12
++    /// `Native16BitShaderOpsSupported`): what [`super::set_host_native16`]
++    /// tells the translator.
++    pub fn native16(&self) -> bool {
++        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
++        // SAFETY: the query writes the structure of the given size.
++        unsafe {
++            self.device.CheckFeatureSupport(
++                D3D12_FEATURE_D3D12_OPTIONS4,
++                (&raw mut options).cast(),
++                size_of_val(&options) as u32,
++            )
++        }
++        .is_ok()
++            && options.Native16BitShaderOpsSupported.as_bool()
++    }
++
+     pub fn compute_pipeline(
+         &self,
+         cs: &HostShader,
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 6c2ce871..440e946e 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -37,6 +37,7 @@ mod memory;
+ pub(super) mod pair;
+ 
+ mod minmax;
++mod half;
+ 
+ type Why = &'static str;
+ 
+@@ -854,10 +855,42 @@ pub fn sampled_marks_on() -> bool {
+ }
+ 
+ /// What the translator was told of the host, for a cache's key: the widest
+-/// wave, the view heap's limit, where the raw twins of its views start, and
+-/// what it writes for the console's own hardware.
+-pub fn host_settings() -> [u32; 4] {
+-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
++/// wave, the view heap's limit, where the raw twins of its views start, what
++/// it writes for the console's own hardware, and whether 16-bit float math is
++/// native.
++pub fn host_settings() -> [u32; 5] {
++    [
++        host_max_wave(),
++        super::shader::view_heap_limit(),
++        super::shader::raw_views(),
++        host_rdna(),
++        u32::from(host_native16()),
++    ]
++}
++
++static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Tells the translator that the host runs native 16-bit float operations
++/// (D3D12 `Native16BitShaderOpsSupported`): f16 arithmetic is then done in
++/// `half` where the host's result is the console's (module notes, "16-bit
++/// floats"), not in f32 with each result converted back.
++pub fn set_host_native16(on: bool) {
++    HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++#[cfg(test)]
++thread_local! {
++    /// A test's choice for [`host_native16`], for its thread only.
++    pub(super) static TEST_NATIVE16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++/// See [`set_host_native16`].
++pub(super) fn host_native16() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_NATIVE16.get() {
++        return on;
++    }
++    HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+ }
+ 
+ static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+@@ -10410,6 +10443,9 @@ impl<'a> Lower<'a> {
+         let Fields::Valu(v) = &inst.fields else {
+             unreachable!()
+         };
++        if let Some(r) = self.valu16_native(inst, name, guard) {
++            return r;
++        }
+         let c = self.cur;
+         let i32t = self.s.t.i32;
+         let f32t = self.s.t.f32;
+@@ -10456,18 +10492,7 @@ impl<'a> Lower<'a> {
+             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
+             let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                 // The accumulator is the destination's half that is written.
+-                let Some(Operand::Vector { reg, .. }) = v.dst else {
+-                    return Err("an accumulator");
+-                };
+-                let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+-                let x = if v.opsel >> 3 & 1 != 0 {
+-                    let k16 = self.s.m.i32(16);
+-                    self.s.m.bin(c, Bin::LShr, x, k16)
+-                } else {
+-                    x
+-                };
+-                let m = self.s.m.i32(0xFFFF);
+-                let x = self.s.m.bin(c, Bin::And, x, m);
++                let x = self.mac_acc_bits(inst)?;
+                 self.s
+                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+             } else {
+@@ -10756,6 +10781,7 @@ impl<'a> Lower<'a> {
+         }
+         let c = self.cur;
+         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
++        let native = float && self.native16();
+         let mut halves = Vec::new();
+         for high in [false, true] {
+             let mut xs = Vec::new();
+@@ -10765,7 +10791,16 @@ impl<'a> Lower<'a> {
+                 } else {
+                     self.packed_src(inst, k, high, float)?
+                 };
+-                if float {
++                if native {
++                    // The sign flipped on the bits, as `half` arithmetic reads them.
++                    let neg = if high { v.neg_hi } else { v.neg };
++                    xs.push(if neg >> k & 1 != 0 {
++                        let sign = self.s.m.i32(0x8000);
++                        self.s.m.bin(c, Bin::Xor, h, sign)
++                    } else {
++                        h
++                    });
++                } else if float {
+                     let mut f = self
+                         .s
+                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+@@ -10779,7 +10814,9 @@ impl<'a> Lower<'a> {
+                     xs.push(h);
+                 }
+             }
+-            let r = if float {
++            let r = if native {
++                self.packed16_native(op, &xs, v.clamp)
++            } else if float {
+                 let mut f = match op {
+                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+diff --git a/crates/victory-shader/src/emit/lower/half.rs b/crates/victory-shader/src/emit/lower/half.rs
+new file mode 100644
+index 00000000..52ca078e
+--- /dev/null
++++ b/crates/victory-shader/src/emit/lower/half.rs
+@@ -0,0 +1,255 @@
++//! The console's f16 arithmetic in native `half` ([`super::set_host_native16`]):
++//! `v_add/sub/subrev/mul_f16`, `v_fma/fmac_f16`, `v_min/max/min3/max3/med3_f16`
++//! and the packed `v_pk_add/mul/fma/fmac/min/max_f16`, where the program
++//! rounds 16-bit results to nearest even (`MODE`, or no write to it).
++//!
++//! Sums, differences and products give the result rounded once to nearest
++//! even, as the console does; the f32 path computes them exactly in f32 and
++//! then converts with the host's `f32tof16`, which rounds toward zero on
++//! NVIDIA unless `VICTORY_F16_NEAREST=1`. Minima, maxima and medians are exact
++//! either way (the -0/+0 order and the clamp, which gives +0 for NaN and -0,
++//! are done on the bits). A fused multiply-add rounds once on a host whose
++//! 16-bit `FMad` is fused (the RTX 4070 Ti, RTX 5070 Ti and RTX 5080 measured,
++//! as the console's `v_fma_f16`); the f32 path rounds the f32 sum and then
++//! that, twice; WARP rounds in f32 first, as the f32 path. NaN payloads are
++//! the host's. Toward zero or toward an infinity, a mode not known here,
++//! output modifiers, conversions, `v_mad/mac_f16`, `v_fma_mix*` and the
++//! transcendental and rounding operations stay on the f32 path.
++//!
++//! From Marvisak/VIctory#2825 by 0xkn0wh3r3, onto this translator.
++
++use super::*;
++
++impl Lower<'_> {
++    /// Whether 16-bit float arithmetic is done in native `half` here: the
++    /// host has it and the program rounds 16-bit results to nearest even,
++    /// as `half` arithmetic does.
++    pub(super) fn native16(&self) -> bool {
++        host_native16()
++            && matches!(
++                self.mode16,
++                round16::Mode::Explicit(0) | round16::Mode::Default
++            )
++    }
++
++    /// The low 16 bits of `x` as a `half`; the module is from here on one
++    /// with native 16-bit types.
++    fn as_half(&mut self, x: V) -> V {
++        self.s.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
++        self.s.m.native16 = true;
++        let c = self.cur;
++        let i16t = self.s.m.int(16);
++        let t = self.s.m.cast(c, Cast::Trunc, x, i16t);
++        let ht = self.s.m.half();
++        self.s.m.cast(c, Cast::Bitcast, t, ht)
++    }
++
++    /// The bits of the `half` `h` in the low half of an i32, the high half
++    /// zero.
++    fn half_bits(&mut self, h: V) -> V {
++        let c = self.cur;
++        let i16t = self.s.m.int(16);
++        let t = self.s.m.cast(c, Cast::Bitcast, h, i16t);
++        self.s.m.cast(c, Cast::ZExt, t, self.s.t.i32)
++    }
++
++    /// A `dx.op` on `half` operands given as bits (the low 16 of each), its
++    /// result as bits.
++    fn half_op(&mut self, name: &str, op: u32, xs: &[V]) -> V {
++        let hs: Vec<V> = xs.iter().map(|&x| self.as_half(x)).collect();
++        let ht = self.s.m.half();
++        let r = self.s.op(self.cur, name, Attr::ReadNone, ht, op, &hs);
++        self.half_bits(r)
++    }
++
++    /// `a op b` in `half`, of f16 bits, as bits.
++    fn half_bin(&mut self, op: Bin, a: V, b: V) -> V {
++        let (a, b) = (self.as_half(a), self.as_half(b));
++        let r = self.s.m.bin(self.cur, op, a, b);
++        self.half_bits(r)
++    }
++
++    /// `a * b + c` of f16 bits in `half`: rounded once where the host fuses
++    /// its 16-bit `FMad`.
++    fn fma16(&mut self, a: V, b: V, c: V) -> V {
++        self.half_op("tertiary.f16", 46, &[a, b, c])
++    }
++
++    /// [`Self::max_min`] of f16 bits (the high halves zero) in `half`: of two
++    /// zeros +0 unless both are -0 (max), -0 unless neither (min); the
++    /// console keeps 16-bit denormals, so nothing is flushed.
++    fn max_min16(&mut self, max: bool, a: V, b: V) -> V {
++        let c = self.cur;
++        let r = self.half_op("binary.f16", if max { 35 } else { 36 }, &[a, b]);
++        let either = self.s.m.bin(c, Bin::Or, a, b);
++        let magnitude = self.s.m.i32(0x7FFF);
++        let either = self.s.m.bin(c, Bin::And, either, magnitude);
++        let zero = self.s.m.i32(0);
++        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
++        let op = if max { Bin::And } else { Bin::Or };
++        let sign = self.s.m.bin(c, op, a, b);
++        self.s.m.select(c, zeros, sign, r)
++    }
++
++    /// Whether the f16 bits `x` (the high half zero) are a NaN.
++    fn nan16(&mut self, x: V) -> V {
++        let c = self.cur;
++        let magnitude = self.s.m.i32(0x7FFF);
++        let a = self.s.m.bin(c, Bin::And, x, magnitude);
++        let inf = self.s.m.i32(0x7C00);
++        self.s.m.cmp(c, pred::IUGT, a, inf)
++    }
++
++    /// [`Self::med3`] of f16 bits in `half`: with a NaN among them the least.
++    /// The host's own minima and maxima, as [`Self::med3`] takes them (of
++    /// zeros of both signs, the one the host picks).
++    fn med3_16(&mut self, a: V, b: V, third: V) -> V {
++        let c = self.cur;
++        let lo = self.half_op("binary.f16", 36, &[a, b]);
++        let hi = self.half_op("binary.f16", 35, &[a, b]);
++        let t = self.half_op("binary.f16", 36, &[hi, third]);
++        let median = self.half_op("binary.f16", 35, &[lo, t]);
++        let least = self.half_op("binary.f16", 36, &[lo, third]);
++        let (na, nb, nc) = (self.nan16(a), self.nan16(b), self.nan16(third));
++        let nan = self.s.m.bin(c, Bin::Or, na, nb);
++        let nan = self.s.m.bin(c, Bin::Or, nan, nc);
++        self.s.m.select(c, nan, least, median)
++    }
++
++    /// The clamp of an f16 result (bits, the high half zero) to [0, 1]: +0
++    /// for NaN and for -0, decided on the bits, where the host's saturate may
++    /// keep a -0.
++    pub(super) fn clamp16(&mut self, x: V) -> V {
++        let c = self.cur;
++        // Unsigned, every negative half (-0 and negative NaNs included) and
++        // every positive NaN lies above +infinity.
++        let inf = self.s.m.i32(0x7C00);
++        let bad = self.s.m.cmp(c, pred::IUGT, x, inf);
++        let one = self.s.m.i32(0x3C00);
++        let big = self.s.m.cmp(c, pred::IUGE, x, one);
++        let r = self.s.m.select(c, big, one, x);
++        let zero = self.s.m.i32(0);
++        self.s.m.select(c, bad, zero, r)
++    }
++
++    /// An f16 source's bits (the high half zero) with its abs/neg modifiers,
++    /// which only touch the sign.
++    fn half_bits_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
++        let Fields::Valu(v) = &inst.fields else {
++            unreachable!()
++        };
++        let mut x = self.half_src(inst, k)?;
++        let c = self.cur;
++        if v.abs >> k & 1 != 0 {
++            let m = self.s.m.i32(0x7FFF);
++            x = self.s.m.bin(c, Bin::And, x, m);
++        }
++        if v.neg >> k & 1 != 0 {
++            let m = self.s.m.i32(0x8000);
++            x = self.s.m.bin(c, Bin::Xor, x, m);
++        }
++        Ok(x)
++    }
++
++    /// The accumulator of `v_fmac_f16`/`v_mac_f16`: the destination's half
++    /// that is written, as bits (the high half zero).
++    pub(super) fn mac_acc_bits(&mut self, inst: &Inst) -> Result<V, Why> {
++        let Fields::Valu(v) = &inst.fields else {
++            unreachable!()
++        };
++        let c = self.cur;
++        let Some(Operand::Vector { reg, .. }) = v.dst else {
++            return Err("an accumulator");
++        };
++        let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
++        let x = if v.opsel >> 3 & 1 != 0 {
++            let k16 = self.s.m.i32(16);
++            self.s.m.bin(c, Bin::LShr, x, k16)
++        } else {
++            x
++        };
++        let m = self.s.m.i32(0xFFFF);
++        Ok(self.s.m.bin(c, Bin::And, x, m))
++    }
++
++    /// The 16-bit operations whose `half` result is the console's, in native
++    /// `half` ([`Self::native16`]); `None` for the others and where the
++    /// f32 path stays (an output modifier).
++    pub(super) fn valu16_native(
++        &mut self,
++        inst: &Inst,
++        name: &str,
++        guard: Option<V>,
++    ) -> Option<Result<(), Why>> {
++        const NATIVE: &[&str] = &[
++            "v_add_f16",
++            "v_sub_f16",
++            "v_subrev_f16",
++            "v_mul_f16",
++            "v_max_f16",
++            "v_min_f16",
++            "v_fma_f16",
++            "v_fmac_f16",
++            "v_max3_f16",
++            "v_min3_f16",
++            "v_med3_f16",
++        ];
++        let Fields::Valu(v) = &inst.fields else {
++            return None;
++        };
++        if v.omod != 0 || !NATIVE.contains(&name) || !self.native16() {
++            return None;
++        }
++        Some(self.valu16_native_op(inst, name, guard))
++    }
++
++    fn valu16_native_op(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Result<(), Why> {
++        let Fields::Valu(v) = &inst.fields else {
++            unreachable!()
++        };
++        let (a, b) = (self.half_bits_src(inst, 0)?, self.half_bits_src(inst, 1)?);
++        let r = match name {
++            "v_add_f16" => self.half_bin(Bin::Add, a, b),
++            "v_sub_f16" => self.half_bin(Bin::Sub, a, b),
++            "v_subrev_f16" => self.half_bin(Bin::Sub, b, a),
++            "v_mul_f16" => self.half_bin(Bin::Mul, a, b),
++            "v_max_f16" => self.max_min16(true, a, b),
++            "v_min_f16" => self.max_min16(false, a, b),
++            _ => {
++                let third = if name == "v_fmac_f16" {
++                    self.mac_acc_bits(inst)?
++                } else {
++                    self.half_bits_src(inst, 2)?
++                };
++                match name {
++                    "v_fma_f16" | "v_fmac_f16" => self.fma16(a, b, third),
++                    "v_max3_f16" => {
++                        let t = self.max_min16(true, a, b);
++                        self.max_min16(true, t, third)
++                    }
++                    "v_min3_f16" => {
++                        let t = self.max_min16(false, a, b);
++                        self.max_min16(false, t, third)
++                    }
++                    _ => self.med3_16(a, b, third),
++                }
++            }
++        };
++        let r = if v.clamp { self.clamp16(r) } else { r };
++        self.write_half(inst, r, guard)
++    }
++
++    /// One half of a packed f16 operation (`add_f16`, `mul_f16`, `min_f16`,
++    /// `max_f16`, `fma_f16`/`fmac_f16`) in `half`, of sources given as bits
++    /// with their neg modifiers applied.
++    pub(super) fn packed16_native(&mut self, op: &str, xs: &[V], clamp: bool) -> V {
++        let r = match op {
++            "add_f16" => self.half_bin(Bin::Add, xs[0], xs[1]),
++            "mul_f16" => self.half_bin(Bin::Mul, xs[0], xs[1]),
++            "min_f16" => self.max_min16(false, xs[0], xs[1]),
++            "max_f16" => self.max_min16(true, xs[0], xs[1]),
++            _ => self.fma16(xs[0], xs[1], xs[2]),
++        };
++        if clamp { self.clamp16(r) } else { r }
++    }
++}
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 2370e0c6..ac943063 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -132,7 +132,7 @@ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use bitcode::census;
+ pub use sampler::StaticSampler;
+-pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
++pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_native16, set_host_rdna, with_pixel_mask, with_program};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
+@@ -470,6 +470,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
+     }
+     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
+     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
++    out.push(u8::from(lower::host_native16()));
+     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
+     out.extend_from_slice(&shader::raw_views().to_le_bytes());
+     out.extend_from_slice(&loop_limit().to_le_bytes());
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index 0b0a9e35..770720c6 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -149,6 +149,10 @@ pub(crate) mod flags {
+     pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
+     pub const RAW_BUFFERS: u64 = 1 << 4;
+     pub const DOUBLES: u64 = 1 << 2;
++    /// 16-bit types are used; with [`NATIVE_LOW_PRECISION`], as native
++    /// 16-bit ones (SM 6.2), not minimum precision.
++    pub const LOW_PRECISION: u64 = 1 << 5;
++    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
+     pub const STENCIL_REF: u64 = 1 << 11;
+     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+     /// Unordered views in a vertex, geometry or mesh program.
+@@ -635,11 +639,13 @@ impl Shader {
+                 (flags::RESOURCE_HEAP, used.heap_views),
+                 (flags::SAMPLER_HEAP, used.heap_samplers),
+                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
++                (flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION, used.native16),
+             ] {
+                 if !used {
+                     self.flags &= !flag;
+                 }
+             }
++            self.m.native16 &= used.native16;
+         }
+         // Unordered views outside pixel and compute programs (memory by
+         // address), as DXC counts them: ranges declared below, not views
+@@ -994,6 +1000,9 @@ impl Shader {
+         if self.flags & flags::BARYCENTRICS != 0 {
+             features |= 0x2_0000;
+         }
++        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
++            features |= 0x4_0000;
++        }
+         if self.flags & flags::RESOURCE_HEAP != 0 {
+             features |= 0x200_0000;
+         }
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index 6c8c8fc1..4825f75c 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -2827,3 +2827,4 @@ fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
+ }
+ 
+ mod cost_checks;
++mod native16;
+diff --git a/crates/victory-shader/src/emit/valu_tests/native16.rs b/crates/victory-shader/src/emit/valu_tests/native16.rs
+new file mode 100644
+index 00000000..abc3fd54
+--- /dev/null
++++ b/crates/victory-shader/src/emit/valu_tests/native16.rs
+@@ -0,0 +1,445 @@
++//! The console's f16 arithmetic in native `half` (`lower/half.rs`), on the
++//! adapters that run 16-bit operations: sums, differences, products and
++//! fused multiply-adds against an exact model (integers in units of 2^-48,
++//! rounded once), minima, maxima and medians against the f32 path, and the
++//! 16-bit flags declared only where `half` is used.
++
++use super::*;
++
++/// `f` with the host's native 16-bit operations on or off, on this thread.
++fn with_native16<R>(on: bool, f: impl FnOnce() -> R) -> R {
++    let was = lower::TEST_NATIVE16.replace(Some(on));
++    let r = f();
++    lower::TEST_NATIVE16.set(was);
++    r
++}
++
++/// Of `devices`, those that run native 16-bit operations.
++fn native_devices(devices: &[(&'static str, bool)]) -> Vec<(&'static str, bool)> {
++    devices
++        .iter()
++        .copied()
++        .filter(|&(label, warp)| {
++            let on = Host::new(warp).is_ok_and(|h| h.native16());
++            if !on {
++                eprintln!("{label}: no native 16-bit operations; skipped");
++            }
++            on
++        })
++        .collect()
++}
++
++/// VOP3P `op vdst, src0, src1, src2` with op_sel_hi on for every source.
++const fn vop3p(op: u8, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
++    [
++        0xCC00_0000 | (op as u32 & 0x7F) << 16 | 1 << 14 | vdst as u32,
++        3 << 27 | (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
++    ]
++}
++
++/// The f16 `bits` as a signed count of 2^-24 (finite values only).
++fn units(bits: u32) -> i128 {
++    let (e, m) = (bits >> 10 & 0x1F, i128::from(bits & 0x3FF));
++    let x = if e == 0 { m } else { (m | 0x400) << (e - 1) };
++    if bits & 0x8000 != 0 { -x } else { x }
++}
++
++/// The f16 nearest (ties to even) to `n` × 2^-48, or toward zero; `neg_zero`
++/// is the sign of an exact zero.
++fn round16(n: i128, nearest: bool, neg_zero: bool) -> u32 {
++    if n == 0 {
++        return if neg_zero { 0x8000 } else { 0 };
++    }
++    let sign = if n < 0 { 0x8000 } else { 0 };
++    let mag = n.unsigned_abs();
++    let e = 127 - mag.leading_zeros() as i32 - 48;
++    // The f16 spacing at that exponent, as a power of two of 2^-48.
++    let q = (e.max(-14) - 10 + 48) as u32;
++    let (k, rest) = (mag >> q, mag & ((1u128 << q) - 1));
++    let half = 1u128 << (q - 1);
++    let k = if nearest && (rest > half || rest == half && k & 1 == 1) {
++        k + 1
++    } else {
++        k
++    };
++    let v = k << q;
++    if v == 0 {
++        return sign;
++    }
++    let e = 127 - v.leading_zeros() as i32 - 48;
++    let bits = if e > 15 {
++        if nearest { 0x7C00 } else { 0x7BFF }
++    } else if e < -14 {
++        (v >> 24) as u32
++    } else {
++        ((e + 15) as u32) << 10 | (v >> (e + 38)) as u32 & 0x3FF
++    };
++    sign | bits
++}
++
++/// `a * b + c` of f16 bits, rounded once.
++fn fma_model(a: u32, b: u32, c: u32, nearest: bool) -> u32 {
++    let ab = units(a) * units(b);
++    let neg_zero = ab == 0 && units(c) == 0 && (a ^ b) & 0x8000 != 0 && c & 0x8000 != 0;
++    round16(ab + units(c) * (1 << 24), nearest, neg_zero)
++}
++
++fn add_model(a: u32, b: u32, nearest: bool) -> u32 {
++    fma_model(a, 0x3C00, b, nearest)
++}
++
++fn mul_model(a: u32, b: u32) -> u32 {
++    fma_model(a, b, 0x8000, true)
++}
++
++/// `n` finite f16 values (denormals included) in sequence, either sign.
++fn random_halves(n: usize, seed: u64) -> Vec<u32> {
++    let mut x = seed;
++    (0..n)
++        .map(|_| {
++            x ^= x << 13;
++            x ^= x >> 7;
++            x ^= x << 17;
++            let e = (x >> 16) as u32 % 31;
++            x as u32 & 0x83FF | e << 10
++        })
++        .collect()
++}
++
++/// The inputs #2384 found to tell one rounding of a 16-bit multiply-add from
++/// two (on an RTX 4070 Ti and RTX 5080), and the result rounded once. The
++/// third also cancels.
++const FMA_CASES: &[[u32; 4]] = &[
++    [0x3C01, 0x3E00, 0x8001, 0x3E01],
++    [0x3C03, 0x3E00, 0x0001, 0x3E05],
++    [0x3C01, 0x3E00, 0xBE00, 0x1600],
++    [0x6401, 0x3E00, 0x8400, 0x6601],
++    [0x6403, 0x3E00, 0x0400, 0x6605],
++];
++
++#[test]
++fn the_model_rounds_the_2384_cases_once() {
++    for &[a, b, c, want] in FMA_CASES {
++        assert_eq!(fma_model(a, b, c, true), want, "{a:04x} {b:04x} {c:04x}");
++    }
++    assert_eq!(add_model(0x3C00, 0x3C00, true), 0x4000);
++    assert_eq!(add_model(0x7BFF, 0x7BFF, true), 0x7C00);
++    assert_eq!(add_model(0x7BFF, 0x7BFF, false), 0x7BFF);
++    assert_eq!(add_model(0x0001, 0x8001, true), 0, "an exact zero is +0");
++    assert_eq!(add_model(0x8000, 0x8000, true), 0x8000);
++    assert_eq!(mul_model(0x0001, 0x3800), 0, "2^-25 ties to even: 0");
++    assert_eq!(mul_model(0x0003, 0x3800), 0x0002, "1.5 units ties to 2");
++}
++
++/// Sums, differences and products natively on every adapter with 16-bit
++/// operations, fused multiply-adds (`v_fma_f16`, `v_fmac_f16`,
++/// `v_pk_fma_f16`) on the hardware one (WARP rounds its 16-bit `FMad` in f32
++/// first): each the exact result rounded once to nearest even.
++#[test]
++fn native_f16_arithmetic_rounds_once_to_nearest_even() {
++    let all = native_devices(&[("hardware", false), ("warp", true)]);
++    let hardware = native_devices(&[("hardware", false)]);
++    let (a, b, c) = (
++        random_halves(192, 0x2545_F491),
++        random_halves(192, 0x9E37_79B9),
++        random_halves(192, 0x7F4A_7C15),
++    );
++    let random: Vec<[u32; 4]> = (0..a.len()).map(|i| [a[i], b[i], c[i], 0]).collect();
++    let mut fused = random.clone();
++    fused.extend(FMA_CASES.iter().map(|&[a, b, c, _]| [a, b, c, 0]));
++    type Model = fn([u32; 4]) -> u32;
++    let cases: [(&str, Vec<u32>, Model, bool); 6] = [
++        (
++            "v_add_f16",
++            vec![vop2(0x32, 0, vgpr(1), 2)],
++            |i| add_model(i[0], i[1], true),
++            false,
++        ),
++        (
++            "v_sub_f16",
++            vec![vop2(0x33, 0, vgpr(1), 2)],
++            |i| add_model(i[0], i[1] ^ 0x8000, true),
++            false,
++        ),
++        (
++            "v_subrev_f16",
++            vec![vop2(0x34, 0, vgpr(1), 2)],
++            |i| add_model(i[1], i[0] ^ 0x8000, true),
++            false,
++        ),
++        (
++            "v_mul_f16",
++            vec![vop2(0x35, 0, vgpr(1), 2)],
++            |i| mul_model(i[0], i[1]),
++            false,
++        ),
++        (
++            "v_fma_f16",
++            vop3(0x34B, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
++            |i| fma_model(i[0], i[1], i[2], true),
++            true,
++        ),
++        (
++            "v_fmac_f16",
++            vec![vop1(0x01, 0, vgpr(3)), vop2(0x36, 0, vgpr(1), 2)],
++            |i| fma_model(i[0], i[1], i[2], true),
++            true,
++        ),
++    ];
++    for (name, body, model, is_fused) in cases {
++        let shader = with_native16(true, || build_valu_cs(&body));
++        let inputs = if is_fused { &fused } else { &random };
++        let devices = if is_fused { &hardware } else { &all };
++        if devices.is_empty() {
++            continue;
++        }
++        run_cases_on(&shader, inputs, devices, |backend, _, i, got| {
++            let want = model(i);
++            assert_eq!(
++                got & 0xFFFF,
++                want,
++                "{backend}: {name}({:04x}, {:04x}, {:04x})",
++                i[0],
++                i[1],
++                i[2]
++            );
++        });
++    }
++    // Packed: both halves, each its own operands.
++    let packed: Vec<[u32; 4]> = random

@@ -1,0 +1,434 @@
+From 68ccdde7aceb9871e32d364c7eb72439b5ab6c3f Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:09:30 +0300
+Subject: [PATCH] Retire native bindings when title allocations change
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index ca78506e..29a002ae 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -201,6 +201,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     let mut alias_addresses = 0;
+     let mut alias_extents = 0;
+     let mut tops = 0;
++    let allocation_epoch = native_scene::allocation_epoch();
+     for i in 0..count {
+         let Some(raw) = descs.checked_add((i * stride) as u64).and_then(|at| title_bytes(at, stride)) else { continue };
+         let Some(desc) = BuildDesc::parse(&raw) else { continue };
+@@ -290,7 +291,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                     let supplemental = credit.is_some();
+                     let mut evidence = BuildEvidence::Limited;
+                     if targeted || slot.is_some() || supplemental {
+-                        match record(list, state, &samples, Some((at, span)), credit) {
++                        match record(list, state, &samples, Some((at, span, allocation_epoch)), credit) {
+                             Ok(()) => {
+                                 if supplemental {
+                                     static COPIES: AtomicU32 = AtomicU32::new(0);
+@@ -410,7 +411,7 @@ impl PreparedGeometry {
+ 
+ fn record(
+     list: &HostList, state: &crate::draw::State, samples: &[Sample],
+-    origin: Option<(u64, Extent)>, credit: Option<CopyBuildCredit>,
++    origin: Option<(u64, Extent, u64)>, credit: Option<CopyBuildCredit>,
+ ) -> Result<(), &'static str> {
+     let heap = super::native_scene::view_heap(state).ok_or("heap")?;
+     let host = host().ok_or("device")?;
+@@ -433,7 +434,7 @@ fn record(
+     for output in &outputs {
+         output.append_ranges(&mut ranges);
+     }
+-    if let Some((at, _)) = origin {
++    if let Some((at, ..)) = origin {
+         ranges.push((at, 64));
+     }
+     let status = host.uav_buffer(16).ok_or("status-output")?;
+@@ -458,7 +459,7 @@ fn record(
+         let decode_time = crate::cardmeter::begin_named(l, "native RT BLAS geometry decode");
+         for (geometry, output) in outputs.iter().enumerate() {
+             l.ResourceBarrier(&[transition(&output.index, common, uav), transition(&output.position, common, uav)]);
+-            let original = if geometry == 0 { origin.map_or(0, |(at, _)| at) } else { 0 };
++            let original = if geometry == 0 { origin.map_or(0, |(at, _, _)| at) } else { 0 };
+             decoder.record(l, &heap.heap, &output.layout(&pages, original), pages.directory, [
+                 output.index.GetGPUVirtualAddress(), output.position.GetGPUVirtualAddress(), status.GetGPUVirtualAddress(),
+             ]);
+@@ -470,7 +471,7 @@ fn record(
+             Ok(bottom) => {
+                 list.keep(&bottom.structure);
+                 list.keep(&bottom.scratch);
+-                origin.map(|(at, span)| super::native_scene::prepare_bottom(list, at, span, bottom.structure))
++                origin.map(|(at, span, epoch)| super::native_scene::prepare_bottom(list, at, span, epoch, bottom.structure))
+             }
+             Err(error) => {
+                 tracing::info!(%error, "bvh private native build unavailable");
+@@ -490,7 +491,7 @@ fn record(
+     };
+     list.keep(&status);
+     list.keep(&heap.heap);
+-    if let Some((at, span)) = origin
++    if let Some((at, span, _)) = origin
+         && completion.is_none()
+     {
+         super::native_scene::forget(list, at, span.bytes());
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 1d9e9a78..90b3ff03 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -1,9 +1,45 @@
+ //! Published native structures keyed by the title's acceleration-structure
+ //! addresses. Mutations must be applied in observed GPU submission order.
+ 
+-use std::collections::{BTreeMap, BTreeSet};
++use std::collections::{BTreeMap, BTreeSet, VecDeque};
+ use std::sync::{Arc, OnceLock, Weak};
+ 
++/// Last changes of title allocation ownership. A command recorded before
++/// a change cannot claim a binding in the memory that replaced it.
++#[derive(Default)]
++pub(super) struct AllocationEpochs {
++    now: u64,
++    discarded_through: u64,
++    changed: VecDeque<(u64, std::ops::Range<u64>)>,
++}
++
++impl AllocationEpochs {
++    const CAPACITY: usize = 4096;
++
++    pub(super) fn capture(&self) -> u64 {
++        self.now
++    }
++
++    pub(super) fn changed(&mut self, range: std::ops::Range<u64>) {
++        if self.changed.len() == Self::CAPACITY
++            && let Some((discarded, _)) = self.changed.pop_front()
++        {
++            self.discarded_through = discarded;
++        }
++        self.now += 1;
++        self.changed.push_back((self.now, range));
++    }
++
++    pub(super) fn still_owned(&self, epoch: u64, address: u64, bytes: u64) -> bool {
++        if epoch < self.discarded_through {
++            return false;
++        }
++        let end = address.saturating_add(bytes);
++        self.changed.iter().rev().take_while(|(at, _)| *at > epoch)
++            .all(|(_, changed)| changed.end <= address || end <= changed.start)
++    }
++}
++
+ pub(super) struct Pending<Resource>(Weak<OnceLock<Resource>>);
+ 
+ impl<Resource> Pending<Resource> {
+@@ -167,6 +203,10 @@ impl<Resource: Clone> Bindings<Resource> {
+         self.entries.contains_key(&address)
+     }
+ 
++    pub(super) fn span(&self, address: u64) -> Option<u64> {
++        self.entries.get(&address).map(|entry| entry.end - address)
++    }
++
+     pub(super) fn exact_len(&self) -> usize {
+         self.entries.values().filter(|entry| entry.confirmed_bytes.is_some() && entry.native.get().is_some()).count()
+     }
+@@ -217,6 +257,31 @@ mod tests {
+     use super::*;
+     use std::sync::Arc;
+ 
++    #[test]
++    fn retirement_rejects_old_recordings_only_for_affected_ranges() {
++        let mut epochs = AllocationEpochs::default();
++        let old = epochs.capture();
++        epochs.changed(0x1000..0x2000);
++        assert!(!epochs.still_owned(old, 0x0f00, 0x200));
++        assert!(!epochs.still_owned(old, 0x1f00, 0x200));
++        assert!(epochs.still_owned(old, 0x2000, 0x100));
++        assert!(epochs.still_owned(epochs.capture(), 0x1800, 0x100));
++    }
++
++    #[test]
++    fn overwritten_retirement_history_refuses_an_unprovable_generation() {
++        let mut epochs = AllocationEpochs::default();
++        let old = epochs.capture();
++        epochs.changed(10..20);
++        let newer = epochs.capture();
++        for _ in 0..AllocationEpochs::CAPACITY {
++            epochs.changed(30..40);
++        }
++        assert!(!epochs.still_owned(old, 10, 1));
++        assert!(epochs.still_owned(newer, 10, 1));
++        assert!(!epochs.still_owned(newer, 30, 1));
++    }
++
+     #[test]
+     fn late_results_cannot_resurrect_a_superseded_destination() {
+         let mut table = Bindings::new();
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 4ddb24e4..e673de6a 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -3,7 +3,7 @@
+ //! entire pass and the native shader binding is available.
+ 
+ use super::instance_commands::InstanceRebinder;
+-use super::native_bindings::{Bindings, Extent, Pending};
++use super::native_bindings::{AllocationEpochs, Bindings, Extent, Pending};
+ use super::native_tlas::TopLevel;
+ use super::Inputs;
+ use crate::host::{HostList, host, transition};
+@@ -104,6 +104,7 @@ impl SceneCadence {
+ 
+ struct Ledger {
+     generation: u64,
++    allocation_epochs: AllocationEpochs,
+     bindings: Bindings<ID3D12Resource>,
+     copy_origins: HashMap<u64, CopyOrigin>,
+     build_origins: HashMap<u64, BuildEvidence>,
+@@ -123,6 +124,14 @@ impl Ledger {
+             self.build_origins.insert(at, evidence);
+         }
+     }
++
++    fn forget_range(&mut self, at: u64, bytes: u64) {
++        let before = self.bindings.len();
++        self.bindings.forget_range(at, bytes);
++        if before != self.bindings.len() {
++            self.generation = self.generation.wrapping_add(1);
++        }
++    }
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -134,7 +143,8 @@ struct CopyOrigin {
+ 
+ static LEDGER: LazyLock<Mutex<Ledger>> =
+     LazyLock::new(|| Mutex::new(Ledger {
+-        generation: 0, bindings: Bindings::new(), copy_origins: HashMap::new(),
++        generation: 0, allocation_epochs: AllocationEpochs::default(),
++        bindings: Bindings::new(), copy_origins: HashMap::new(),
+         build_origins: HashMap::new(),
+     }));
+ 
+@@ -142,17 +152,51 @@ fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
+     LEDGER.lock().unwrap_or_else(|error| error.into_inner())
+ }
+ 
+-pub(super) fn enabled() -> bool {
++pub(crate) fn enabled() -> bool {
+     static ENABLED: OnceLock<bool> = OnceLock::new();
+     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_BVH_NATIVE_SCENE").is_some_and(|v| v == "1"))
+ }
+ 
++pub(super) fn allocation_epoch() -> u64 {
++    ledger().allocation_epochs.capture()
++}
++
++/// Retire the guest mapping immediately. An already recorded GPU consumer
++/// keeps its own references to the native structures until its fence.
++pub(crate) fn retire_guest_memory(at: u64, bytes: u64) {
++    let range = at.max(1 << 32)..at.saturating_add(bytes).min(1 << 40);
++    if range.is_empty() {
++        return;
++    }
++    let mut state = ledger();
++    let before = state.bindings.len();
++    state.forget_range(range.start, range.end - range.start);
++    state.allocation_epochs.changed(range);
++    let retired = before - state.bindings.len();
++    if retired != 0 {
++        static RETIRED: AtomicU32 = AtomicU32::new(0);
++        let previous = RETIRED.fetch_add(retired as u32, Relaxed);
++        if previous == 0 || previous / 128 < (previous + retired as u32) / 128 {
++            tracing::info!(total = previous + retired as u32, "bvh native bindings retired with guest allocations");
++        }
++    }
++}
++
+ fn tracks_copy(to: u64, from: u64, bytes: u64) -> bool {
+     enabled() && bytes != 0 && (to >= 1 << 32 || from >= 1 << 32)
+ }
+ 
+-fn copy_binding(to: u64, from: u64, bytes: u64) -> bool {
++fn copy_binding(to: u64, from: u64, bytes: u64, epoch: Option<u64>) -> bool {
+     let mut state = ledger();
++    if let Some(epoch) = epoch {
++        if !state.allocation_epochs.still_owned(epoch, to, bytes) {
++            return false;
++        }
++        if !state.allocation_epochs.still_owned(epoch, from, bytes) {
++            state.forget_range(to, bytes);
++            return false;
++        }
++    }
+     let before = state.bindings.len();
+     let copied = state.bindings.copy(to, from, bytes);
+     if copied || before != state.bindings.len() {
+@@ -163,7 +207,8 @@ fn copy_binding(to: u64, from: u64, bytes: u64) -> bool {
+ 
+ pub(crate) fn copy(list: &HostList, to: u64, from: u64, bytes: u64) {
+     if tracks_copy(to, from, bytes) {
+-        list.defer_host(move || { copy_binding(to, from, bytes); });
++        let epoch = allocation_epoch();
++        list.defer_host(move || { copy_binding(to, from, bytes, Some(epoch)); });
+     }
+ }
+ 
+@@ -173,10 +218,11 @@ pub(crate) fn copy_addresses(list: Option<&HostList>, to: u64, from: u64, bytes:
+     if !tracks_copy(to, from, bytes) {
+         return;
+     }
++    let epoch = list.map(|_| allocation_epoch());
+     let update = move || {
+         static COPIES: AtomicU32 = AtomicU32::new(0);
+         static ALIASES: AtomicU32 = AtomicU32::new(0);
+-        let aliased = copy_binding(to, from, bytes);
++        let aliased = copy_binding(to, from, bytes, epoch);
+         let copies = COPIES.fetch_add(1, Relaxed) + 1;
+         let aliases = if aliased { ALIASES.fetch_add(1, Relaxed) + 1 } else { ALIASES.load(Relaxed) };
+         if copies.is_power_of_two() || (aliased && aliases.is_power_of_two()) {
+@@ -194,15 +240,24 @@ pub(crate) fn copy_addresses(list: Option<&HostList>, to: u64, from: u64, bytes:
+ /// compacted extent remains provisional and blocks full-scene acceptance.
+ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u64, mode: u32) {
+     let valid = |at: u64| (1 << 32..1 << 40).contains(&at) && at.is_multiple_of(256);
+-    if mode > 1 || to == from || !valid(to) || !valid(from) {
++    if !enabled() || mode > 1 || to == from || !valid(to) || !valid(from) {
+         return;
+     }
++    let epoch = allocation_epoch();
+     crate::list::external(this, Box::new(move |list, _| {
+         list.defer_host(move || {
+             static COPIES: AtomicU32 = AtomicU32::new(0);
+             static MAPPED_SOURCES: AtomicU32 = AtomicU32::new(0);
+             let (aliased, missing_source, unique) = {
+                 let mut state = ledger();
++                let span = state.bindings.span(from).unwrap_or(Extent::AddressOnly.bytes());
++                if !state.allocation_epochs.still_owned(epoch, to, span) {
++                    return;
++                }
++                if !state.allocation_epochs.still_owned(epoch, from, span) {
++                    state.forget_range(to, span);
++                    return;
++                }
+                 let missing_source = !state.bindings.contains(from);
+                 let before = state.bindings.len();
+                 let aliased = state.bindings.copy_structure(to, from, mode == 1, MAX_BINDINGS);
+@@ -242,16 +297,16 @@ pub(super) fn forget_bottom(list: &HostList, at: u64, bytes: u64, evidence: Buil
+ }
+ 
+ fn forget_with_evidence(list: &HostList, at: u64, bytes: u64, evidence: Option<BuildEvidence>) {
++    let epoch = allocation_epoch();
+     list.defer_host(move || {
+         let mut state = ledger();
++        if !state.allocation_epochs.still_owned(epoch, at, bytes) {
++            return;
++        }
+         if let Some(evidence) = evidence {
+             state.note_build(at, evidence);
+         }
+-        let before = state.bindings.len();
+-        state.bindings.forget_range(at, bytes);
+-        if before != state.bindings.len() {
+-            state.generation = state.generation.wrapping_add(1);
+-        }
++        state.forget_range(at, bytes);
+     });
+ }
+ 
+@@ -264,7 +319,7 @@ enum Flight {
+ /// Each recording owns one proof. If the same recording runs again, a
+ /// readback cannot identify which submission produced the bytes.
+ pub(super) fn prepare_bottom(
+-    list: &HostList, at: u64, extent: Extent, resource: ID3D12Resource,
++    list: &HostList, at: u64, extent: Extent, epoch: u64, resource: ID3D12Resource,
+ ) -> impl Fn(u32, u32, u64) + Send + Sync + 'static {
+     let bytes = extent.bytes();
+     let flight = Arc::new(Mutex::new(Flight::Unsent));
+@@ -272,6 +327,10 @@ pub(super) fn prepare_bottom(
+     list.defer_host(move || {
+         let mut phase = sent.lock().unwrap_or_else(|e| e.into_inner());
+         let mut state = ledger();
++        if !state.allocation_epochs.still_owned(epoch, at, bytes) {
++            *phase = Flight::Used;
++            return;
++        }
+         state.bindings.forget_range(at, bytes);
+         state.generation = state.generation.wrapping_add(1);
+         let prior = std::mem::replace(&mut *phase, Flight::Used);
+@@ -578,11 +637,22 @@ mod tests {
+         if std::env::var_os("VICTORY_TEST_BVH_DXC").is_none() {
+             return;
+         }
++        assert_native_publication(0x1_2000_0000, false);
++    }
++
++    #[test]
++    fn gpu_readback_does_not_publish_a_recording_after_address_retirement() {
++        if std::env::var_os("VICTORY_TEST_BVH_DXC").is_none() {
++            return;
++        }
++        assert_native_publication(0x1_2001_0000, true);
++    }
++
++    fn assert_native_publication(guest: u64, retire: bool) {
+         let host = host().expect("D3D12");
+         let list = host.new_list().expect("command list");
+-        let guest = 0x1_2000_0000;
+         let resource = host.uav_buffer(256).expect("identity of synthetic native buffer");
+-        let publish = prepare_bottom(&list, guest, Extent::Confirmed(256), resource.clone());
++        let publish = prepare_bottom(&list, guest, Extent::Confirmed(256), allocation_epoch(), resource.clone());
+         let back = crate::texback::take_read_back(host, 16).expect("status readback");
+         let (upload, mapped) = list.upload(host, 16).expect("status upload");
+         // SAFETY: the two resources are both retained by the recorded list.
+@@ -592,12 +662,15 @@ mod tests {
+             list.list.CopyBufferRegion(back.resource(), 0, &upload, 0, 16);
+         }
+         list.defer_bvh_status(back, publish);
++        if retire {
++            retire_guest_memory(guest, 256);
++        }
+         assert!(ledger().bindings.snapshot().iter().all(|(address, _)| *address != guest));
+         list.close();
+         host.execute_sync_internal(&list);
+         let mut state = ledger();
+         let found = state.bindings.snapshot();
+-        assert!(found.iter().any(|(address, native)| *address == guest && *native == resource));
++        assert_eq!(found.iter().any(|(address, native)| *address == guest && *native == resource), !retire);
+         state.bindings.forget_range(guest, 256);
+     }
+ }
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 18b26ed9..ec24140e 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -3811,6 +3811,9 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
+ /// neither guarded nor writable) and a kernel read into it fail, so the
+ /// write access is given back.
+ pub fn title_memory_remapped(at: usize, len: usize) {
++    if crate::dxr::native_scene::enabled() {
++        crate::dxr::native_scene::retire_guest_memory(at as u64, len as u64);
++    }
+     crate::texback::remapped(at, len);
+     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+ }
+@@ -3821,6 +3824,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
+ /// before the unmapping would leave the address guarded, clean and known by
+ /// its bits ([`PUBLISHED`]) with no view behind it.
+ pub fn title_memory_unmapping(at: usize, len: usize) {
++    if crate::dxr::native_scene::enabled() {
++        crate::dxr::native_scene::retire_guest_memory(at as u64, len as u64);
++    }
+     crate::texback::remapped(at, len);
+     let mut g = title_memory_changed(at, len);
+     if CHANGING.get().0 && len != 0 {
+@@ -3845,6 +3851,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
+ /// was noted of its blocks (guarded, clean, absent) would be taken for true
+ /// of the next memory at the address.
+ pub fn title_memory_freed(at: usize, len: usize) {
++    if crate::dxr::native_scene::enabled() {
++        let bytes = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
++        crate::dxr::native_scene::retire_guest_memory(at as u64, bytes as u64);
++    }
+     let ro_len = if len != 0 {
+         len
+     } else if crate::shadow::has_gpu_readonly_from(at) {

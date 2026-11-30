@@ -1,0 +1,593 @@
+From 24d477e6f557d4a09e00feed77057905243cc6e7 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:14:26 +0300
+Subject: [PATCH] Check common header bounds for live updateable BLAS
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 4ddb24e4..64990835 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -201,6 +201,8 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+         list.defer_host(move || {
+             static COPIES: AtomicU32 = AtomicU32::new(0);
+             static MAPPED_SOURCES: AtomicU32 = AtomicU32::new(0);
++            static CLONES: AtomicU32 = AtomicU32::new(0);
++            static LINKED_CLONES: AtomicU32 = AtomicU32::new(0);
+             let (aliased, missing_source, unique) = {
+                 let mut state = ledger();
+                 let missing_source = !state.bindings.contains(from);
+@@ -225,8 +227,11 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+             let copies = COPIES.fetch_add(1, Relaxed) + 1;
+             let mapped_sources = if aliased { MAPPED_SOURCES.fetch_add(1, Relaxed) + 1 }
+                 else { MAPPED_SOURCES.load(Relaxed) };
++            let clones = if mode == 0 { CLONES.fetch_add(1, Relaxed) + 1 } else { CLONES.load(Relaxed) };
++            let linked_clones = if mode == 0 && aliased { LINKED_CLONES.fetch_add(1, Relaxed) + 1 }
++                else { LINKED_CLONES.load(Relaxed) };
+             if copies.is_power_of_two() || (aliased && mapped_sources.is_power_of_two()) {
+-                tracing::info!(copies, mapped_sources, unique, "bvh builder structure copies");
++                tracing::info!(copies, mapped_sources, clones, linked_clones, unique, "bvh builder structure copies");
+             }
+         });
+         false
+@@ -506,15 +511,16 @@ fn record_scene(
+             rebuild_sources.extend_from_slice(requests);
+             REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember(crate::frame::current(), &rebuild_sources);
+         }
+-        let &(header_unavailable, header_invalid, header_packed, header_expanded) =
++        let &(header_unavailable, header_invalid, header_packed, expanded) =
+             header_counts.get().unwrap_or(&(0, 0, 0, 0));
++        let (header_expanded, header_live_updateable) = (expanded & 0xffff, expanded >> 16);
+         let [a, b, c, d] = header_reasons.get().copied().unwrap_or([0; 4]);
+         let (header_zero, header_other_type) = (a & 0xffff, a >> 16);
+         let (header_size, header_updatable) = (b & 0xffff, b >> 16);
+         let (header_compressed, header_kdop) = (c & 0xffff, c >> 16);
+         let (header_remap, header_layout) = (d & 0xffff, d >> 16);
+         tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
+-            header_unavailable, header_invalid, header_packed, header_expanded,
++            header_unavailable, header_invalid, header_packed, header_expanded, header_live_updateable,
+             header_zero, header_other_type, header_size, header_updatable, header_compressed, header_kdop, header_remap, header_layout,
+             sampled_ready = sampled.ready, sampled_pending = sampled.pending,
+             sampled_interior = sampled.interior, sampled_absent = sampled.absent, sampled_copy_destination,
+diff --git a/crates/victory-gpu/src/dxr/rebind_instances.hlsl b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+index 51ee9159..63362e62 100644
+--- a/crates/victory-gpu/src/dxr/rebind_instances.hlsl
++++ b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+@@ -54,9 +54,10 @@ bool load_guest(uint offset, out uint4 value)
+ #if DXR_HEADER_CENSUS
+ // Count header observations for provisional references. This never changes
+ // the accepted range or whether a scene can be used by the renderer.
+-uint header_class(uint2 address, out uint reason)
++uint header_class(uint2 address, out uint reason, out bool updatable)
+ {
+     reason = 0;
++    updatable = false;
+     uint4 first;
+     if (!load_guest_at(address, 0, first))
+         return 0;
+@@ -73,10 +74,7 @@ uint header_class(uint2 address, out uint reason)
+         reason = 2;
+         return 1;
+     }
+-    if ((flags & 0x00040000u) != 0) {
+-        reason = 3;
+-        return 1;
+-    }
++    updatable = (flags & 0x00040000u) != 0;
+     if ((flags & 0x00010000u) != 0) {
+         reason = 4;
+         return 1;
+@@ -85,8 +83,13 @@ uint header_class(uint2 address, out uint reason)
+         reason = 5;
+         return 1;
+     }
+-    if ((flags & 0x01000000u) != 0)
++    if ((flags & 0x01000000u) != 0) {
++        if (updatable) {
++            reason = 3;
++            return 1;
++        }
+         return 2;
++    }
+ 
+     uint4 layout, terminal;
+     if (!load_guest_at(address, 32, layout) || !load_guest_at(address, 48, terminal))
+@@ -200,8 +203,10 @@ void main(uint3 thread : SV_DispatchThreadID)
+ #if DXR_HEADER_CENSUS
+         if (unverified) {
+             uint reason;
+-            uint kind = header_class(tail.zw, reason);
+-            status.InterlockedAdd(16 + 4 * kind, 1, previous);
++            bool updatable;
++            uint kind = header_class(tail.zw, reason, updatable);
++            uint count = 1 + (uint(kind == 3 && updatable) << 16);
++            status.InterlockedAdd(16 + 4 * kind, count, previous);
+             if (kind == 1)
+                 status.InterlockedAdd(32 + 4 * (reason >> 1), 1u << (16 * (reason & 1)), previous);
+         }
+From db0ecb08c7af06f3b255ea9c86cbb37157153722 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:25:12 +0300
+Subject: [PATCH] Reserve bounded native builds for fresh geometry without size
+ queries
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 29a002ae..4b826f03 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -127,13 +127,14 @@ enum SceneWork {
+         address: u64,
+         extent: Extent,
+         requested: bool,
+-        compaction: bool,
++        extra_capacity: u32,
+     },
+     Top(Inputs, u64, u64),
+     Forget(u64, u64, super::native_scene::BuildEvidence),
+ }
+ 
+ const COMPACTION_IN_FLIGHT: u32 = 256;
++const FRESH_IN_FLIGHT: u32 = 64;
+ static COMPACTION_PENDING: AtomicU32 = AtomicU32::new(0);
+ 
+ struct CopyBuildCredit {
+@@ -141,8 +142,8 @@ struct CopyBuildCredit {
+ }
+ 
+ impl CopyBuildCredit {
+-    fn acquire() -> Option<Self> {
+-        COMPACTION_PENDING.fetch_update(Relaxed, Relaxed, |n| (n < COMPACTION_IN_FLIGHT).then_some(n + 1)).ok()?;
++    fn acquire(capacity: u32) -> Option<Self> {
++        COMPACTION_PENDING.fetch_update(Relaxed, Relaxed, |n| (n < capacity).then_some(n + 1)).ok()?;
+         Some(Self { returned: AtomicBool::new(false) })
+     }
+ 
+@@ -159,8 +160,11 @@ impl Drop for CopyBuildCredit {
+     }
+ }
+ 
+-fn compaction_intent(desc: &BuildDesc, answered: Option<u64>) -> bool {
+-    answered.is_some() && desc.source == 0 && desc.inputs.flags & super::PERFORM_UPDATE == 0
++fn extra_capacity(desc: &BuildDesc, answered: Option<u64>) -> u32 {
++    if desc.source != 0 || desc.inputs.flags & super::PERFORM_UPDATE != 0 {
++        return 0;
++    }
++    if answered.is_some() { COMPACTION_IN_FLIGHT } else { FRESH_IN_FLIGHT }
+ }
+ 
+ // The rehydration call names an alternate CPU view of the packed model.
+@@ -253,11 +257,13 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+             work.push(SceneWork::Top(desc.inputs, desc.dest, span));
+         } else {
+             let requested = !rehydrate && native_scene::wants_rebuild(desc.dest);
+-            let compaction = !rehydrate && compaction_intent(&desc, answered);
+-            if builds >= 24 || (!requested && !compaction && counter.load(Relaxed) >= budget) {
+-                work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::Limited));
++            let extra_capacity = if rehydrate { 0 } else { extra_capacity(&desc, answered) };
++            if builds >= 24 {
++                work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::BatchLimited));
++            } else if !requested && extra_capacity == 0 && counter.load(Relaxed) >= budget {
++                work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::BudgetLimited));
+             } else if let Some(samples) = samples(&geometry) {
+-                work.push(SceneWork::Bottom { samples, address: desc.dest, extent, requested, compaction });
++                work.push(SceneWork::Bottom { samples, address: desc.dest, extent, requested, extra_capacity });
+                 builds += 1;
+             } else {
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::GeometryRejected));
+@@ -277,7 +283,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+         let mut changed = false;
+         for entry in work {
+             match entry {
+-                SceneWork::Bottom { samples, address: at, extent: span, requested, compaction } => {
++                SceneWork::Bottom { samples, address: at, extent: span, requested, extra_capacity } => {
+                     let targeted = requested && native_scene::take_rebuild(at);
+                     let slot = if targeted { None } else {
+                         counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).ok()
+@@ -285,11 +291,15 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                     if slot == Some(budget - 1) {
+                         tracing::info!(rehydrate, budget, "bvh scene build budget reached");
+                     }
+-                    let credit = if slot.is_none() && !targeted && compaction {
+-                        CopyBuildCredit::acquire()
++                    let credit = if slot.is_none() && !targeted && extra_capacity != 0 {
++                        CopyBuildCredit::acquire(extra_capacity)
+                     } else { None };
+                     let supplemental = credit.is_some();
+-                    let mut evidence = BuildEvidence::Limited;
++                    let mut evidence = if extra_capacity == 0 {
++                        BuildEvidence::BudgetLimited
++                    } else {
++                        BuildEvidence::InFlightLimited
++                    };
+                     if targeted || slot.is_some() || supplemental {
+                         match record(list, state, &samples, Some((at, span, allocation_epoch)), credit) {
+                             Ok(()) => {
+@@ -297,7 +307,14 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                                     static COPIES: AtomicU32 = AtomicU32::new(0);
+                                     let count = COPIES.fetch_add(1, Relaxed) + 1;
+                                     if count.is_power_of_two() {
+-                                        tracing::info!(count, "bvh supplemental compaction builds submitted");
++                                        tracing::info!(count, "bvh supplemental fresh builds submitted");
++                                    }
++                                    if extra_capacity == FRESH_IN_FLIGHT {
++                                        static UNHINTED: AtomicU32 = AtomicU32::new(0);
++                                        let count = UNHINTED.fetch_add(1, Relaxed) + 1;
++                                        if count.is_power_of_two() {
++                                            tracing::info!(count, "bvh supplemental builds without a compaction query submitted");
++                                        }
+                                     }
+                                 }
+                                 if targeted {
+@@ -515,12 +532,27 @@ fn record(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn only_fresh_builds_get_supplemental_gpu_capacity() {
++        let mut raw = [0; BUILD_DESC_BYTES];
++        raw[8..12].copy_from_slice(&1u32.to_le_bytes());
++        let mut desc = BuildDesc::parse(&raw).unwrap();
++        assert_eq!(extra_capacity(&desc, None), FRESH_IN_FLIGHT);
++        assert_eq!(extra_capacity(&desc, Some(512)), COMPACTION_IN_FLIGHT);
++        desc.source = 1 << 32;
++        assert_eq!(extra_capacity(&desc, Some(512)), 0);
++        desc.source = 0;
++        desc.inputs.flags = super::super::PERFORM_UPDATE;
++        assert_eq!(extra_capacity(&desc, None), 0);
++    }
++
+     #[test]
+     fn supplemental_credit_is_returned_after_gpu_or_on_abandonment() {
+-        let first = CopyBuildCredit::acquire().unwrap();
++        let first = CopyBuildCredit::acquire(1).unwrap();
++        assert!(CopyBuildCredit::acquire(1).is_none());
+         assert_eq!(COMPACTION_PENDING.load(Relaxed), 1);
+         first.finish();
+-        let second = CopyBuildCredit::acquire().unwrap();
++        let second = CopyBuildCredit::acquire(1).unwrap();
+         drop(first);
+         assert_eq!(COMPACTION_PENDING.load(Relaxed), 1);
+         drop(second);
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 8604af40..6f954663 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -112,12 +112,43 @@ struct Ledger {
+ 
+ #[derive(Clone, Copy)]
+ pub(super) enum BuildEvidence {
+-    Limited,
++    BatchLimited,
++    BudgetLimited,
++    InFlightLimited,
++    LedgerLimited,
+     GeometryRejected,
+     RecordFailed,
+     Submitted,
+ }
+ 
++#[derive(Default)]
++struct CopySourceCounts {
++    unseen: u32,
++    batch: u32,
++    budget: u32,
++    in_flight: u32,
++    ledger: u32,
++    geometry_rejected: u32,
++    record_failed: u32,
++    submitted: u32,
++}
++
++impl CopySourceCounts {
++    fn observe(&mut self, evidence: Option<BuildEvidence>) {
++        let field = match evidence {
++            None => &mut self.unseen,
++            Some(BuildEvidence::BatchLimited) => &mut self.batch,
++            Some(BuildEvidence::BudgetLimited) => &mut self.budget,
++            Some(BuildEvidence::InFlightLimited) => &mut self.in_flight,
++            Some(BuildEvidence::LedgerLimited) => &mut self.ledger,
++            Some(BuildEvidence::GeometryRejected) => &mut self.geometry_rejected,
++            Some(BuildEvidence::RecordFailed) => &mut self.record_failed,
++            Some(BuildEvidence::Submitted) => &mut self.submitted,
++        };
++        *field += 1;
++    }
++}
++
+ impl Ledger {
+     fn note_build(&mut self, at: u64, evidence: BuildEvidence) {
+         if self.build_origins.len() < MAX_BUILD_ORIGINS || self.build_origins.contains_key(&at) {
+@@ -339,7 +370,7 @@ pub(super) fn prepare_bottom(
+             state.note_build(at, if pending.is_some() { BuildEvidence::Submitted } else { BuildEvidence::RecordFailed });
+             *phase = Flight::Sent(pending);
+         } else {
+-            state.note_build(at, if matches!(prior, Flight::Unsent) { BuildEvidence::Limited } else { BuildEvidence::RecordFailed });
++            state.note_build(at, if matches!(prior, Flight::Unsent) { BuildEvidence::LedgerLimited } else { BuildEvidence::RecordFailed });
+         }
+     });
+     move |status, guest_bytes, native_bytes| {
+@@ -561,16 +592,9 @@ fn record_scene(
+             let aliased = origins.iter().filter(|origin| origin.aliased).count();
+             let sources: BTreeSet<_> = origins.iter().filter(|origin| !origin.aliased && !state.bindings.contains(origin.source))
+                 .map(|origin| origin.source).collect();
+-            let mut counts = [0; 5];
++            let mut counts = CopySourceCounts::default();
+             for origin in origins.iter().filter(|origin| !origin.aliased) {
+-                let column = match origin.source_build {
+-                    None => 0,
+-                    Some(BuildEvidence::Limited) => 1,
+-                    Some(BuildEvidence::GeometryRejected) => 2,
+-                    Some(BuildEvidence::RecordFailed) => 3,
+-                    Some(BuildEvidence::Submitted) => 4,
+-                };
+-                counts[column] += 1;
++                counts.observe(origin.source_build);
+             }
+             (sampled, origins.len(), aliased, sources.into_iter().collect::<Vec<_>>(), counts,
+                 state.build_origins.len() == MAX_BUILD_ORIGINS)
+@@ -597,9 +621,12 @@ fn record_scene(
+             sampled_ready = sampled.ready, sampled_pending = sampled.pending,
+             sampled_interior = sampled.interior, sampled_absent = sampled.absent, sampled_copy_destination,
+             sampled_copy_aliased, sampled_copy_sources_missing,
+-            source_unseen = source_builds[0], source_limited = source_builds[1],
+-            source_geometry_rejected = source_builds[2], source_record_failed = source_builds[3],
+-            source_submitted = source_builds[4], history_at_capacity,
++            source_unseen = source_builds.unseen,
++            source_limited = source_builds.batch + source_builds.budget + source_builds.in_flight + source_builds.ledger,
++            source_batch_limit = source_builds.batch, source_budget_limit = source_builds.budget,
++            source_in_flight_limit = source_builds.in_flight, source_ledger_limit = source_builds.ledger,
++            source_geometry_rejected = source_builds.geometry_rejected, source_record_failed = source_builds.record_failed,
++            source_submitted = source_builds.submitted, history_at_capacity,
+             "bvh native scene checked");
+     });
+     Some(())
+From d082cc217ca98421ee126221b0abfcde635e24d8 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:29:23 +0300
+Subject: [PATCH] Time generated inline ray queries on the private live TLAS
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 8604af40..fdf32108 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -3,6 +3,7 @@
+ //! entire pass and the native shader binding is available.
+ 
+ use super::instance_commands::InstanceRebinder;
++use super::gpu_commands::PagedDecoder;
+ use super::native_bindings::{AllocationEpochs, Bindings, Extent, Pending};
+ use super::native_tlas::TopLevel;
+ use super::Inputs;
+@@ -434,10 +435,25 @@ fn record_scene(
+             }
+         }
+     }).as_ref()?;
++    static SAMPLE_RAYS: OnceLock<Option<PagedDecoder>> = OnceLock::new();
++    let ray_kernel = SAMPLE_RAYS.get_or_init(|| {
++        let shader = include_str!("sample_scene_rays.hlsl");
++        match crate::hlsl::dxc_compile_for("native scene sample rays", shader, "main", "cs_6_5")
++            .and_then(|code| PagedDecoder::new(&host.device, &code))
++        {
++            Ok(pipeline) => Some(pipeline),
++            Err(error) => {
++                tracing::warn!(%error, "native scene sample ray pipeline unavailable");
++                None
++            }
++        }
++    }).as_ref();
+     let (mapping, mapped) = list.upload(host, entries.len() as u64 * 16)?;
+     let usage_words = entries.len().div_ceil(64);
+     let usage_bytes = (usage_words * 8) as u64;
+-    let status_bytes = 48 + usage_bytes;
++    let ray_counter_offset = 48 + usage_bytes;
++    let ray_back = ray_kernel.and_then(|_| crate::texback::take_read_back(host, 16));
++    let status_bytes = ray_counter_offset + if ray_back.is_some() { 16 } else { 0 };
+     let (zero, clear) = list.upload(host, status_bytes)?;
+     let output = host.uav_buffer(range.1)?;
+     let status = host.uav_buffer(status_bytes)?;
+@@ -488,20 +504,37 @@ fn record_scene(
+         crate::cardmeter::end(l, rebind_time);
+         l.ResourceBarrier(&[transition(&output, uav, shader_read)]);
+         let build_time = crate::cardmeter::begin_named(l, "native RT TLAS build");
+-        match TopLevel::record(&device, &native_list, output.GetGPUVirtualAddress(), input.count, status.GetGPUVirtualAddress() + 8) {
++        let scene = TopLevel::record(&device, &native_list, output.GetGPUVirtualAddress(), input.count, status.GetGPUVirtualAddress() + 8);
++        crate::cardmeter::end(l, build_time);
++        match scene {
+             Ok(scene) => {
++                if let Some(ray_kernel) = ray_kernel.filter(|_| ray_back.is_some()) {
++                    l.ResourceBarrier(&[crate::indirect::uav_barrier()]);
++                    let time = crate::cardmeter::begin_named(l, "native RT generated live scene rays");
++                    let constants = [input.count, ray_counter_offset as u32];
++                    l.SetComputeRootSignature(&ray_kernel.root);
++                    l.SetPipelineState(&ray_kernel.pipeline);
++                    l.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
++                    l.SetComputeRootShaderResourceView(1, scene.structure.GetGPUVirtualAddress());
++                    l.SetComputeRootShaderResourceView(2, output.GetGPUVirtualAddress());
++                    l.SetComputeRootUnorderedAccessView(3, status.GetGPUVirtualAddress());
++                    l.Dispatch((4 * input.count).div_ceil(64), 1, 1);
++                    crate::cardmeter::end(l, time);
++                }
+                 list.keep(&scene.structure);
+                 list.keep(&scene.scratch);
+             }
+             Err(error) => tracing::info!(%error, "bvh native scene build unavailable"),
+         }
+-        crate::cardmeter::end(l, build_time);
+         l.ResourceBarrier(&[transition(&status, uav, src), transition(&requests, uav, src)]);
+         l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
+         l.CopyBufferRegion(back.resource(), 16, &requests, 0, request_bytes);
+         l.CopyBufferRegion(back.resource(), 16 + request_bytes, &status, 48, usage_bytes);
+         l.CopyBufferRegion(header_back.resource(), 0, &status, 16, 16);
+         l.CopyBufferRegion(header_reasons_back.resource(), 0, &status, 32, 16);
++        if let Some(ray_back) = &ray_back {
++            l.CopyBufferRegion(ray_back.resource(), 0, &status, ray_counter_offset, 16);
++        }
+         l.ResourceBarrier(&[transition(&status, src, common), transition(&requests, src, common), transition(&output, shader_read, common)]);
+     }
+     list.keep(&heap.heap);
+@@ -542,6 +575,11 @@ fn record_scene(
+     list.defer_bvh_status(header_reasons_back, move |a, b, c| {
+         let _ = reasons.set([a, b, c as u32, (c >> 32) as u32]);
+     });
++    if let Some(ray_back) = ray_back {
++        list.defer_bvh_status(ray_back, |rays, hits, material_candidates| {
++            tracing::info!(rays, hits, material_candidates = material_candidates as u32, "bvh generated live scene rays completed");
++        });
++    }
+     list.defer_bvh_requests(back, request_capacity, usage_words, move |missing, counters, native_bytes, requests, used| {
+         let changed = changed_slots.get();
+         let used_changes = changed.and_then(|changed| used_slot_changes(changed, used));
+diff --git a/crates/victory-gpu/src/dxr/sample_scene_rays.hlsl b/crates/victory-gpu/src/dxr/sample_scene_rays.hlsl
+new file mode 100644
+index 00000000..6377b9f9
+--- /dev/null
++++ b/crates/victory-gpu/src/dxr/sample_scene_rays.hlsl
+@@ -0,0 +1,60 @@
++// Generated rays for timing the private native TLAS. The output is a
++// diagnostic count and does not feed a game shader or the rendered frame.
++cbuffer Probe : register(b0) {
++    uint instance_count;
++    uint counter_offset;
++};
++RaytracingAccelerationStructure scene : register(t0);
++ByteAddressBuffer instances : register(t1);
++RWByteAddressBuffer status : register(u0);
++
++groupshared uint issued;
++groupshared uint hits;
++groupshared uint any_material_candidate;
++
++[RootSignature("RootConstants(num32BitConstants=2,b0), SRV(t0), SRV(t1), UAV(u0)")]
++[numthreads(64, 1, 1)]
++void main(uint3 thread : SV_DispatchThreadID, uint local : SV_GroupIndex)
++{
++    if (local == 0) {
++        issued = 0;
++        hits = 0;
++        any_material_candidate = 0;
++    }
++    GroupMemoryBarrierWithGroupSync();
++    uint instance = thread.x / 4;
++    if (instance < instance_count) {
++        uint at = instance * 64;
++        if (any(instances.Load2(at + 56) != 0)) {
++            float3 center = asfloat(uint3(instances.Load(at + 12), instances.Load(at + 28), instances.Load(at + 44)));
++            const float3 directions[4] = {
++                float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1), float3(0, 0, -1),
++            };
++            float3 direction = directions[thread.x & 3];
++            RayDesc ray;
++            ray.Origin = center - 4.0 * direction;
++            ray.Direction = direction;
++            ray.TMin = 0.03125;
++            ray.TMax = 256.0;
++            RayQuery<RAY_FLAG_NONE> query;
++            query.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
++            bool saw_material = false;
++            while (query.Proceed()) {
++                if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
++                    saw_material = true;
++                    query.CommitNonOpaqueTriangleHit();
++                }
++            }
++            InterlockedAdd(issued, 1);
++            InterlockedAdd(hits, uint(query.CommittedStatus() == COMMITTED_TRIANGLE_HIT));
++            InterlockedAdd(any_material_candidate, uint(saw_material));
++        }
++    }
++    GroupMemoryBarrierWithGroupSync();
++    if (local == 0) {
++        uint previous;
++        status.InterlockedAdd(counter_offset, issued, previous);
++        status.InterlockedAdd(counter_offset + 4, hits, previous);
++        status.InterlockedAdd(counter_offset + 8, any_material_candidate, previous);
++    }
++}
+From 67b9c189a5b88224799884a3f24fc9f17c6841c8 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:01:01 +0300
+Subject: [PATCH] Preserve compacted BLAS producers past the ordinary batch
+ limit
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 29a002ae..0bad2fd2 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -187,6 +187,8 @@ fn packed_source_at(address: u64) -> Option<u64> {
+ 
+ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, addresses: Option<u64>, answers: &[SizeAnswer]) {
+     use super::native_scene::{self, BuildEvidence};
++    const BUILDS_PER_BATCH: u32 = 24;
++    const COMPACT_BUILDS_PER_BATCH: u32 = 16;
+     static STATIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     let rehydrate = addresses.is_some();
+@@ -195,6 +197,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     let count = count.min(4096) as usize;
+     let mut work = Vec::new();
+     let mut builds = 0;
++    let mut extra_compacts = 0;
+     let mut parsed = 0;
+     let mut have_extent = 0;
+     let mut answered_extents = 0;
+@@ -254,11 +257,18 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+         } else {
+             let requested = !rehydrate && native_scene::wants_rebuild(desc.dest);
+             let compaction = !rehydrate && compaction_intent(&desc, answered);
+-            if builds >= 24 || (!requested && !compaction && counter.load(Relaxed) >= budget) {
++            let overflow = builds >= BUILDS_PER_BATCH;
++            if (overflow && (!compaction || extra_compacts >= COMPACT_BUILDS_PER_BATCH))
++                || (!requested && !compaction && counter.load(Relaxed) >= budget)
++            {
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::Limited));
+             } else if let Some(samples) = samples(&geometry) {
+                 work.push(SceneWork::Bottom { samples, address: desc.dest, extent, requested, compaction });
+-                builds += 1;
++                if overflow {
++                    extra_compacts += 1;
++                } else {
++                    builds += 1;
++                }
+             } else {
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::GeometryRejected));
+             }
+@@ -270,6 +280,14 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     if log.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_ok() {
+         tracing::info!(rehydrate, count, parsed, have_extent, answered_extents, alias_addresses, alias_extents, tops, builds, "bvh native scene input batches");
+     }
++    if extra_compacts > 0 {
++        static EXTRA_COMPACTS: AtomicU32 = AtomicU32::new(0);
++        let previous = EXTRA_COMPACTS.fetch_add(extra_compacts, Relaxed);
++        let total = previous + extra_compacts;
++        if previous == 0 || total.ilog2() != previous.ilog2() {
++            tracing::info!(extra_compacts, total, "bvh compact builds preserved beyond ordinary batch capacity");
++        }
++    }
+     if work.is_empty() {
+         return;
+     }
+From 3b47db173a9dfbffe538ebdf7027b7ffc93e3425 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:15:27 +0300
+Subject: [PATCH] Allow the observed burst of simultaneous compactable builds
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 27797c6e..23d5e892 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -133,7 +133,10 @@ enum SceneWork {
+     Forget(u64, u64, super::native_scene::BuildEvidence),
+ }
+ 
+-const COMPACTION_IN_FLIGHT: u32 = 256;
++// The native scene census saw compactable sources refused at 256 active
++// builds. Keep the ordinary build budget separate and leave room for
++// a larger burst of compactable sources before readback frees credits.
++const COMPACTION_IN_FLIGHT: u32 = 384;
+ static COMPACTION_PENDING: AtomicU32 = AtomicU32::new(0);
+ 
+ struct CopyBuildCredit {

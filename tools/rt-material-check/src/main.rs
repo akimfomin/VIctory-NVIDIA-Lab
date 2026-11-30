@@ -429,6 +429,7 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [_, root, shader] => run(Path::new(root), Path::new(shader), false),
         [_, root, shader, mode] if mode == "refit" => run(Path::new(root), Path::new(shader), true),
+        [_, _, _, mode] if mode == "replay-gate" => queue_order::replay_gate(),
         [_, root, shader, mode] if matches!(mode.to_str(), Some("queue" | "queue-stale" | "queue-indirect" | "queue-indirect-stale")) => {
             let stale = mode == "queue-stale" || mode == "queue-indirect-stale";
             let indirect = mode == "queue-indirect" || mode == "queue-indirect-stale";

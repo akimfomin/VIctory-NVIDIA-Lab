@@ -292,3 +292,86 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
     println!("{} exact GPU results across three fenced scene generations on two queues ({path})", answers.len());
     Ok(())
 }
+
+
+/// Replay one closed consumer after queue-ordered predicate updates. The
+/// command list and its outputs are retained and each earlier use is fenced.
+pub(super) fn replay_gate() -> Result<()> {
+    let mut device: Option<ID3D12Device5> = None;
+    // SAFETY: the out parameter matches the requested D3D12 interface.
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device)?; }
+    let device = device.ok_or("No D3D12 device")?;
+    let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+    // SAFETY: the versioned feature query writes exactly this structure.
+    unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut options).cast(),
+            size_of_val(&options) as u32)?;
+    }
+    if options.WriteBufferImmediateSupportFlags.0 & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0 == 0 {
+        return Err("Direct queue WriteBufferImmediate unavailable".into());
+    }
+    // SAFETY: the queue descriptor and initially empty fence share the device.
+    let (queue, fence): (ID3D12CommandQueue, ID3D12Fence) = unsafe {
+        (device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: direct, ..Default::default() })?,
+         device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?)
+    };
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let predicated = D3D12_RESOURCE_STATE_PREDICATION;
+    let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+    let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    let predicate = buffer(&device, 8, D3D12_HEAP_TYPE_DEFAULT, common)?;
+    let routes = buffer(&device, 8, D3D12_HEAP_TYPE_DEFAULT, common)?;
+    let markers = upload(&device, &[0u32, 0, 1, 2])?;
+    let result = buffer(&device, 24, D3D12_HEAP_TYPE_READBACK, dst)?;
+    let consumer = Recording::new(&device, direct)?;
+    let list = &consumer.list;
+    // SAFETY: the prelude sets the predicate state. All views and
+    // resources named by this unchanged list remain live until the fence.
+    unsafe {
+        transition(list, &routes, common, dst);
+        list.CopyBufferRegion(&routes, 0, &markers, 0, 8);
+        list.SetPredication(&predicate, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        list.CopyBufferRegion(&routes, 0, &markers, 8, 4);
+        list.SetPredication(&predicate, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+        list.CopyBufferRegion(&routes, 4, &markers, 12, 4);
+        list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        transition(list, &predicate, predicated, common);
+        transition(list, &routes, dst, src);
+    }
+    let commands = consumer.close()?;
+    for (i, eligible) in [1, 0, 1].into_iter().enumerate() {
+        let prelude = Recording::new(&device, direct)?;
+        let copy = Recording::new(&device, direct)?;
+        // SAFETY: previous execution has finished, and the predicate is
+        // back in common. Only the queue writes the proof for this replay.
+        unsafe {
+            transition(&prelude.list, &predicate, common, dst);
+            let writes = [
+                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: address(&predicate), Value: eligible },
+                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: address(&predicate) + 4, Value: 0 },
+            ];
+            prelude.list.WriteBufferImmediate(writes.len() as u32, writes.as_ptr(), None);
+            transition(&prelude.list, &predicate, dst, predicated);
+            copy.list.CopyBufferRegion(&result, i as u64 * 8, &routes, 0, 8);
+            transition(&copy.list, &routes, src, common);
+            queue.ExecuteCommandLists(&[Some(prelude.close()?), Some(commands.clone()), Some(copy.close()?)]);
+            queue.Signal(&fence, i as u64 + 1)?;
+        }
+        wait_fence(&fence, i as u64 + 1)?;
+    }
+    let mut mapped = null_mut();
+    let read = D3D12_RANGE { Begin: 0, End: 24 };
+    let empty = D3D12_RANGE { Begin: 0, End: 0 };
+    // SAFETY: all queue writes are complete and six words fit in the readback.
+    unsafe {
+        result.Map(0, Some(&read), Some(&mut mapped))?;
+        let actual = mapped.cast::<[u32; 6]>().read_unaligned();
+        result.Unmap(0, Some(&empty));
+        if actual != [1, 0, 0, 2, 1, 0] {
+            return Err(format!("Wrong replay path markers: {actual:?}").into());
+        }
+    }
+    println!("Same closed list replayed three times; GPU markers native / fallback / native");
+    Ok(())
+}

@@ -4,11 +4,12 @@ param(
     [switch]$Refit,
     [switch]$QueueOrder,
     [switch]$LateBinding,
-    [switch]$Fallback
+    [switch]$Fallback,
+    [switch]$ReplayGate
 )
 
 $ErrorActionPreference = 'Stop'
-if (@($Refit, $QueueOrder, $LateBinding, $Fallback).Where({ $_ }).Count -gt 1) { throw 'Choose only one scenario' }
+if (@($Refit, $QueueOrder, $LateBinding, $Fallback, $ReplayGate).Where({ $_ }).Count -gt 1) { throw 'Choose only one scenario' }
 $PSNativeCommandUseErrorActionPreference = $false
 $root = $PSScriptRoot
 $target = Join-Path $root '../../target/rt-material-check'
@@ -49,6 +50,11 @@ if ($LASTEXITCODE) { throw 'Root signature extraction failed' }
 cargo build --locked --release --manifest-path (Join-Path $root 'Cargo.toml') --target-dir $target
 if ($LASTEXITCODE) { throw 'Material test build failed' }
 $probe = Join-Path $target 'release/bvh64-native-check.exe'
+if ($ReplayGate) {
+    & $probe $signature (Join-Path $shaderDirectory 'material.dxil') 'replay-gate'
+    if ($LASTEXITCODE) { throw 'Queue-ordered replay predicate failed' }
+    exit 0
+}
 if ($Fallback) {
     $native = Join-Path $shaderDirectory 'material.dxil'
     $reference = Join-Path $shaderDirectory 'fallback.dxil'

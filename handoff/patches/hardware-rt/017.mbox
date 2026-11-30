@@ -1,0 +1,485 @@
+From 8e16bca88e1fdb4c3cd7a09e020f3ed2c4401237 Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:32:27 +0300
+Subject: [PATCH] Create full RTX and original pipelines with one binding
+ layout
+
+
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index 0e21ced0..799be8e1 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -161,6 +161,14 @@ pub(crate) struct Translated {
+     pub(crate) picks: std::sync::atomic::AtomicU8,
+ }
+ 
++#[cfg(windows)]
++#[derive(Clone, Copy, Debug)]
++enum RayQueryScope {
++    SingleScene,
++    #[cfg(test)]
++    FullPass,
++}
++
+ #[cfg(windows)]
+ impl Shader {
+     /// The translation, made on first use; a shader that does not
+@@ -243,19 +251,41 @@ impl Shader {
+ 
+     /// Build a separately named compute variant from the same shader.
+     /// Geometry and other guest resources still use the original interface.
+-    fn ray_query_variant(&self) -> Result<Option<Arc<Self>>, String> {
++    fn ray_query_variant(&self, scope: RayQueryScope) -> Result<Option<Arc<Self>>, String> {
+         let Some(stock) = self.translated() else { return Ok(None) };
+-        // This shader has three different scene bindings. Only the scene in
+-        // table 1 at word 48 is fully tracked. Keep its other loops in software.
+-        let candidate = victory_shader::emit::translate_ray_queries_for_table(&self.container, 1, 48)
+-            .map_err(|e| e.to_string())?;
++        use victory_shader::emit;
++        let (candidate, name, views, lifted): (_, _, &[_], _) = match scope {
++            RayQueryScope::SingleScene => (
++                emit::translate_ray_queries_for_table(&self.container, 1, 48),
++                "ray-query-table1-48", &[(230, 1, 48)], 2,
++            ),
++            #[cfg(test)]
++            RayQueryScope::FullPass => (
++                emit::translate_ray_queries_with_layout(&self.container, &stock.host),
++                "ray-query-full", &[(230, 1, 8), (231, 1, 24), (232, 1, 48)], 5,
++            ),
++        };
++        let mut candidate = candidate.map_err(|e| e.to_string())?;
+         let rays = &candidate.ray_queries;
+         if candidate.stage != victory_shader::HwStage::Cs
+-            || rays.tlas_srvs.as_slice() != [(230, 1, 48)]
+-            || (rays.lifted(), rays.found()) != (2, 5)
++            || rays.tlas_srvs.as_slice() != views
++            || (rays.lifted(), rays.found()) != (lifted, 5)
+         {
++            tracing::info!(?scope, stage = ?candidate.stage, views = ?rays.tlas_srvs,
++                lifted = rays.lifted(), found = rays.found(), "hardware ray query variant did not cover the expected loops");
+             return Ok(None);
+         }
++        // The full lift drops the software traversal's memory directory
++        // and fault buffer. The shared layout still serves the original PSO.
++        if stock.host.root_srvs.contains(&emit::SLOT_MEMORY) && !candidate.root_srvs.contains(&emit::SLOT_MEMORY) {
++            candidate.root_srvs.push(emit::SLOT_MEMORY);
++        }
++        if let Some(index) = stock.host.root_uavs.iter().position(|&slot| slot == emit::SLOT_FAULTS)
++            && !candidate.root_uavs.contains(&emit::SLOT_FAULTS)
++            && candidate.root_uavs.iter().copied().eq(stock.host.root_uavs.iter().copied().filter(|&slot| slot != emit::SLOT_FAULTS))
++        {
++            candidate.root_uavs.insert(index, emit::SLOT_FAULTS);
++        }
+         let tables = crate::draw::TablePlan::new(&stock.used, &candidate.root_indexed_views);
+         let translated = Translated {
+             host: candidate,
+@@ -270,7 +300,7 @@ impl Shader {
+         };
+         Ok(Some(Arc::new(Self {
+             stage: self.stage,
+-            hash: format!("{}-ray-query-table1-48", self.hash),
++            hash: format!("{}-{name}", self.hash),
+             container: self.container.clone(),
+             ambient: self.ambient,
+             mirror: self.mirror,
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index bd453684..fb3a8024 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+ use windows::core::PCSTR;
+ 
+-use super::{Shader, Translated};
++use super::{RayQueryScope, Shader, Translated};
+ use crate::host::host;
+ 
+ /// A stream's graphics state, owned (the title's stream lives only for the
+@@ -472,18 +472,31 @@ pub(crate) struct RayQueryPair {
+     pub(crate) native: ID3D12PipelineState,
+     pub(crate) signature: ID3D12CommandSignature,
+     #[cfg(test)]
+-    pub(crate) scene_param: u32,
++    scene_params: Vec<u32>,
++    #[cfg(test)]
++    stride: u32,
+ }
+ 
+ impl HostPipeline {
+     /// Compile the native PSO next to the original. The next step is to
+     /// connect this candidate to queue-ordered scene validation.
+     pub(crate) fn prepare_ray_query(stock: &Arc<Shader>) -> Option<&'static RayQueryPair> {
++        Self::prepare_ray_query_scope(stock, RayQueryScope::SingleScene)
++    }
++
++    fn prepare_ray_query_scope(stock: &Arc<Shader>, scope: RayQueryScope) -> Option<&'static RayQueryPair> {
+         if stock.stage != "compute" || stock.hash != "f22a76fcb967ee59" {
+             return None;
+         }
+-        static VARIANT: std::sync::OnceLock<Option<RayQueryPair>> = std::sync::OnceLock::new();
+-        VARIANT.get_or_init(|| {
++        static SINGLE: std::sync::OnceLock<Option<RayQueryPair>> = std::sync::OnceLock::new();
++        #[cfg(test)]
++        static FULL: std::sync::OnceLock<Option<RayQueryPair>> = std::sync::OnceLock::new();
++        let variant = match scope {
++            RayQueryScope::SingleScene => &SINGLE,
++            #[cfg(test)]
++            RayQueryScope::FullPass => &FULL,
++        };
++        variant.get_or_init(|| {
+             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                 let host = host()?;
+                 let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+@@ -495,7 +508,7 @@ impl HostPipeline {
+                 if options.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 {
+                     return None;
+                 }
+-                let variant = match stock.ray_query_variant() {
++                let variant = match stock.ray_query_variant(scope) {
+                     Ok(Some(variant)) => variant,
+                     Ok(None) => return None,
+                     Err(error) => {
+@@ -508,7 +521,6 @@ impl HostPipeline {
+                 let candidate = &stage.translated().host;
+                 let stock_host = &stock.translated()?.host;
+                 let views = &candidate.ray_queries.tlas_srvs;
+-                let &[(slot, _, _)] = views.as_slice() else { return None };
+                 // Both PSOs must use identical original root inputs and
+                 // can differ only in unused constants and the native SRV.
+                 if stock_host.root_cbvs != candidate.root_cbvs
+@@ -518,13 +530,21 @@ impl HostPipeline {
+                     || stock_host.user_data_dwords() != candidate.user_data_dwords()
+                     || !candidate.user_data.iter().all(|input| stock_host.user_data.contains(input))
+                     || !stock_host.root_srvs.iter().copied()
+-                        .eq(candidate.root_srvs.iter().copied().filter(|&srv| srv != slot))
++                        .eq(candidate.root_srvs.iter().copied().filter(|&srv| !views.iter().any(|view| view.0 == srv)))
+                 {
+-                    tracing::info!("hardware ray query pipeline changed shared bindings");
++                    tracing::info!(?scope, stock_cbvs = ?stock_host.root_cbvs, candidate_cbvs = ?candidate.root_cbvs,
++                        stock_srvs = ?stock_host.root_srvs, candidate_srvs = ?candidate.root_srvs,
++                        uavs_equal = (stock_host.root_uavs == candidate.root_uavs),
++                        samplers_equal = (stock_host.static_samplers == candidate.static_samplers),
++                        indexed_views_equal = (stock_host.root_indexed_views == candidate.root_indexed_views),
++                        stock_user_dwords = stock_host.user_data_dwords(), candidate_user_dwords = candidate.user_data_dwords(),
++                        "hardware ray query pipeline changed shared bindings");
+                     return None;
+                 }
+-                let view = stage.root_srvs.iter().position(|view| view.slot == slot)?;
+-                let scene_param = stage.root_srvs.remove(view).param;
++                let scene_params = views.iter().map(|&(slot, _, _)| {
++                    stage.root_srvs.iter().find(|view| view.slot == slot).map(|view| view.param)
++                }).collect::<Option<Vec<_>>>()?;
++                stage.root_srvs.retain(|binding| !scene_params.contains(&binding.param));
+                 stage.shader = stock.clone();
+                 let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                     // SAFETY: the description borrows the root and shader.
+@@ -541,17 +561,16 @@ impl HostPipeline {
+                     .ok()?;
+                 let native = std::mem::replace(&mut original.pso, fallback);
+                 original.name = format!("{} [shared RT layout]", stock.hash);
+-                let args = [
+-                    D3D12_INDIRECT_ARGUMENT_DESC {
++                let mut args = scene_params.iter().map(|&param| D3D12_INDIRECT_ARGUMENT_DESC {
+                         Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+                         Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+-                            ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: scene_param },
++                            ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: param },
+                         },
+-                    },
+-                    D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+-                ];
++                }).collect::<Vec<_>>();
++                args.push(D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() });
++                let stride = (scene_params.len() as u32 * 8 + 12).next_multiple_of(8);
+                 let desc = D3D12_COMMAND_SIGNATURE_DESC {
+-                    ByteStride: 24,
++                    ByteStride: stride,
+                     NumArgumentDescs: args.len() as u32,
+                     pArgumentDescs: args.as_ptr(),
+                     NodeMask: 0,
+@@ -561,11 +580,13 @@ impl HostPipeline {
+                 unsafe { host.device.CreateCommandSignature(&desc, &original.root, &mut signature) }
+                     .inspect_err(|error| tracing::info!(%error, "hardware ray query command signature unavailable"))
+                     .ok()?;
+-                tracing::info!(views = 1, scene_param, "hardware ray query pipeline prepared");
++                tracing::info!(?scene_params, stride, "hardware ray query pipeline prepared");
+                 Some(RayQueryPair {
+                     original, native, signature: signature?,
+                     #[cfg(test)]
+-                    scene_param,
++                    scene_params,
++                    #[cfg(test)]
++                    stride,
+                 })
+             }));
+             match result {
+@@ -3183,11 +3204,36 @@ fn ray_query_candidate_and_stock_create_distinct_compute_pipelines() {
+     }
+     let shader = super::shader("compute", &container.expect("the hot shader in the private cache"));
+     let stock = HostPipeline::new(std::slice::from_ref(&shader), None).expect("the original compute PSO");
+-    let pair = HostPipeline::prepare_ray_query(&shader).expect("shared RTX and original compute PSOs");
+-    assert_ne!(pair.original.pso, pair.native);
+-    assert_eq!(pair.original.stages[0].shader.hash, shader.hash);
+-    assert_eq!(stock.stages[0].translated().host, pair.original.stages[0].translated().host);
+-    assert!(!pair.original.stages[0].root_srvs.iter().any(|binding| binding.param == pair.scene_param));
+-    assert_eq!(pair.original.stages[0].root_srvs.len(), stock.stages[0].root_srvs.len());
+-    assert!(!windows::core::Interface::as_raw(&pair.signature).is_null());
++    for (scope, scenes, stride) in [(RayQueryScope::SingleScene, 1, 24), (RayQueryScope::FullPass, 3, 40)] {
++        let variant = shader.ray_query_variant(scope).expect("DXIL translation")
++            .unwrap_or_else(|| panic!("all expected loops and scene slots for {scope:?}"));
++        let variant_host = &variant.translated().expect("translated candidate").host;
++        let stock_host = &shader.translated().expect("translated original").host;
++        assert_eq!(stock_host.root_cbvs, variant_host.root_cbvs, "{scope:?} CBVs");
++        assert_eq!(stock_host.root_uavs, variant_host.root_uavs, "{scope:?} UAVs");
++        assert_eq!(stock_host.static_samplers, variant_host.static_samplers, "{scope:?} samplers");
++        assert_eq!(stock_host.root_indexed_views, variant_host.root_indexed_views, "{scope:?} tables");
++        assert_eq!(stock_host.user_data_dwords(), variant_host.user_data_dwords(), "{scope:?} root constant span");
++        let extra_constants = variant_host.user_data.iter().filter(|input| !stock_host.user_data.contains(input)).collect::<Vec<_>>();
++        assert!(extra_constants.is_empty(), "{scope:?} extra constants: {extra_constants:?}; original: {:?}", stock_host.user_data);
++        let slots = &variant_host.ray_queries.tlas_srvs;
++        let retained = variant_host.root_srvs.iter().copied().filter(|&srv| !slots.iter().any(|view| view.0 == srv)).collect::<Vec<_>>();
++        assert_eq!(stock_host.root_srvs, retained, "{scope:?} stock SRVs");
++        let prepared = HostPipeline::new(&[variant.clone()], None)
++            .unwrap_or_else(|| panic!("RTX PSO for {scope:?}"));
++        for &(slot, _, _) in slots {
++            assert!(prepared.stages[0].root_srvs.iter().any(|view| view.slot == slot), "{scope:?} root scene slot {slot}");
++        }
++        let pair = HostPipeline::prepare_ray_query_scope(&shader, scope)
++            .unwrap_or_else(|| panic!("shared RTX and original compute PSOs for {scope:?}"));
++        assert_ne!(pair.original.pso, pair.native);
++        assert_eq!(pair.original.stages[0].shader.hash, shader.hash);
++        assert_eq!(stock.stages[0].translated().host, pair.original.stages[0].translated().host);
++        assert_eq!(pair.scene_params.len(), scenes);
++        assert_eq!(pair.stride, stride);
++        assert!(pair.scene_params.windows(2).all(|params| params[0] < params[1]));
++        assert!(!pair.original.stages[0].root_srvs.iter().any(|binding| pair.scene_params.contains(&binding.param)));
++        assert_eq!(pair.original.stages[0].root_srvs.len(), stock.stages[0].root_srvs.len());
++        assert!(!windows::core::Interface::as_raw(&pair.signature).is_null());
++    }
+ }
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index c2a2a618..cca3b785 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -682,6 +682,7 @@ pub fn set_host_max_wave(lanes: u32) {
+ thread_local! {
+     /// See [`take_needs`].
+     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
++    static SHARED_USER_DATA: std::cell::RefCell<Vec<UserData>> = const { std::cell::RefCell::new(Vec::new()) };
+     /// See [`with_local_waves`].
+     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+     static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+@@ -693,6 +694,17 @@ thread_local! {
+     static HALF_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
+ 
++pub(super) fn with_shared_user_data<T>(layout: &[UserData], f: impl FnOnce() -> T) -> T {
++    struct Restore(Vec<UserData>);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            SHARED_USER_DATA.replace(std::mem::take(&mut self.0));
++        }
++    }
++    let _restore = Restore(SHARED_USER_DATA.replace(layout.to_vec()));
++    f()
++}
++
+ /// Runs `f` while a group of two console waves orders its halves with a per-wave meet
+ /// instead of a group barrier, where not every thread of the group arrives.
+ pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
+@@ -1630,7 +1642,7 @@ impl<'a> Lower<'a> {
+             },
+             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+             user_data: None,
+-            user_reads: BTreeMap::new(),
++            user_reads: SHARED_USER_DATA.with_borrow(|layout| layout.iter().map(|&word| (word.index, word)).collect()),
+             samplers: Vec::new(),
+             descriptors: x
+                 .res
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 9dfbe069..0c144f8a 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -312,6 +312,12 @@ pub fn translate_ray_queries(container: &[u8]) -> Result<HostShader, ShaderError
+     translate_with_ray_queries(container, RayQuerySelection::All)
+ }
+ 
++/// Keeps the original shader's constant indices when removing software
++/// traversal removes or reorders host-computed reads.
++pub fn translate_ray_queries_with_layout(container: &[u8], original: &HostShader) -> Result<HostShader, ShaderError> {
++    lower::with_shared_user_data(&original.user_data, || translate_ray_queries(container))
++}
++
+ /// Produces a candidate that lifts queries for one table address. Queries that
+ /// use other scenes keep their original traversal inside the candidate.
+ pub fn translate_ray_queries_for_table(
+From d71e167c14fafea2f9d4103d28ed70055bba1cb4 Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:32:27 +0300
+Subject: [PATCH] Capture all missing RT instances and their producers at
+ submission
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 3a7968fa..10546df2 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -536,12 +536,6 @@ impl BuildOrigin {
+     fn copied(self, at: u64, bytes: u64) -> Self {
+         Self { end: at.saturating_add(bytes), copies: self.copies.saturating_add(1), ..self }
+     }
+-
+-    fn direct_priority_shape(self, latest_copy: Option<u64>) -> Option<u64> {
+-        (self.copies == 0 && matches!(self.evidence, BuildEvidence::BuildBudgetSpent)
+-            && latest_copy.is_none_or(|serial| self.serial > serial))
+-            .then_some(self.shape).flatten()
+-    }
+ }
+ 
+ fn forget_build_origins(
+@@ -1327,7 +1321,9 @@ fn record_scene(
+     let (zero, clear) = list.upload(host, status_bytes)?;
+     let output = host.uav_buffer(range.1)?;
+     let status = host.uav_buffer(status_bytes)?;
+-    let request_capacity = REQUESTS_PER_SCENE.min(input.count as usize);
++    // The same missing BLAS can account for hundreds of instances. A
++    // prefix of the misses can conceal most of the distinct addresses.
++    let request_capacity = input.count as usize;
+     let request_bytes = request_capacity as u64 * 8;
+     let requests = host.uav_buffer(request_bytes)?;
+     let back = crate::texback::take_read_back(host, 16 + request_bytes + usage_bytes)?;
+@@ -1413,6 +1409,7 @@ fn record_scene(
+     let issued = Arc::new(AtomicU8::new(0));
+     let changed_slots = Arc::new(OnceLock::new());
+     let exact_at_submit = Arc::new(OnceLock::new());
++    let origins_at_submit = Arc::new(OnceLock::<Vec<(u64, BuildOrigin)>>::new());
+     let mapped_models = entries.len();
+     let entries = Arc::new(entries);
+     let submitted_entries = entries.clone();
+@@ -1422,6 +1419,7 @@ fn record_scene(
+     let submit = issued.clone();
+     let changed_at_submit = changed_slots.clone();
+     let submitted_exact = exact_at_submit.clone();
++    let submitted_origins = origins_at_submit.clone();
+     list.defer_host(move || {
+         if submit.compare_exchange(0, 1, AcqRel, Acquire).is_err() {
+             submit.store(2, Release);
+@@ -1444,6 +1442,9 @@ fn record_scene(
+         }
+         let _ = changed_at_submit.set(changed);
+         let _ = submitted_exact.set(state.bindings.snapshot_exact_addresses());
++        if shape_priority_enabled() {
++            let _ = submitted_origins.set(state.build_origins.iter().map(|(&address, &entry)| (address, entry)).collect());
++        }
+     });
+     let header_counts = Arc::new(OnceLock::new());
+     let counts = header_counts.clone();
+@@ -1507,21 +1508,29 @@ fn record_scene(
+             let sampled = state.bindings.classify_missing(requests);
+             let missing: HashSet<_> = missing_hits.keys().copied()
+                 .filter(|&at| !state.bindings.contains(at)).collect();
++            let rebuild_prefix: HashSet<_> = requests.iter().take(REQUESTS_PER_SCENE).copied().collect();
+             let origins: Vec<_> = missing.iter().filter_map(|at| state.copy_origins.get(at)).collect();
+             if shape_priority_enabled() {
+-                let frame = crate::frame::current();
+-                let mut direct_shapes = BTreeSet::new();
+-                let mut direct_models = 0;
+-                if !stale {
+-                    for at in &missing {
+-                        let latest_copy = state.copy_origins.get(at).map(|copy| copy.serial);
+-                        if let Some(current) = state.build_origins.get(at)
+-                            && let Some(shape) = current.direct_priority_shape(latest_copy)
+-                        {
+-                            direct_shapes.insert(shape);
+-                            direct_models += 1;
++                if submitted_once && let Some(submitted) = origins_at_submit.get() {
++                    let mut known = 0;
++                    let mut replaced = 0;
++                    let mut budgeted = 0;
++                    let mut budgeted_replaced = 0;
++                    let mut budgeted_copied = 0;
++                    for &at in missing_hits.keys() {
++                        let Ok(index) = submitted.binary_search_by_key(&at, |entry| entry.0) else { continue };
++                        let origin = submitted[index].1;
++                        let changed = state.build_origins.get(&at).is_none_or(|current| current.serial != origin.serial);
++                        known += 1;
++                        replaced += usize::from(changed);
++                        if matches!(origin.evidence, BuildEvidence::BuildBudgetSpent) {
++                            budgeted += 1;
++                            budgeted_replaced += usize::from(changed);
++                            budgeted_copied += usize::from(origin.copies != 0);
+                         }
+                     }
++                    tracing::info!(?scene_tag, stale, distinct_misses = sampled_unique, known, replaced,
++                        budgeted, budgeted_replaced, budgeted_copied, "bvh missing build origins at scene submission");
+                 }
+                 let mut chains: Vec<_> = missing.iter().filter_map(|at| {
+                     state.copy_origins.get(at).map(|copy| (*at, copy))
+@@ -1542,22 +1551,18 @@ fn record_scene(
+                     // A shape changes only scheduling. The next model still
+                     // has to decode its own source correctly and pass its own fence.
+                     if let Some(producer) = current
+-                        && !copy.aliased && age.is_some_and(|age| age <= 2) && producer.copies == 1
++                        && rebuild_prefix.contains(&at) && !copy.aliased
++                        && age.is_some_and(|age| age <= 2) && producer.copies == 1
+                         && matches!(producer.evidence, BuildEvidence::BuildBudgetSpent)
+                         && let Some(shape) = producer.shape
+                     {
+                         shapes.insert(shape);
+                     }
+                 }
+-                if !direct_shapes.is_empty() || !shapes.is_empty() {
+-                    let mut rebuilds = REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
+-                    // Prefer the current producer at the exact requested address.
+-                    // The shape only admits a future build using its own inputs.
+-                    rebuilds.remember_shapes(frame, &direct_shapes);
+-                    rebuilds.remember_shapes(frame, &shapes);
++                if !shapes.is_empty() {
++                    REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember_shapes(crate::frame::current(), &shapes);
++                    tracing::info!(?scene_tag, shapes = shapes.len(), "bvh recurring source shapes prioritized");
+                 }
+-                tracing::info!(?scene_tag, stale, direct_models, direct_shapes = direct_shapes.len(),
+-                    copy_shapes = shapes.len(), "bvh recurring source shapes prioritized");
+             }
+             let budget_age: Vec<_> = origins.iter().filter(|origin| !origin.aliased
+                 && matches!(origin.source_build, Some(BuildEvidence::BuildBudgetSpent)))
+@@ -1577,7 +1582,8 @@ fn record_scene(
+                 }
+                 tracing::info!(scene_tag = ?scene_tag, aliased, ?removals, "bvh missing copy removal causes (cause, provisional tail)");
+             }
+-            let sources: BTreeSet<_> = origins.iter().filter(|origin| !state.bindings.contains(origin.source))
++            let sources: BTreeSet<_> = missing.iter().filter(|at| rebuild_prefix.contains(at))
++                .filter_map(|at| state.copy_origins.get(at)).filter(|origin| !state.bindings.contains(origin.source))
+                 .map(|origin| origin.source).collect();
+             let mut counts = [0; 9];
+             for origin in origins.iter().filter(|origin| !origin.aliased) {
+@@ -1601,7 +1607,7 @@ fn record_scene(
+         if matched > 0 && !requests.is_empty() {
+             // A later rebuild can help only a fresh copy. Never backfill an
+             // old destination from whatever happens to be at the source now.
+-            rebuild_sources.extend_from_slice(requests);
++            rebuild_sources.extend(requests.iter().take(REQUESTS_PER_SCENE).copied());
+             REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember(crate::frame::current(), &rebuild_sources);
+         }
+         let &(header_unavailable, header_invalid, header_packed, expanded) =
+@@ -1671,20 +1677,6 @@ fn used_slot_changes(changed: &[u64], used: &[u64]) -> Option<u32> {
+ mod tests {
+     use super::*;
+ 
+-    #[test]
+-    fn priority_uses_the_current_direct_build_after_a_copy() {
+-        let skipped = BuildOrigin {
+-            serial: 3, end: 192, frame: 1, evidence: BuildEvidence::BuildBudgetSpent,
+-            shape: Some(42), copies: 0,
+-        };
+-        assert_eq!(skipped.direct_priority_shape(None), Some(42));
+-        assert_eq!(skipped.direct_priority_shape(Some(2)), Some(42));
+-        assert_eq!(skipped.direct_priority_shape(Some(4)), None);
+-        assert_eq!(skipped.copied(256, 64).direct_priority_shape(None), None);
+-        let submitted = BuildOrigin { evidence: BuildEvidence::Submitted, ..skipped };
+-        assert_eq!(submitted.direct_priority_shape(Some(2)), None);
+-    }
+-
+     #[test]
+     fn overwritten_build_origins_are_not_evidence_for_later_copies() {
+         let first = BuildOrigin { serial: 1, end: 192, frame: 1, evidence: BuildEvidence::BuildBudgetSpent, shape: Some(42), copies: 0 };

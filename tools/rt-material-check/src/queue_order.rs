@@ -64,6 +64,17 @@ fn write_arguments(resource: &ID3D12Resource, scene: &ID3D12Resource, groups: u3
     Ok(())
 }
 
+/// The fixtures that use a selector include a second geometry and a second
+/// primitive in the far BLAS to check the nonzero metadata ABI.
+fn reference_answer(input: Probe, near_x: f32, distinct_indices: bool) -> Answer {
+    let mut answer = software(input, near_x);
+    if distinct_indices && answer[1] == 22 {
+        answer[2] = 1;
+        answer[3] = 1;
+    }
+    answer
+}
+
 pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, indirect: bool) -> Result<()> {
     let mut device: Option<ID3D12Device5> = None;
     // SAFETY: the COM out parameter matches the requested device type.
@@ -73,7 +84,8 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
     // SAFETY: the serialized signature bytes remain live through creation.
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &root_blob)? };
     let pipeline = compute_pipeline(&device, &root, &std::fs::read(shader_path)?)?;
-    let fallback = std::env::var_os("VICTORY_RT_CHECK_FALLBACK_SHADER")
+    let fallback_path = std::env::var_os("VICTORY_RT_CHECK_FALLBACK_SHADER").map(std::path::PathBuf::from);
+    let fallback = fallback_path.as_ref()
         .map(|path| compute_pipeline(&device, &root, &std::fs::read(path)?)).transpose()?;
     let signature = indirect.then(|| ray_arguments(&device, &root)).transpose()?;
     let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -93,15 +105,47 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
     let bottoms = refit_triangle(&device, &setup.list, [triangles(&vertices)?, triangles(&shifted)?])?;
     uav_barrier(&setup.list);
     let select = fallback.is_some();
-    let predicates = if select {
-        let status = upload(&device, &[1u64, u64::from(stale_generation), 1u64])?;
-        let predicate = buffer(&device, 24, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST)?;
-        // SAFETY: both 24-byte buffers survive the producer and consumer fences.
-        unsafe {
-            setup.list.CopyBufferRegion(&predicate, 0, &status, 0, 24);
-            transition(&setup.list, &predicate, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
+    let far = if select {
+        let outside = VERTICES.map(|[x, y, z]| [x + 32.0, y, z]);
+        let far_vertices = upload(&device, &[outside, VERTICES].concat())?;
+        let second = native_blas::triangles(address(&far_vertices), 6, None, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE)
+            .ok_or("Invalid triangle data")?;
+        // SAFETY: both geometries use the live upload. The first descriptor
+        // holds only the offscreen primitive and the second holds both.
+        let bottom = unsafe { native_blas::BottomLevel::record(&device, &setup.list, &[triangles(&far_vertices)?, second], None)? };
+        uav_barrier(&setup.list);
+        Some((bottom, far_vertices))
+    } else {
+        None
+    };
+    let predicates = if let Some(path) = &fallback_path {
+        let gate_root = std::fs::read(path.with_file_name("scene-gate-root.bin"))?;
+        // SAFETY: the compiled signature bytes live through creation.
+        let gate_root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &gate_root)? };
+        let gate = compute_pipeline(&device, &gate_root, &std::fs::read(path.with_file_name("scene-gate.dxil"))?)?;
+        let mut proofs = Vec::with_capacity(9);
+        for generation in 1..=3 {
+            proofs.extend([
+                // An irrelevant excluded bit still leaves the query covered.
+                [generation, generation, 0xda, 0xda],
+                [if generation == 2 && !stale_generation { 0 } else { generation }, generation, 0xff, 0xda],
+                [generation, generation, 0xff, 0xff],
+            ]);
         }
-        Some((predicate, status))
+        let status = upload(&device, &proofs)?;
+        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let predicate = buffer(&device, 24, D3D12_HEAP_TYPE_DEFAULT, uav)?;
+        // SAFETY: nine proof records and three predicate words are valid
+        // throughout the producer and consumer fences.
+        unsafe {
+            setup.list.SetComputeRootSignature(&gate_root);
+            setup.list.SetPipelineState(&gate);
+            setup.list.SetComputeRootShaderResourceView(0, address(&status));
+            setup.list.SetComputeRootUnorderedAccessView(1, address(&predicate));
+            setup.list.Dispatch(3, 1, 1);
+            transition(&setup.list, &predicate, uav, D3D12_RESOURCE_STATE_PREDICATION);
+        }
+        Some((predicate, status, gate_root, gate))
     } else {
         None
     };
@@ -123,7 +167,8 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
     for near_blas in [&bottoms.original, &bottoms.updated, &bottoms.original] {
         let mut near = instance(near_blas, 11, 1, 0.0, 2.0);
         near._bitfield2 = (D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE.0 as u32) << 24;
-        let instances = upload(&device, &[near, instance(&bottoms.original, 22, 2, 0.0, 4.0)])?;
+        let far_structure = far.as_ref().map_or(&bottoms.original, |(bottom, _)| &bottom.structure);
+        let instances = upload(&device, &[near, instance(far_structure, 22, 2, 0.0, 4.0)])?;
         let build = Recording::new(&device, direct)?;
         // SAFETY: the upload and both BLAS are retained, and the direct queue
         // completes setup before this list can build from them.
@@ -143,7 +188,7 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
         let args = indirect.then(|| upload(&device, &[0u32; ARGUMENT_WORDS])).transpose()?;
         let visits = select.then(|| buffer(&device, visit_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST)).transpose()?;
         let fallback_input = select.then(|| {
-            let expected: Vec<_> = inputs.iter().map(|&input| software(input, offsets[i])).collect();
+            let expected: Vec<_> = inputs.iter().map(|&input| reference_answer(input, offsets[i], select)).collect();
             upload(&device, &expected)
         }).transpose()?;
         // SAFETY: the queue wait orders the selected scene's build. Root
@@ -153,7 +198,7 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
             list.SetComputeRootSignature(&root);
             list.SetComputeRootShaderResourceView(1, address(&probes));
             list.SetComputeRootUnorderedAccessView(2, address(&result));
-            let predicate = predicates.as_ref().map(|(buffer, _)| buffer);
+            let predicate = predicates.as_ref().map(|(buffer, _, _, _)| buffer);
             if let Some((predicate, visits)) = predicate.zip(visits.as_ref()) {
                 let zero = route_zero.as_ref().ok_or("No route initialization buffer")?;
                 list.CopyBufferRegion(visits, 0, zero, 0, visit_bytes);
@@ -221,7 +266,7 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
         readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
         data
     };
-    let expected = offsets.iter().flat_map(|&x| inputs.iter().map(move |&input| software(input, x)));
+    let expected = offsets.iter().flat_map(|&x| inputs.iter().map(move |&input| reference_answer(input, x, select)));
     let mismatches = answers.iter().zip(expected).filter(|(actual, expected)| **actual != *expected).count();
     if mismatches != 0 {
         return Err(format!("{mismatches} GPU results differed in queue order").into());

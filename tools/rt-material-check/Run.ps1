@@ -29,6 +29,17 @@ foreach ($name in $variants) {
     & $Dxv $shader
     if ($LASTEXITCODE) { throw "DXIL validation failed for $name" }
 }
+if ($Fallback) {
+    $gateSource = Join-Path $root 'scene-gate.hlsl'
+    $gateShader = Join-Path $shaderDirectory 'scene-gate.dxil'
+    $gateRoot = Join-Path $shaderDirectory 'scene-gate-root.bin'
+    & $Dxc -T cs_6_5 -E main -O3 -Fo $gateShader $gateSource
+    if ($LASTEXITCODE) { throw 'Scene predicate compilation failed' }
+    & $Dxv $gateShader
+    if ($LASTEXITCODE) { throw 'Scene predicate validation failed' }
+    & $Dxc -T cs_6_5 -E main -extractrootsignature -Fo $gateRoot $gateSource
+    if ($LASTEXITCODE) { throw 'Scene predicate root signature extraction failed' }
+}
 $signature = Join-Path $shaderDirectory 'root.bin'
 $rootDefines = @()
 if ($Fallback) { $rootDefines = @('-D', 'PROBE_SELECTION=1') }

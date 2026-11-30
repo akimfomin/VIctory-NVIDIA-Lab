@@ -1,0 +1,176 @@
+From e8b36e1fcaa273acedcfdf1d18430d64287cff53 Mon Sep 17 00:00:00 2001
+From: qlfu <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:09:53 +0300
+Subject: [PATCH] shader: try exact Wave32 lowerings before folding and cap
+ eager fold at 255 host VGPRs
+
+(cherry picked from commit a91133e0245b76edafa0c7e5528cf72edd1ba610)
+
+diff --git a/crates/victory-shader/src/emit/folded_tests.rs b/crates/victory-shader/src/emit/folded_tests.rs
+index 9a246aec..dc63d212 100644
+--- a/crates/victory-shader/src/emit/folded_tests.rs
++++ b/crates/victory-shader/src/emit/folded_tests.rs
+@@ -1072,3 +1072,75 @@ fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
+     let Some(out) = run(&shader, &[], 128 * 2) else { return };
+     check(&out, 128, 2, |t, j| if j == 0 { t as u32 % 64 } else { 127 - t as u32 }, &["console lane", "LDS of thread 127 - t"]);
+ }
++
++#[test]
++fn fits_host_regs_respects_255_register_ceiling() {
++    assert!(crate::fold::fits_host_regs(0));
++    assert!(crate::fold::fits_host_regs(82));
++    assert!(crate::fold::fits_host_regs(126));
++    assert!(!crate::fold::fits_host_regs(127));
++    assert!(!crate::fold::fits_host_regs(129));
++}
++
++#[test]
++fn emit_strict_prefers_exact_wave32_over_fold_and_defers_over_255_vgpr_fold() {
++    let translate_strict = |native: &NativeProgram| -> HostShader {
++        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
++        let p = crate::spill::build(native).expect("ir::build");
++        let st = structure::structure(&p).expect("structure");
++        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
++        let io = io::raise(&p, native).expect("io::raise");
++        let was = lower::TEST_HOST_WAVE.replace(Some(32));
++        let shader = super::emit_strict(&c, native, &p, &st, &io, &res);
++        lower::TEST_HOST_WAVE.set(was);
++        shader.expect("emit_strict")
++    };
++
++    // Stuck on initial pass due to an early-out before a uniform first-lane read,
++    // but lowers cleanly and exactly via `without early-outs` without folding.
++    let mut exact_code = Code::default();
++    exact_code.vop2("v_lshlrev_b32", 5, int(2), 0);
++    exact_code.vopc("v_cmpx_gt_u32", int(32), 0);
++    exact_code.branch("s_cbranch_execz", "end");
++    exact_code.a.vop1("v_readfirstlane_b32", 12, vgpr(0));
++    exact_code.a.vop1("v_mov_b32", 1, sgpr(12));
++    exact_code.store(1, 5, 0);
++    exact_code.label("end");
++    let exact_native = native(&exact_code.words(), 64, 0);
++    let exact_shader = translate_strict(&exact_native);
++    let exact_folded = folded_as_translated(&exact_native);
++    assert_ne!(
++        exact_shader.dxil, exact_folded.dxil,
++        "exact non-folded Wave32 path should take precedence over folding"
++    );
++
++    // Program in a 128-thread group reading a 64-lane ballot inside a divergent
++    // loop: cannot take any exact non-folded Wave32 form, so it folds when within
++    // 255 host regs and defers past APPROXIMATE when > 126 VGPRs.
++    let mut approx_code = Code::default();
++    approx_code.vop2("v_lshlrev_b32", 5, int(2), 0);
++    approx_code.a.vop1("v_mov_b32", 2, vgpr(0));
++    approx_code.label("loop");
++    approx_code.a.vop3("v_cmp_lt_u32", 12, 0, &[vgpr(2), int(20)]);
++    approx_code.a.vop1("v_mov_b32", 1, sgpr(13));
++    approx_code.vop2("v_sub_nc_u32", 2, int(1), 2);
++    approx_code.vopc("v_cmpx_gt_u32", int(0), 2);
++    approx_code.branch("s_cbranch_execnz", "loop");
++    approx_code.store(1, 5, 0);
++    let approx_words = approx_code.words();
++    let small_native = native(&approx_words, 128, 0);
++    let small_shader = translate_strict(&small_native);
++    let small_folded = folded_as_translated(&small_native);
++    assert_eq!(
++        small_shader.dxil, small_folded.dxil,
++        "approximate-only program within 255 host regs should still fold"
++    );
++
++    let mut big_native = native(&approx_words, 128, 0);
++    big_native.vgprs = 129;
++    let big_shader = translate_strict(&big_native);
++    assert_ne!(
++        big_shader.dxil, small_folded.dxil,
++        "program whose folded form exceeds 255 host regs should not eagerly fold ahead of local waves"
++    );
++}
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index cc37a0fc..2370e0c6 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -800,24 +800,16 @@ fn emit_strict(
+             }
+         };
+         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+-        // Two console lanes per host lane (`crate::fold`), exact wherever the rewrite
+-        // covers the program (`VICTORY_WAVE_FOLDED=0`: not).
+-        if crate::fold::enabled() && fold_named(c) {
++        let try_fold = || {
+             let r = folded(c, native, why);
+-            match r {
+-                Ok(shader) => {
+-                    if why {
+-                        eprintln!("WAVE64-RETRY folded: wave Some(32)");
+-                    }
+-                    return Ok(shader);
+-                }
+-                Err(e) => {
+-                    if why {
+-                        eprintln!("WAVE64-RETRY folded: {e}");
+-                    }
++            if why {
++                match &r {
++                    Ok(_) => eprintln!("WAVE64-RETRY folded: wave Some(32)"),
++                    Err(e) => eprintln!("WAVE64-RETRY folded: {e}"),
+                 }
+             }
+-        }
++            r
++        };
+         // Each host wave as a wave of its own (`lower::with_local_waves`),
+         // for programs still stopped where not every lane runs.
+         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
+@@ -952,6 +944,7 @@ fn emit_strict(
+             && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
+             && !wide_on
+             && !driver_loop
++            && !lower::wide_fallback_skipped()
+             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
+         // exact first: each host wave on its own where that is exact (the idiom, every
+         // form; no barriers), then the other exact forms; then approximate
+@@ -971,6 +964,15 @@ fn emit_strict(
+                         return again.map(|(shader, _)| shader);
+                     }
+                 }
++                // Two console lanes per host lane (`crate::fold`) before `widen`:
++                // exact 64-lane semantics without wave-wide barrier transformations
++                // that break reflections/screen-probe passes (`WIDE_SKIP_DEFAULT`),
++                // capped to 255 host VGPRs so >126-VGPR shaders do not spill to VRAM.
++                if crate::fold::enabled() && fold_named(c) && crate::fold::fits_host_regs(native.vgprs)
++                    && let Ok(shader) = try_fold()
++                {
++                    return Ok(shader);
++                }
+                 // Still stopped where not every lane runs: the per-lane branches around
+                 // those places taken as the console takes them, by the whole wave at once
+                 // ([`widen`]), at two group barriers per such branch.
+@@ -1072,6 +1074,11 @@ fn emit_strict(
+                 }
+             }
+         }
++        if crate::fold::enabled() && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
++            && let Ok(shader) = try_fold()
++        {
++            return Ok(shader);
++        }
+     }
+     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
+     // trace programs): right once the wave takes that skip together ([`widen`]; the
+diff --git a/crates/victory-shader/src/fold.rs b/crates/victory-shader/src/fold.rs
+index 73ecf870..a6373ae2 100644
+--- a/crates/victory-shader/src/fold.rs
++++ b/crates/victory-shader/src/fold.rs
+@@ -51,6 +51,11 @@ const EXEC_HI: u8 = 127;
+ const SCC: u8 = 253;
+ /// VGPRs past the twins the rewrite uses itself.
+ const TEMP_VGPRS: u16 = 2;
++const HOST_MAX_REGS: u16 = 255;
++
++pub(crate) fn fits_host_regs(console_vgprs: u16) -> bool {
++    2 * u32::from(console_vgprs) + u32::from(TEMP_VGPRS) <= u32::from(HOST_MAX_REGS)
++}
+ 
+ /// Whether console wave64 compute programs that a 32-lane host cannot run in
+ /// another exact form are folded: on unless `VICTORY_WAVE_FOLDED=0`. Part of

@@ -1,0 +1,155 @@
+From 7cb6868066166e3ac1dc9d073fbe860647205c6d Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 03:58:11 +0300
+Subject: [PATCH] Retain the correct native generation across ordered copies
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 6a7aa094..2d7167cd 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -2,68 +2,62 @@
+ //! addresses. Mutations must be applied in observed GPU submission order.
+ 
+ use std::collections::BTreeMap;
++use std::sync::{Arc, OnceLock, Weak};
+ 
+-#[derive(Clone, Copy)]
+-pub(super) struct Pending {
+-    guest: u64,
+-    generation: u64,
++pub(super) struct Pending<Resource>(Weak<OnceLock<Resource>>);
++
++impl<Resource> Pending<Resource> {
++    pub(super) fn publish(&self, native: Resource) -> bool {
++        self.0.upgrade().is_some_and(|entry| entry.set(native).is_ok())
++    }
+ }
+ 
+ struct Entry<Resource> {
+-    generation: u64,
+     end: u64,
+-    native: Option<Resource>,
++    native: Arc<OnceLock<Resource>>,
+ }
+ 
+ pub(super) struct Bindings<Resource> {
+-    serial: u64,
+     entries: BTreeMap<u64, Entry<Resource>>,
+ }
+ 
+ impl<Resource: Clone> Bindings<Resource> {
+     pub(super) fn new() -> Self {
+-        Self { serial: 0, entries: BTreeMap::new() }
++        Self { entries: BTreeMap::new() }
+     }
+ 
+     /// Record that the old contents have been superseded. Any producer
+-    /// that completes late can publish only if its ticket still owns the
+-    /// destination. The caller supplies a submission event, not a recording
+-    /// timestamp, which may be observed in a different order.
+-    pub(super) fn reserve(&mut self, guest: u64, bytes: u64) -> Option<Pending> {
++    /// that completes late can only fill this specific generation. The
++    /// caller supplies a submission event, not a recording timestamp.
++    pub(super) fn reserve(&mut self, guest: u64, bytes: u64) -> Option<Pending<Resource>> {
+         let end = guest.checked_add(bytes)?;
+         if guest == 0 || bytes == 0 || end > 1 << 40 || !guest.is_multiple_of(256) {
+             return None;
+         }
+         self.forget_range(guest, bytes);
+-        self.serial = self.serial.checked_add(1)?;
+-        let generation = self.serial;
+-        self.entries.insert(guest, Entry { generation, end, native: None });
+-        Some(Pending { guest, generation })
+-    }
+-
+-    pub(super) fn publish(&mut self, pending: Pending, native: Resource) -> bool {
+-        let Some(entry) = self.entries.get_mut(&pending.guest) else { return false };
+-        if entry.generation != pending.generation || entry.native.is_some() {
+-            return false;
+-        }
+-        entry.native = Some(native);
+-        true
++        let native = Arc::new(OnceLock::new());
++        let pending = Pending(Arc::downgrade(&native));
++        self.entries.insert(guest, Entry { end, native });
++        Some(pending)
+     }
+ 
+-    /// Publish a confirmed copy of the same geometry. A source that could
+-    /// not be resolved leaves its destination unavailable to future scenes.
++    /// Record an ordered copy of a complete geometry. It shares the
++    /// source generation as it was at the copy, even if its GPU work has
++    /// yet to finish. An unknown source invalidates the destination.
+     pub(super) fn copy(&mut self, destination: u64, source: u64, bytes: u64) -> bool {
+         if destination == source {
+-            return self.entries.get(&source).is_some_and(|entry| entry.native.is_some());
++            return self.entries.contains_key(&source);
+         }
+         let known = self.entries.get(&source).filter(|entry| entry.end - source == bytes)
+-            .and_then(|entry| entry.native.clone());
++            .map(|entry| Arc::clone(&entry.native));
++        self.forget_range(destination, bytes);
+         if let Some(native) = known
+-            && let Some(ticket) = self.reserve(destination, bytes)
++            && destination != 0 && destination.is_multiple_of(256)
++            && let Some(end) = destination.checked_add(bytes).filter(|&end| end <= 1 << 40)
+         {
+-            return self.publish(ticket, native);
++            self.entries.insert(destination, Entry { end, native });
++            return true;
+         }
+-        self.forget_range(destination, bytes);
+         false
+     }
+ 
+@@ -90,7 +84,7 @@ impl<Resource: Clone> Bindings<Resource> {
+     /// them. A later overwrite of an address does not change this snapshot.
+     pub(super) fn snapshot(&self) -> Vec<(u64, Resource)> {
+         self.entries.iter()
+-            .filter_map(|(&guest, entry)| Some((guest, entry.native.as_ref()?.clone())))
++            .filter_map(|(&guest, entry)| Some((guest, entry.native.get()?.clone())))
+             .collect()
+     }
+ }
+@@ -106,13 +100,13 @@ mod tests {
+         let guest = 0x1_0000_0100;
+         let earlier = table.reserve(guest, 128).unwrap();
+         let current = table.reserve(guest, 128).unwrap();
+-        assert!(!table.publish(earlier, 10));
+-        assert!(table.publish(current, 11));
+-        assert!(!table.publish(current, 12));
++        assert!(!earlier.publish(10));
++        assert!(current.publish(11));
++        assert!(!current.publish(12));
+         table.forget_range(guest + 64, 4);
+         let next = table.reserve(guest, 128).unwrap();
+-        assert!(!table.publish(current, 13));
+-        assert!(table.publish(next, 14));
++        assert!(!current.publish(13));
++        assert!(next.publish(14));
+         assert_eq!(table.snapshot(), vec![(guest, 14)]);
+     }
+ 
+@@ -122,15 +116,17 @@ mod tests {
+         let alias = 0x1_0000_0100;
+         let mut table = Bindings::new();
+         let ready = table.reserve(source, 128).unwrap();
+-        assert!(table.publish(ready, Arc::new(4)));
++        assert!(ready.publish(Arc::new(4)));
+         assert!(table.copy(alias, source, 128));
+         let original = table.snapshot();
+         assert!(!table.copy(alias, source, 127));
+         let changing = table.reserve(source, 128).unwrap();
+-        assert!(!table.copy(alias, source, 128));
++        assert!(table.copy(alias, source, 128));
+         assert!(table.snapshot().is_empty());
+-        assert!(table.publish(changing, Arc::new(9)));
++        let newer = table.reserve(source, 128).unwrap();
++        assert!(changing.publish(Arc::new(9)));
++        assert!(newer.publish(Arc::new(12)));
+         assert_eq!(original, vec![(alias, Arc::new(4)), (source, Arc::new(4))]);
+-        assert_eq!(table.snapshot(), vec![(source, Arc::new(9))]);
++        assert_eq!(table.snapshot(), vec![(alias, Arc::new(9)), (source, Arc::new(12))]);
+     }
+ }

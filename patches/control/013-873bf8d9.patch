@@ -1,0 +1,65 @@
+From 873bf8d9046919c234a1da04896cab9bfa46fef8 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sun, 29 Nov 2026 20:08:53 +0300
+Subject: [PATCH] gpu: keep memory-guard deferrals out of driver failure counts
+
+
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 4419b6e4..94ce9ff5 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -471,6 +471,8 @@ impl HostPipeline {
+     /// A host pipeline for vertex and pixel shaders with the graphics
+     /// state `g`, or for one compute shader.
+     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
++        // Offline cache preparation also calls this without a Pending wrapper.
++        crate::memguard::take_deferred();
+         // For the report when the host device is removed: what this thread
+         // has in the library from here on.
+         super::library::label(format!("{shaders:?}"));
+diff --git a/crates/victory-gpu/src/pipeline/refused.rs b/crates/victory-gpu/src/pipeline/refused.rs
+index 1622e619..55e74a09 100644
+--- a/crates/victory-gpu/src/pipeline/refused.rs
++++ b/crates/victory-gpu/src/pipeline/refused.rs
+@@ -225,6 +225,10 @@ pub(crate) fn failed(
+     error: &windows::core::Error,
+     code: &[&[u8]],
+ ) {
++    // The memory guard returns the same HRESULT without calling the driver.
++    if crate::memguard::deferred() {
++        return;
++    }
+     let key = key(shaders);
+     let hr = error.code().0 as u32;
+     let host = crate::host::host();
+@@ -284,7 +288,7 @@ pub(crate) fn retry(
+     code: &[&[u8]],
+     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+ ) -> Option<ID3D12PipelineState> {
+-    if !retry_on() || !lacks(code).is_empty() {
++    if crate::memguard::deferred() || !retry_on() || !lacks(code).is_empty() {
+         return None;
+     }
+     let made = create();
+@@ -324,3 +328,21 @@ pub(crate) fn summary(always: bool) {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn a_guard_deferral_is_counted_only_if_the_driver_later_refuses() {
++        use crate::memguard::{self, Verdict};
++
++        let error = memguard::refusal();
++        memguard::refuse_compile("test", Verdict::Commit, None);
++        super::failed("test", &[], &error, &[]);
++        assert!(super::retry(&[], &[], || panic!("deferred driver retry")).is_none());
++        assert!(!super::seen(|state| state.keys.contains("")));
++        assert!(memguard::take_deferred());
++
++        super::failed("test", &[], &error, &[]);
++        assert!(super::seen(|state| state.keys.contains("")));
++    }
++}

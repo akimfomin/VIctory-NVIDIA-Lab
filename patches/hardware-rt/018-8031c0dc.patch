@@ -1,0 +1,60 @@
+From 8031c0dc8d94a185a969f8a6085a5c340b6babe3 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:34:22 +0300
+Subject: [PATCH] Verify rehydrated version-6 structure extents after expansion
+
+
+diff --git a/crates/victory-gpu/src/dxr/decode_meshlet.hlsl b/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
+index 93dba937..86182028 100644
+--- a/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
++++ b/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
+@@ -207,13 +207,31 @@ void main(uint3 thread : SV_DispatchThreadID)
+     }
+ #if DXR_PAGED_SOURCE
+     if (thread.x == 0 && any(original_blas != 0)) {
+-        // The original builder's packed header uses 64-byte nodes. Its
+-        // count omits the terminal node (memory::packed_len in the layer).
++        // Both forms of a version 6 bottom-level structure keep the size
++        // word. Rehydration clears the packed flag. The expanded layout
++        // checks use the header documented by TuxBox #536.
+         uint header, nodes;
+         if (guest_word(original_blas, 0, header) && guest_word(original_blas, 4, nodes)
+-                && (header & 0xffffu) == 6 && (header & 0x81000000u) == 0x81000000u
+-                && nodes > 0 && nodes < (1u << 20))
+-            status.Store(4, (nodes + 1) * 64);
++                && (header & 0xffffu) == 6 && (header & 0x80000000u) != 0
++                && nodes > 0 && nodes < (1u << 20)) {
++            uint bytes = (nodes + 1) * 64;
++            bool valid = (header & 0x01000000u) != 0;
++            if (!valid && (header & 0x00f50000u) == 0) {
++                uint leaves, boxes, root, leaves_at, remap;
++                if (guest_word(original_blas, 12, leaves) && guest_word(original_blas, 40, boxes)
++                        && guest_word(original_blas, 44, remap) && guest_word(original_blas, 48, root)
++                        && guest_word(original_blas, 52, leaves_at)) {
++                    uint root_kind = root & 7;
++                    uint root_unit = root >> 3;
++                    valid = remap == 0 && leaves_at >= 64 && (leaves_at & 63) == 0
++                        && leaves_at <= bytes && leaves > 0 && leaves <= (bytes - leaves_at) / 64
++                        && boxes >= leaves_at && boxes <= bytes && root_unit >= leaves_at / 64 && root_unit <= nodes
++                        && (root_kind == 0 || root_kind == 4 || root_kind == 5);
++                }
++            }
++            if (valid)
++                status.Store(4, bytes);
++        }
+     }
+     if (thread.x < 12 && any(transform_address != 0)) {
+         uint word;
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 12e10e8f..9dd468fd 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -340,7 +340,7 @@ fn record(list: &HostList, state: &crate::draw::State, samples: &[Sample], origi
+         output.append_ranges(&mut ranges);
+     }
+     if let Some((at, _)) = origin {
+-        ranges.push((at, 8));
++        ranges.push((at, 64));
+     }
+     let status = host.uav_buffer(16).ok_or("status-output")?;
+     let back = crate::texback::take_read_back(host, 16).ok_or("readback")?;

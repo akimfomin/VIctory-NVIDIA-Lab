@@ -1,0 +1,226 @@
+From 66fccd3ac45b902ef9601dc74ea6e3dc833f6f77 Mon Sep 17 00:00:00 2001
+From: qlfu <contributor@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:53:06 +0300
+Subject: [PATCH] perf(gpu): rewire lock-free nothing_new_with and wide_chunk
+ in refresh_front and flush_all
+
+(cherry picked from commit c4ff2452d362c239ae6020ad7b9890a5738528e6)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 4da3baed..26fbe155 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -12011,22 +12011,36 @@ fn front_sift() -> bool {
+     *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
+ }
+ 
+-/// [`front_sift`]: the spans that may copy something, in their order.
+-fn sift_front(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
++const MANY_REFRESH_CHUNK: usize = 8;
++
++/// Sifts `spans` in parallel using lock-free [`crate::shadow::Shadow::nothing_new_with`],
++/// keeping only spans that may copy something, in their original order.
++fn sift_spans(
++    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
++    ahead_snap: &[(usize, usize)],
++) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+     use std::sync::atomic::AtomicBool;
+-    let spans = std::sync::Arc::new(spans);
+-    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..spans.len()).map(|_| AtomicBool::new(false)).collect());
+-    let (s, k) = (spans.clone(), keep.clone());
+-    crate::shadow::wide_each(spans.len(), move |i| {
+-        let (shadow, from, to) = &s[i];
+-        if !shadow.nothing_new(*from, *to - *from) {
+-            k[i].store(true, Ordering::Relaxed);
++    let all = spans.len();
++    let keep: Vec<AtomicBool> = (0..all).map(|_| AtomicBool::new(false)).collect();
++    crate::shadow::wide_each_scoped(all, MANY_REFRESH_CHUNK, &|lo, hi| {
++        for i in lo..hi {
++            let (shadow, from, to) = &spans[i];
++            if !shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
++                keep[i].store(true, Ordering::Relaxed);
++            }
+         }
+     });
+-    let spans = std::sync::Arc::try_unwrap(spans).unwrap_or_else(|a| (*a).clone());
+-    let left: Vec<_> = spans.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(s, _)| s).collect();
+-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
+-    left
++    let mut idx = 0usize;
++    spans.retain(|_| {
++        let k = keep[idx].load(Ordering::Relaxed);
++        idx += 1;
++        k
++    });
++    let skipped = (all - spans.len()) as u64;
++    if skipped != 0 {
++        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
++    }
++    spans
+ }
+ 
+ /// Start the largest texture first in this CPU worker batch, leaving every
+@@ -12485,18 +12499,28 @@ impl Batch {
+         let batch = crate::shadow::new_batch();
+         let kept = crate::watch::is_kept();
+         let mut lap = std::time::Instant::now();
+-        // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
++        // Very many are sifted on all threads with `VICTORY_FRONT_SIFT` or when
++        // `ask_ahead` will run; when `kept` is on without `front_sift`, check
++        // lock-free inline inside the single parallel refresh dispatch below.
+         const FEW: usize = 256;
+-        if front_sift() && !batch && spans.len() > FEW {
+-            spans = sift_front(spans);
+-        } else {
+-            let all = spans.len();
+-            if batch {
+-                let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
+-                spans.retain(|_| !same.next().unwrap_or(false));
++        let check_inline = !batch && !front_sift() && kept && spans.len() > FEW;
++        if !batch && !check_inline {
++            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
++            if spans.len() > FEW {
++                spans = sift_spans(spans, &self.ahead_snap);
+             } else {
+-                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
++                let all = spans.len();
++                let ahead_snap = &self.ahead_snap;
++                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
++                let skipped = (all - spans.len()) as u64;
++                if skipped != 0 {
++                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
++                }
+             }
++        } else if batch {
++            let all = spans.len();
++            let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
++            spans.retain(|_| !same.next().unwrap_or(false));
+             let skipped = (all - spans.len()) as u64;
+             if skipped != 0 {
+                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+@@ -12521,21 +12545,35 @@ impl Batch {
+         if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
+             largest_first(&mut due, |staging| staging.memory().1);
+         }
+-        if ahead {
++        if check_inline {
+             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+         }
+         let ahead_snap = &self.ahead_snap;
+         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+-        // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
+-        crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
+-            for i in lo..hi {
++        // (The textures one to a thread; the copies chunked by MANY_REFRESH_CHUNK
++        // when checking inline, else as `VICTORY_WIDE_CHUNK` says.)
++        let chunk = if check_inline { MANY_REFRESH_CHUNK } else { crate::shadow::wide_chunk() };
++        let span_chunks = spans.len().div_ceil(chunk);
++        crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
++            let mut noops = 0u64;
++            for job in lo..hi {
+                 // The textures first: they are the longer pieces.
+-                let Some(i) = i.checked_sub(due.len()) else {
+-                    due[i].refresh();
++                let Some(ci) = job.checked_sub(due.len()) else {
++                    due[job].refresh();
+                     continue;
+                 };
+-                let (shadow, from, to) = &spans[i];
+-                Self::update(shadow, *from, *to);
++                let start = ci * chunk;
++                let end = (start + chunk).min(spans.len());
++                for (shadow, from, to) in &spans[start..end] {
++                    if check_inline && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
++                        noops += 1;
++                        continue;
++                    }
++                    Self::update(shadow, *from, *to);
++                }
++            }
++            if noops > 0 {
++                FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
+             }
+         });
+         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+@@ -12579,7 +12617,9 @@ impl Batch {
+             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+         }
+         let started = std::time::Instant::now();
+-        due.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
++        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
++        let ahead_snap = &self.ahead_snap;
++        due.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+         if due.is_empty() {
+             let ns = started.elapsed().as_nanos() as u64;
+             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
+@@ -12665,7 +12705,6 @@ impl Batch {
+         // and any thread woken. (Thousands of them, the heap's buffer views
+         // once a frame: on the threads, below.)
+         const FEW: usize = 256;
+-        const MANY_CHUNK: usize = 8;
+         let light = crate::watch::light();
+         let batch = crate::shadow::new_batch();
+         let kept = crate::watch::is_kept();
+@@ -12677,7 +12716,8 @@ impl Batch {
+                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
+                 self.refreshes.retain(|_| !same.next().unwrap_or(false));
+             } else {
+-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
++                let ahead_snap = &self.ahead_snap;
++                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+             }
+             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
+             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+@@ -12688,7 +12728,8 @@ impl Batch {
+         let sifted = many && flush_sift();
+         if sifted {
+             let started = std::time::Instant::now();
+-            self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes));
++            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
++            self.refreshes = sift_spans(std::mem::take(&mut self.refreshes), &self.ahead_snap);
+             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+         }
+         if many {
+@@ -12726,10 +12767,15 @@ impl Batch {
+             if light {
+                 // A number to a free thread, not a job to each copy.
+                 let check_noop = self.refreshes.len() > FEW && !sifted && !batch;
+-                crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
++                if check_noop {
++                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
++                }
++                let ahead_snap = &self.ahead_snap;
++                let chunk = if check_noop { MANY_REFRESH_CHUNK } else { crate::shadow::wide_chunk() };
++                crate::shadow::wide_each_scoped(self.refreshes.len(), chunk, &|lo, hi| {
+                     let mut noops = 0u64;
+                     for (shadow, from, to) in &self.refreshes[lo..hi] {
+-                        if check_noop && shadow.nothing_new(*from, *to - *from) {
++                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                             noops += 1;
+                             continue;
+                         }
+@@ -12774,24 +12820,6 @@ fn flush_sift() -> bool {
+     *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
+ }
+ 
+-/// [`flush_sift`]: the refreshes that may copy something, in their order.
+-fn sift_refreshes(refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+-    use std::sync::atomic::AtomicBool;
+-    let refreshes = std::sync::Arc::new(refreshes);
+-    let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..refreshes.len()).map(|_| AtomicBool::new(false)).collect());
+-    let (r, k) = (refreshes.clone(), keep.clone());
+-    crate::shadow::wide_each(refreshes.len(), move |i| {
+-        let (shadow, from, to) = &r[i];
+-        if !shadow.nothing_new(*from, *to - *from) {
+-            k[i].store(true, Ordering::Relaxed);
+-        }
+-    });
+-    let refreshes = std::sync::Arc::try_unwrap(refreshes).unwrap_or_else(|a| (*a).clone());
+-    let left: Vec<_> = refreshes.into_iter().zip(keep.iter()).filter(|(_, k)| k.load(Ordering::Relaxed)).map(|(r, _)| r).collect();
+-    FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
+-    left
+-}
+-
+ /// Copies title memory at submission. The ranges were checked against their
+ /// resources when recorded, but the title may since have unmapped pages of
+ /// them (tiled memory, page mappings), which read as zeros here; a title

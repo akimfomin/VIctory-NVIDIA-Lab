@@ -1,0 +1,100 @@
+From 98b744efdb4425294d314e76fd1ea02811cd685b Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:01:14 +0300
+Subject: [PATCH] Include addressed memory copies in the native scene ledger
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index bdc0a4a9..4dba0d30 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -154,8 +154,8 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     static STATIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     let rehydrate = addresses.is_some();
+-    let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 4608, &STATIC_BUILDS) }
+-        else { (ELEMENT_BYTES, 1536, &DYNAMIC_BUILDS) };
++    let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 3072, &STATIC_BUILDS) }
++        else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
+     let count = count.min(4096) as usize;
+     let mut work = Vec::new();
+     let mut builds = 0;
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 2c474900..32ca292d 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -117,15 +117,46 @@ pub(super) fn enabled() -> bool {
+     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_BVH_NATIVE_SCENE").is_some_and(|v| v == "1"))
+ }
+ 
++fn tracks_copy(to: u64, from: u64, bytes: u64) -> bool {
++    enabled() && bytes != 0 && (to >= 1 << 32 || from >= 1 << 32)
++}
++
++fn copy_binding(to: u64, from: u64, bytes: u64) -> bool {
++    let mut state = ledger();
++    let before = state.bindings.len();
++    let copied = state.bindings.copy(to, from, bytes);
++    if copied || before != state.bindings.len() {
++        state.generation = state.generation.wrapping_add(1);
++    }
++    copied
++}
++
+ pub(crate) fn copy(list: &HostList, to: u64, from: u64, bytes: u64) {
+-    if enabled() && (to >= 1 << 32 || from >= 1 << 32) {
+-        list.defer_host(move || {
+-            let mut state = ledger();
+-            let before = state.bindings.len();
+-            if state.bindings.copy(to, from, bytes) || before != state.bindings.len() {
+-                state.generation = state.generation.wrapping_add(1);
+-            }
+-        });
++    if tracks_copy(to, from, bytes) {
++        list.defer_host(move || { copy_binding(to, from, bytes); });
++    }
++}
++
++/// CopyMemoryToMemoryX records either an ordered GPU copy or a CPU
++/// callback. The CPU case calls this only after it actually copied bytes.
++pub(crate) fn copy_addresses(list: Option<&HostList>, to: u64, from: u64, bytes: u64) {
++    if !tracks_copy(to, from, bytes) {
++        return;
++    }
++    let update = move || {
++        static COPIES: AtomicU32 = AtomicU32::new(0);
++        static ALIASES: AtomicU32 = AtomicU32::new(0);
++        let aliased = copy_binding(to, from, bytes);
++        let copies = COPIES.fetch_add(1, Relaxed) + 1;
++        let aliases = if aliased { ALIASES.fetch_add(1, Relaxed) + 1 } else { ALIASES.load(Relaxed) };
++        if copies.is_power_of_two() || (aliased && aliases.is_power_of_two()) {
++            tracing::info!(copies, aliases, "bvh native address copies");
++        }
++    };
++    if let Some(list) = list {
++        list.defer_host(update);
++    } else {
++        update();
+     }
+ }
+ 
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 1954fdfc..211235b5 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -2216,6 +2216,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
+     {
+         let len = len as usize;
+         if list.place_copy(dst as usize, src as usize, len) {
++            crate::dxr::native_scene::copy_addresses(Some(list), dst, src, len as u64);
+             with_state(this, |_, state| state.copied());
+             return;
+         }
+@@ -2225,6 +2226,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
+             {
+                 // SAFETY: both ranges are committed title memory.
+                 unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
++                crate::dxr::native_scene::copy_addresses(None, dst, src, len as u64);
+             }
+         });
+     }

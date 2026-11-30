@@ -1,0 +1,109 @@
+From ad4accc97b59283a69dbf67d499885984fbf5d1a Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:27:31 +0300
+Subject: [PATCH] Keep a bounded live sample of hardware ray tracing coverage
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 06ebcda9..12e10e8f 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -140,6 +140,8 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+     let mut parsed = 0;
+     let mut have_extent = 0;
+     let mut answered_extents = 0;
++    let mut size_words = 0;
++    let mut size_zeroes = 0;
+     let mut tops = 0;
+     for i in 0..count {
+         let Some(raw) = descs.checked_add((i * stride) as u64).and_then(|at| title_bytes(at, stride)) else { continue };
+@@ -150,7 +152,10 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+         parsed += 1;
+         let geometry = geometries(&desc.inputs).unwrap_or_default();
+         let reported = if let Some(sizes) = sizes {
+-            sizes.checked_add((8 * i) as u64).and_then(|at| title_bytes(at, 8)).map(|raw| qword(&raw, 0))
++            let value = sizes.checked_add((8 * i) as u64).and_then(|at| title_bytes(at, 8)).map(|raw| qword(&raw, 0));
++            size_words += usize::from(value.is_some());
++            size_zeroes += usize::from(value == Some(0));
++            value
+         } else {
+             TOLD_SIZES.lock().unwrap_or_else(|e| e.into_inner()).sizes.get(&desc.inputs.key(&geometry)).copied()
+         };
+@@ -190,7 +195,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+     static DYNAMIC_LOG: AtomicU32 = AtomicU32::new(0);
+     let log = if rehydrate { &STATIC_LOG } else { &DYNAMIC_LOG };
+     if log.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_ok() {
+-        tracing::info!(rehydrate, count, parsed, have_extent, answered_extents, tops, builds, "bvh native scene input batches");
++        tracing::info!(rehydrate, count, parsed, have_extent, answered_extents, size_words, size_zeroes, tops, builds, "bvh native scene input batches");
+     }
+     if work.is_empty() {
+         return;
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index a2212803..a313b3c0 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -18,6 +18,8 @@ const MAX_INSTANCES: u32 = 65_535;
+ const MAX_CHECKS: u32 = 16;
+ const MIN_MODELS: u32 = 384;
+ const FRAME_SPACING: u64 = 32;
++const STARTUP_CHECKS: u32 = 4;
++const LIVE_FRAME_SPACING: u64 = 96;
+ const REQUESTS_PER_SCENE: usize = 1024;
+ const REQUEST_LIFETIME: u64 = 240;
+ const REBUILDS_PER_FRAME: u32 = 16;
+@@ -81,15 +83,19 @@ struct SceneCadence {
+ 
+ impl SceneCadence {
+     fn allow(&mut self, frame: u64, models: u32, last_publish: u64) -> bool {
++        if self.checks >= MAX_CHECKS || models < MIN_MODELS || frame < self.next_frame {
++            return false;
++        }
++        let startup = self.checks < STARTUP_CHECKS;
++        let growing = models.saturating_sub(self.last_count) >= 256;
+         let settled = frame.saturating_sub(last_publish) >= FRAME_SPACING;
+-        if self.checks >= MAX_CHECKS || models < MIN_MODELS || frame < self.next_frame
+-            || (!settled && (self.checks >= MAX_CHECKS - 4 || models.saturating_sub(self.last_count) < 256))
+-        {
++        if startup && !growing && !settled && frame < self.next_frame.saturating_add(FRAME_SPACING) {
+             return false;
+         }
+         self.checks += 1;
+         self.last_count = models;
+-        self.next_frame = frame.saturating_add(FRAME_SPACING);
++        let spacing = if self.checks < STARTUP_CHECKS { FRAME_SPACING } else { LIVE_FRAME_SPACING };
++        self.next_frame = frame.saturating_add(spacing);
+         true
+     }
+ }
+@@ -350,19 +356,24 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn scene_checks_leave_budget_for_the_loaded_world() {
++    fn scene_checks_continue_at_a_bounded_rate_during_live_builds() {
+         let mut cadence = SceneCadence { checks: 0, last_count: 0, next_frame: 0 };
+         assert!(!cadence.allow(100, MIN_MODELS - 1, 100));
+         assert!(cadence.allow(100, MIN_MODELS, 100));
+         assert!(!cadence.allow(101, MIN_MODELS + 256, 101));
+-        for i in 1..(MAX_CHECKS - 4) {
+-            let frame = 100 + u64::from(i) * FRAME_SPACING;
++        let mut frame = 100 + FRAME_SPACING * 2;
++        assert!(cadence.allow(frame, MIN_MODELS, frame));
++        for i in 2..STARTUP_CHECKS {
++            frame += FRAME_SPACING;
+             assert!(cadence.allow(frame, MIN_MODELS + i * 256, frame));
+         }
+-        let frame = 100 + u64::from(MAX_CHECKS) * FRAME_SPACING;
+-        let models = MIN_MODELS + MAX_CHECKS * 256;
+-        assert!(!cadence.allow(frame, models, frame));
+-        assert!(cadence.allow(frame + FRAME_SPACING, models, frame));
++        let models = MIN_MODELS + STARTUP_CHECKS * 256;
++        for _ in STARTUP_CHECKS..MAX_CHECKS {
++            assert!(!cadence.allow(frame + FRAME_SPACING, models, frame));
++            frame += LIVE_FRAME_SPACING;
++            assert!(cadence.allow(frame, models, frame));
++        }
++        assert!(!cadence.allow(frame + LIVE_FRAME_SPACING, models, frame));
+     }
+ 
+     #[test]

@@ -1,0 +1,146 @@
+From 66d57d5216aa692bc1befc9e93cfe916cb25eca3 Mon Sep 17 00:00:00 2001
+From: Ondra97 <47064087+Ondra97@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:33:29 +0100
+Subject: [PATCH] Skip page faults for unread BVH nodes
+
+(cherry picked from commit 371b6fb6a40c10752a0b2680cdd3747932d5286e)
+
+diff --git a/crates/victory-shader/src/emit/intersect.rs b/crates/victory-shader/src/emit/intersect.rs
+index 04888774..89889628 100644
+--- a/crates/victory-shader/src/emit/intersect.rs
++++ b/crates/victory-shader/src/emit/intersect.rs
+@@ -206,6 +206,9 @@ impl<'a> Lower<'a> {
+             }
+             return Ok(());
+         }
++        let k7 = self.s.m.i32(7);
++        let kind = self.s.m.bin(c, Bin::And, pointer, k7);
++        let k6 = self.s.m.i32(6);
+         let at = match nodes {
+             BvhNodes::Resource => {
+                 let src = self
+@@ -234,8 +237,13 @@ impl<'a> Lower<'a> {
+                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
+                 // One look for the node's copy, before the branches: a
+                 // node is 64 bytes on 64, so its first half lies in one
+-                // 64 KiB page whatever its kind.
+-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard, true);
++                // 64 KiB page whatever its kind. Only triangles and boxes
++                // read the page, so only they can ask the host to fetch it.
++                let reads_node = self.s.m.cmp(c, pred::IULT, kind, k6);
++                let fault_guard = guard.map_or(reads_node, |active| {
++                    self.s.m.bin(c, Bin::And, active, reads_node)
++                });
++                let (handle, byte, mapped) = self.bvh_memory(low, high, Some(fault_guard), true);
+                 NodeAt::Memory {
+                     handle,
+                     byte,
+@@ -248,8 +256,7 @@ impl<'a> Lower<'a> {
+         let zero = self.s.m.i32(0);
+         let gate = self.begin_guarded(guard);
+         let head = self.cur;
+-        let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
+-        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
++        let k4 = self.s.m.i32(4);
+         let pair = self.s.m.bin(head, Bin::And, pointer, k6);
+         let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
+         let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
+diff --git a/crates/victory-shader/src/emit/intersect_tests.rs b/crates/victory-shader/src/emit/intersect_tests.rs
+index 847b9487..9836d7c5 100644
+--- a/crates/victory-shader/src/emit/intersect_tests.rs
++++ b/crates/victory-shader/src/emit/intersect_tests.rs
+@@ -10,9 +10,9 @@
+ //! descriptor of numbers over title memory with the structure's address in
+ //! the node pointer or in the descriptor. These tests have no host that
+ //! keeps copies of title memory and their directory, so for the second
+-//! they put a stand-in under the node reader
+-//! (`lower::intersect::TEST_MEMORY`); without it the same program reads
+-//! through the directory, which is only checked to lower and validate.
++//! they put a stand-in under the node reader for the scene tests
++//! (`lower::intersect::TEST_MEMORY`). A separate test supplies the real
++//! directory and checks which pages the shader asks the host to fetch.
+ 
+ use super::host::{Dispatch, Host, Root, Stride, View};
+ use super::lower::intersect::TEST_MEMORY;
+@@ -670,6 +670,81 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
+     }
+ }
+ 
++#[test]
++fn only_active_nodes_with_bounds_or_vertices_report_missing_pages() {
++    let _one = super::valu_tests::ONE_AT_A_TIME
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    // One unmapped page per lane so false faults cannot hide behind real ones.
++    let first_page = 16u32;
++    let cases = [(4, true), (0, true), (6, true), (7, true), (4, false)];
++    let mut data = vec![0; (NODES / 4) as usize];
++    for (lane, (kind, active)) in cases.into_iter().enumerate() {
++        let page = first_page + lane as u32;
++        let record = &mut data[lane * (RECORD / 4) as usize..];
++        record[0] = (page << 13) | kind;
++        record[2] = 100.0f32.to_bits();
++        record[6] = 1.0f32.to_bits();
++        record[9] = 1.0f32.to_bits();
++        record[10] = f32::INFINITY.to_bits();
++        record[11] = f32::INFINITY.to_bits();
++        record[12] = u32::from(active);
++    }
++    let directory = vec![0; 2 * (first_page as usize + cases.len())];
++    let faults = [first_page, first_page + 1].map(|page| {
++        let slot = (page % (super::MEMORY_FAULTS - 1) + 1) as usize;
++        (slot, page)
++    });
++
++    for (label, warp) in [("hardware", false), ("WARP", true)] {
++        let Ok(host) = Host::new(warp) else {
++            eprintln!("no SM 6.6 {label} device; skipped");
++            continue;
++        };
++        for wide in [false, true] {
++            let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
++            let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
++            let mut constants = vec![0; shader.user_data_dwords() as usize];
++            for u in &shader.user_data {
++                if u.root == RootType::Other(super::USER_MEMORY_BASE) {
++                    constants[u.index as usize] = 2;
++                }
++            }
++            let out = host
++                .dispatch(&root, &pso, &Dispatch {
++                    roots: vec![
++                        (0, Root::Constants(constants)),
++                        (1, Root::Uav(vec![0; super::MEMORY_FAULTS as usize])),
++                        (2, Root::View { srv: true, data: directory.clone() }),
++                    ],
++                    views: &[
++                        View::Buffer { data: &data, stride: Stride::Raw },
++                        View::RawUav(4 * THREADS),
++                        View::Buffer { data: &[0; 32], stride: Stride::Raw },
++                    ],
++                    samplers: &[],
++                    groups: [1, 1, 1],
++                })
++                .expect("dispatch with unmapped pages");
++            let results = [
++                [bvh::NONE; 4],
++                bvh::MISS.map(f32::to_bits),
++                [u32::MAX; 4],
++                [u32::MAX; 4],
++                BEFORE,
++            ];
++            for (lane, want) in results.iter().enumerate() {
++                assert_eq!(&out[0][4 * lane..4 * lane + 4], want, "{label} wide={wide} lane={lane}");
++            }
++            let reported: Vec<_> = out[1].iter().copied().enumerate()
++                .filter(|&(_, page)| page != 0)
++                .collect();
++            assert_eq!(reported, faults, "{label} wide={wide} reported pages by slot");
++            eprintln!("{label} wide={wide}: only pages {first_page} and {} reported", first_page + 1);
++        }
++    }
++}
++
+ /// Pure env policy check for `VICTORY_BVH_NO_HIT` / `VICTORY_BVH_BUILDER`.
+ #[test]
+ fn bvh_no_hit_policy_is_opt_in_and_blocked_when_builder_is_on() {

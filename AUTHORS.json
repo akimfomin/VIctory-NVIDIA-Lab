@@ -1,0 +1,258 @@
+{
+  "control": [
+    {
+      "commit": "6ad5cbc755ce369964030e8ba83d9e0c486fc46f",
+      "author": "qlfu",
+      "title": "fix(gpu): restore !busy check in slot_evict and Host::fetch_buffer step-down",
+      "path": "patches/control/001-6ad5cbc7.patch"
+    },
+    {
+      "commit": "23b4905254f813c0609745f10dad907fd431394f",
+      "author": "qlfu",
+      "title": "perf(gpu): use write-back strides table and lock-free view_address lookup in sync_heaps",
+      "path": "patches/control/002-23b49052.patch"
+    },
+    {
+      "commit": "66fccd3ac45b902ef9601dc74ea6e3dc833f6f77",
+      "author": "qlfu",
+      "title": "perf(gpu): rewire lock-free nothing_new_with and wide_chunk in refresh_front and flush_all",
+      "path": "patches/control/003-66fccd3a.patch"
+    },
+    {
+      "commit": "9ab0e59412539d9e1946672e8c3f037482811f12",
+      "author": "Mikael Järvinen",
+      "title": "Apply upstream #1561 to the pinned control for isolated comparison",
+      "path": "patches/control/004-9ab0e594.patch"
+    },
+    {
+      "commit": "e8b36e1fcaa273acedcfdf1d18430d64287cff53",
+      "author": "qlfu",
+      "title": "shader: try exact Wave32 lowerings before folding and cap eager fold at 255 host VGPRs",
+      "path": "patches/control/005-e8b36e1f.patch"
+    },
+    {
+      "commit": "ec4083d38c325fbabd799b50542b9276a5e3ef4f",
+      "author": "Ondra97",
+      "title": "End pipeline waits when a compile is deferred",
+      "path": "patches/control/006-ec4083d3.patch"
+    },
+    {
+      "commit": "32fe32845b0d94eb2c1107f801dcd5407ba09c80",
+      "author": "Codex",
+      "title": "Read the shared BVH box payload before branching on precision",
+      "path": "patches/control/007-32fe3284.patch"
+    },
+    {
+      "commit": "66d57d5216aa692bc1befc9e93cfe916cb25eca3",
+      "author": "Ondra97",
+      "title": "Skip page faults for unread BVH nodes",
+      "path": "patches/control/008-66d57d52.patch"
+    },
+    {
+      "commit": "de015ab3f7621f8acc76c96a59a523cd4198395f",
+      "author": "Yawnz",
+      "title": "Return orphaned RT structure tail pages to existing arenas at sweep time",
+      "path": "patches/control/009-de015ab3.patch"
+    },
+    {
+      "commit": "d0a4efb935085a9a8016606ccea192cdf237ffa3",
+      "author": "Yawnz",
+      "title": "Keep newly prepared pages until their deferred first ownership is published",
+      "path": "patches/control/010-d0a4efb9.patch"
+    },
+    {
+      "commit": "d7ffe3c15fb994d36fcea19d490fbb57a760ef42",
+      "author": "Codex",
+      "title": "Skip BVH reads when a node cannot use its payload",
+      "path": "patches/control/011-d7ffe3c1.patch"
+    },
+    {
+      "commit": "4b0370891a763dc55034ace4937f531982d151d0",
+      "author": "Davide",
+      "title": "Windows in card memory the CPU maps on 16 GB cards too, not only on small hosts (VICTORY_WINDOWS_BAR_MB=4096 unset)",
+      "path": "patches/control/012-4b037089.patch"
+    },
+    {
+      "commit": "873bf8d9046919c234a1da04896cab9bfa46fef8",
+      "author": "Codex",
+      "title": "gpu: keep memory-guard deferrals out of driver failure counts",
+      "path": "patches/control/013-873bf8d9.patch"
+    },
+    {
+      "commit": "1fb4e9372d6c4798c0a7f43bcda96d407f2f7b00",
+      "author": "steven-seagull27",
+      "title": "Eliminate per-submission allocation churn and O(N^2) grouping in card_before, card_record, and send::take",
+      "path": "patches/control/014-1fb4e937.patch"
+    },
+    {
+      "commit": "f81ce07a9df1e8916b322ee5149e7f67399a8451",
+      "author": "nidea1",
+      "title": "gpu: scope indirect clamp UAV barriers to source, count, and budget buffers",
+      "path": "patches/control/015-f81ce07a.patch"
+    },
+    {
+      "commit": "ea96957fc1d32758fea78a119f1f6ee33796dc5b",
+      "author": "fox-5090",
+      "title": "Present: the swap chain on a queue of its own (VICTORY_PRESENT_QUEUE=1)",
+      "path": "patches/control/016-ea96957f.patch"
+    },
+    {
+      "commit": "a6842cbc44af3663289f31730949446bacc8aefd",
+      "author": "fox-5090",
+      "title": "Present queue: VICTORY_PRESENT_TRACE=<file> writes when each frame was handed over and presented",
+      "path": "patches/control/017-a6842cbc.patch"
+    },
+    {
+      "commit": "38887f9a14af1b9118371a7d7d66d08c27f0669b",
+      "author": "wrq2007",
+      "title": "Parallelize many small submission-owned copy runs",
+      "path": "patches/control/018-38887f9a.patch"
+    },
+    {
+      "commit": "a917d49dc9557b2494900239b8b7629b5e0b8531",
+      "author": "101Leafy",
+      "title": "Write watch: a range the kernel refused is not asked again for 64 frames, or until the title is given memory over it (VICTORY_REFUSED_KEEP=0: every asking goes to the kernel)",
+      "path": "patches/control/019-a917d49d.patch"
+    },
+    {
+      "commit": "15ae8a097aed87245a9c98ac9e6a7053465cb2ff",
+      "author": "Codex",
+      "title": "Drain the presentation queue before replacing frame resources",
+      "path": "patches/control/020-15ae8a09.patch"
+    },
+    {
+      "commit": "e660311e7f3f571e9fee64d153ec205fd183f678",
+      "author": "local",
+      "title": "Ray tracing: ready geometry before builder reads it",
+      "path": "patches/control/021-e660311e.patch"
+    }
+  ],
+  "hardware_rt": [
+    {
+      "commit": "0584b3e8f0dd253bb503b8e1a4d771c78729490f",
+      "author": "Codex",
+      "title": "DXR: inspect native build input coverage without changing the renderer",
+      "path": "patches/hardware-rt/001-0584b3e8.patch"
+    },
+    {
+      "commit": "033023dc0e6a423ec1d80c9bd03e50f2010e7505",
+      "author": "Codex",
+      "title": "DXR: decode console meshlet indices and packed positions",
+      "path": "patches/hardware-rt/002-033023dc.patch"
+    },
+    {
+      "commit": "058dea4a55e7566e7372465cf5aadc1a88524b2e",
+      "author": "Codex",
+      "title": "Probe GPU meshlet decoding through title memory pages",
+      "path": "patches/hardware-rt/003-058dea4a.patch"
+    },
+    {
+      "commit": "e457c4984a48f129b9a6d49434ad0676feb0007d",
+      "author": "Codex",
+      "title": "Resolve DXR decoder inputs from title memory pages",
+      "path": "patches/hardware-rt/004-e457c498.patch"
+    },
+    {
+      "commit": "b475e3fc0ea52c7a8db38b5acf30c465bc741c09",
+      "author": "Codex",
+      "title": "Build native DXR geometry from decoded game buffers",
+      "path": "patches/hardware-rt/005-b475e3fc.patch"
+    },
+    {
+      "commit": "5726ffd571a82088a8ed284b6f5571faa2399b4b",
+      "author": "Codex",
+      "title": "Keep DXR instance bindings scoped to the completed build",
+      "path": "patches/hardware-rt/006-5726ffd5.patch"
+    },
+    {
+      "commit": "d160b259ae4a768faa01817d1a675a89ad00d708",
+      "author": "Codex",
+      "title": "Retire native scene bindings after overlapping writes",
+      "path": "patches/hardware-rt/007-d160b259.patch"
+    },
+    {
+      "commit": "bcc0c0a8f4a72092f7ff29642bfa9ccf9601538a",
+      "author": "Codex",
+      "title": "Record DXR instance rebinding through a shared command encoder",
+      "path": "patches/hardware-rt/008-bcc0c0a8.patch"
+    },
+    {
+      "commit": "7cb6868066166e3ac1dc9d073fbe860647205c6d",
+      "author": "Codex",
+      "title": "Retain the correct native generation across ordered copies",
+      "path": "patches/hardware-rt/009-7cb68680.patch"
+    },
+    {
+      "commit": "7ec5aa5c9f71ead7133ec6c4dcc443533c00a2bd",
+      "author": "Codex",
+      "title": "Build transformed console geometry and validate native scene updates",
+      "path": "patches/hardware-rt/010-7ec5aa5c.patch"
+    },
+    {
+      "commit": "15d4e755083e47db6d37230879aea66554aee5cb",
+      "author": "Codex",
+      "title": "Build and validate native scene snapshots from game instances",
+      "path": "patches/hardware-rt/011-15d4e755.patch"
+    },
+    {
+      "commit": "ff1ec9fbf0669b132b4d9fbd9b000553fee544f9",
+      "author": "Codex",
+      "title": "Diagnose and preserve address matches when geometry extents are absent",
+      "path": "patches/hardware-rt/012-ff1ec9fb.patch"
+    },
+    {
+      "commit": "591ae95bae8bb749cd3286a5dca2511c851c0e61",
+      "author": "Codex",
+      "title": "Cover mixed geometry and sample native scenes after loading",
+      "path": "patches/hardware-rt/013-591ae95b.patch"
+    },
+    {
+      "commit": "fdc43d04d7a92ab981dafc39ad82aaec07f7acf4",
+      "author": "Codex",
+      "title": "Prioritize rebuilding models referenced by incomplete native scenes",
+      "path": "patches/hardware-rt/014-fdc43d04.patch"
+    },
+    {
+      "commit": "ef543c31779c6b79f5cc08acc63197376c06fded",
+      "author": "Codex",
+      "title": "Verify current scene references and count uncertain bindings per instance",
+      "path": "patches/hardware-rt/015-ef543c31.patch"
+    },
+    {
+      "commit": "58ce9bbefb32038e5b3c7bff9fdf70329cd56d1a",
+      "author": "Codex",
+      "title": "Track ordered BVH copies using per-build size answers",
+      "path": "patches/hardware-rt/016-58ce9bbe.patch"
+    },
+    {
+      "commit": "ad4accc97b59283a69dbf67d499885984fbf5d1a",
+      "author": "Codex",
+      "title": "Keep a bounded live sample of hardware ray tracing coverage",
+      "path": "patches/hardware-rt/017-ad4accc9.patch"
+    },
+    {
+      "commit": "8031c0dc8d94a185a969f8a6085a5c340b6babe3",
+      "author": "Codex",
+      "title": "Verify rehydrated version-6 structure extents after expansion",
+      "path": "patches/hardware-rt/018-8031c0dc.patch"
+    },
+    {
+      "commit": "eadbe139a6f13928217856db7cab11a0bfe90eb6",
+      "author": "Codex",
+      "title": "Read packed rehydration extents through their alternate CPU view",
+      "path": "patches/hardware-rt/019-eadbe139.patch"
+    },
+    {
+      "commit": "26834130ed9ce5cd95abb2787e97c8968db33b68",
+      "author": "Codex",
+      "title": "Extend diagnostic model budgets and classify sampled missing references",
+      "path": "patches/hardware-rt/020-26834130.patch"
+    },
+    {
+      "commit": "98b744efdb4425294d314e76fd1ea02811cd685b",
+      "author": "Codex",
+      "title": "Include addressed memory copies in the native scene ledger",
+      "path": "patches/hardware-rt/021-98b744ef.patch"
+    }
+  ]
+}

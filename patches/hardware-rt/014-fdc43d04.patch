@@ -1,0 +1,329 @@
+From fdc43d04d7a92ab981dafc39ad82aaec07f7acf4 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 04:42:10 +0300
+Subject: [PATCH] Prioritize rebuilding models referenced by incomplete native
+ scenes
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index f16493f8..2e28a2d9 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -121,7 +121,7 @@ pub(super) fn scene_enabled() -> bool {
+ }
+ 
+ enum SceneWork {
+-    Bottom(Vec<Sample>, u64, Option<u64>),
++    Bottom(Vec<Sample>, u64, Option<u64>, bool),
+     Top(Inputs, u64, u64),
+     Forget(u64, u64),
+ }
+@@ -159,9 +159,11 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+             tops += 1;
+             work.push(SceneWork::Top(desc.inputs, desc.dest, span));
+         } else {
+-            let samples = (builds < 24 && counter.load(Relaxed) < budget).then(|| samples(&geometry)).flatten();
++            let requested = !rehydrate && native_scene::wants_rebuild(desc.dest);
++            let samples = (builds < 24 && (requested || counter.load(Relaxed) < budget))
++                .then(|| samples(&geometry)).flatten();
+             if let Some(samples) = samples {
+-                work.push(SceneWork::Bottom(samples, desc.dest, reported));
++                work.push(SceneWork::Bottom(samples, desc.dest, reported, requested));
+                 builds += 1;
+             } else {
+                 work.push(SceneWork::Forget(desc.dest, span));
+@@ -181,10 +183,18 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+         let mut changed = false;
+         for entry in work {
+             match entry {
+-                SceneWork::Bottom(samples, at, span) => {
+-                    if counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).is_ok() {
++                SceneWork::Bottom(samples, at, span, requested) => {
++                    let targeted = requested && native_scene::take_rebuild(at);
++                    if targeted || counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).is_ok() {
+                         match record(list, state, &samples, Some((at, span))) {
+                             Ok(()) => {
++                                if targeted {
++                                    static TARGETED: AtomicU32 = AtomicU32::new(0);
++                                    let count = TARGETED.fetch_add(1, Relaxed) + 1;
++                                    if count == 1 || count.is_multiple_of(64) {
++                                        tracing::info!(count, "bvh scene requested models rebuilt");
++                                    }
++                                }
+                                 changed = true;
+                                 continue;
+                             }
+diff --git a/crates/victory-gpu/src/dxr/instance_commands.rs b/crates/victory-gpu/src/dxr/instance_commands.rs
+index fcf6cb7a..a1af5e63 100644
+--- a/crates/victory-gpu/src/dxr/instance_commands.rs
++++ b/crates/victory-gpu/src/dxr/instance_commands.rs
+@@ -66,8 +66,8 @@ impl InstanceRebinder {
+         &self,
+         list: &ID3D12GraphicsCommandList,
+         heap: &ID3D12DescriptorHeap,
+-        words: &[u32; 7],
+-        [directory, mapping, output, status]: [u64; 4],
++        words: &[u32; 8],
++        [directory, mapping, output, status, requests]: [u64; 5],
+     ) {
+         unsafe {
+             list.SetDescriptorHeaps(&[Some(heap.clone())]);
+@@ -78,6 +78,7 @@ impl InstanceRebinder {
+             list.SetComputeRootShaderResourceView(2, mapping);
+             list.SetComputeRootUnorderedAccessView(3, output);
+             list.SetComputeRootUnorderedAccessView(4, status);
++            list.SetComputeRootUnorderedAccessView(5, requests);
+             list.Dispatch(words[0].div_ceil(64), 1, 1);
+         }
+     }
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 54cd9762..7bca91eb 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -7,6 +7,7 @@ use super::native_bindings::{Bindings, Pending};
+ use super::native_tlas::TopLevel;
+ use super::Inputs;
+ use crate::host::{HostList, host, transition};
++use std::collections::HashMap;
+ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Release, AcqRel, Relaxed}};
+ use windows::Win32::Graphics::Direct3D12::*;
+@@ -17,9 +18,60 @@ const MAX_INSTANCES: u32 = 65_536;
+ const MAX_CHECKS: u32 = 16;
+ const MIN_MODELS: u32 = 384;
+ const FRAME_SPACING: u64 = 32;
++const REQUESTS_PER_SCENE: usize = 1024;
++const REQUEST_LIFETIME: u64 = 240;
++const REBUILDS_PER_FRAME: u32 = 16;
+ static PUBLISHED: AtomicU32 = AtomicU32::new(0);
+ static LAST_PUBLISHED: AtomicU64 = AtomicU64::new(0);
+ static CADENCE: Mutex<SceneCadence> = Mutex::new(SceneCadence { checks: 0, last_count: 0, next_frame: 0 });
++static REBUILDS: LazyLock<Mutex<RebuildQueue>> = LazyLock::new(|| Mutex::new(RebuildQueue::default()));
++
++#[derive(Default)]
++struct RebuildQueue {
++    requested: HashMap<u64, u64>,
++    frame: u64,
++    builds: u32,
++}
++
++impl RebuildQueue {
++    fn remember(&mut self, frame: u64, addresses: &[u64]) {
++        self.requested.retain(|_, until| *until >= frame);
++        for &address in addresses {
++            if !(1 << 32..1 << 40).contains(&address) || !address.is_multiple_of(256) {
++                continue;
++            }
++            if self.requested.len() >= REQUESTS_PER_SCENE * 2 && !self.requested.contains_key(&address) {
++                continue;
++            }
++            self.requested.insert(address, frame.saturating_add(REQUEST_LIFETIME));
++        }
++    }
++
++    fn wants(&self, frame: u64, address: u64) -> bool {
++        self.requested.get(&address).is_some_and(|&until| until >= frame)
++    }
++
++    fn take(&mut self, frame: u64, address: u64) -> bool {
++        if self.frame != frame {
++            self.frame = frame;
++            self.builds = 0;
++        }
++        if self.builds >= REBUILDS_PER_FRAME || !self.wants(frame, address) {
++            return false;
++        }
++        self.requested.remove(&address);
++        self.builds += 1;
++        true
++    }
++}
++
++pub(super) fn wants_rebuild(address: u64) -> bool {
++    REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).wants(crate::frame::current(), address)
++}
++
++pub(super) fn take_rebuild(address: u64) -> bool {
++    REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).take(crate::frame::current(), address)
++}
+ 
+ struct SceneCadence {
+     checks: u32,
+@@ -194,13 +246,17 @@ fn record_scene(
+     let (zero, clear) = list.upload(host, 16)?;
+     let output = host.uav_buffer(range.1)?;
+     let status = host.uav_buffer(16)?;
+-    let back = crate::texback::take_read_back(host, 16)?;
++    let request_capacity = REQUESTS_PER_SCENE.min(input.count as usize);
++    let request_bytes = request_capacity as u64 * 8;
++    let requests = host.uav_buffer(request_bytes)?;
++    let back = crate::texback::take_read_back(host, 16 + request_bytes)?;
+     let memory = crate::memory::ready(
+         list, heap, crate::memory::Sources::Ranges(&[range]), &[], &[], crate::memory::Use::Reads, None,
+     )?;
+     let words = [
+         input.count, entries.len() as u32, range.0 as u32, (range.0 >> 32) as u32,
+         memory.base, memory.copy_count, victory_shader::emit::MEMORY_PAGES,
++        request_capacity as u32,
+     ];
+     let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     let common = D3D12_RESOURCE_STATE_COMMON;
+@@ -219,11 +275,13 @@ fn record_scene(
+         clear.write_bytes(0, 16);
+         l.ResourceBarrier(&[
+             crate::indirect::uav_barrier(), transition(&status, common, dst), transition(&output, common, uav),
++            transition(&requests, common, uav),
+         ]);
+         l.CopyBufferRegion(&status, 0, &zero, 0, 16);
+         l.ResourceBarrier(&[transition(&status, dst, uav)]);
+         kernel.record_paged(l, &heap.heap, &words, [
+-            memory.directory, mapping.GetGPUVirtualAddress(), output.GetGPUVirtualAddress(), status.GetGPUVirtualAddress(),
++            memory.directory, mapping.GetGPUVirtualAddress(), output.GetGPUVirtualAddress(),
++            status.GetGPUVirtualAddress(), requests.GetGPUVirtualAddress(),
+         ]);
+         l.ResourceBarrier(&[transition(&output, uav, shader_read)]);
+         match TopLevel::record(&device, &native_list, output.GetGPUVirtualAddress(), input.count, status.GetGPUVirtualAddress() + 8) {
+@@ -233,13 +291,15 @@ fn record_scene(
+             }
+             Err(error) => tracing::info!(%error, "bvh native scene build unavailable"),
+         }
+-        l.ResourceBarrier(&[transition(&status, uav, src)]);
++        l.ResourceBarrier(&[transition(&status, uav, src), transition(&requests, uav, src)]);
+         l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
+-        l.ResourceBarrier(&[transition(&status, src, common), transition(&output, shader_read, common)]);
++        l.CopyBufferRegion(back.resource(), 16, &requests, 0, request_bytes);
++        l.ResourceBarrier(&[transition(&status, src, common), transition(&requests, src, common), transition(&output, shader_read, common)]);
+     }
+     list.keep(&heap.heap);
+     list.keep(&output);
+     list.keep(&status);
++    list.keep(&requests);
+     // A copy or new build may have replaced an address between recording
+     // and submission. The diagnostic build remains private in that case.
+     let issued = Arc::new(AtomicU8::new(0));
+@@ -252,10 +312,13 @@ fn record_scene(
+             submit.store(2, Release);
+         }
+     });
+-    list.defer_bvh_status(back, move |missing, matched, native_bytes| {
++    list.defer_bvh_requests(back, request_capacity, move |missing, matched, native_bytes, requests| {
+         let stale = issued.swap(2, AcqRel) != 1;
+         let instances = input.count;
+         let complete = !stale && missing == 0 && matched > 0 && native_bytes != 0 && exact_ranges == mapped_models;
++        if matched > 0 && !requests.is_empty() {
++            REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember(crate::frame::current(), requests);
++        }
+         tracing::info!(instances, matched, missing, stale, native_bytes, complete, mapped_models, exact_ranges, "bvh native scene checked");
+     });
+     Some(())
+@@ -290,6 +353,18 @@ mod tests {
+         assert!(cadence.allow(frame + FRAME_SPACING, models, frame));
+     }
+ 
++    #[test]
++    fn missing_references_only_rebuild_once_and_expire() {
++        let mut requests = RebuildQueue::default();
++        let first = 0x1_0000_0100;
++        let second = first + 256;
++        requests.remember(100, &[first, first, second, 0]);
++        assert_eq!(requests.requested.len(), 2);
++        assert!(requests.take(101, first));
++        assert!(!requests.take(101, first));
++        assert!(!requests.take(101 + REQUEST_LIFETIME, second));
++    }
++
+     #[test]
+     fn host_list_publishes_the_native_resource_only_after_readback() {
+         if std::env::var_os("VICTORY_TEST_BVH_DXC").is_none() {
+diff --git a/crates/victory-gpu/src/dxr/rebind_instances.hlsl b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+index 8b9e715e..6a86f77b 100644
+--- a/crates/victory-gpu/src/dxr/rebind_instances.hlsl
++++ b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+@@ -9,6 +9,7 @@ cbuffer Layout : register(b0) {
+     uint copy_base;
+     uint copy_count;
+     uint directory_pages;
++    uint request_capacity;
+ #endif
+ };
+ 
+@@ -16,6 +17,9 @@ ByteAddressBuffer source_instances : register(t0);
+ ByteAddressBuffer mapping : register(t1);
+ RWByteAddressBuffer native_instances : register(u0);
+ RWByteAddressBuffer status : register(u1);
++#if DXR_INSTANCE_PAGED
++RWByteAddressBuffer requests : register(u2);
++#endif
+ 
+ #if DXR_INSTANCE_PAGED
+ bool load_guest(uint offset, out uint4 value)
+@@ -73,7 +77,7 @@ bool rebind(uint2 guest, out uint2 host)
+ }
+ 
+ #if DXR_INSTANCE_PAGED
+-[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=7,b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)")]
++[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=8,b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)")]
+ #else
+ [RootSignature("RootConstants(num32BitConstants=2,b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)")]
+ #endif
+@@ -111,6 +115,12 @@ void main(uint3 thread : SV_DispatchThreadID)
+     if (!valid || !matched) {
+         uint previous;
+         status.InterlockedAdd(0, 1, previous);
++#if DXR_INSTANCE_PAGED
++        if (previous < request_capacity) {
++            bool guest_key = valid && tail.w <= 255 && (tail.z & 255u) == 0;
++            requests.Store2(previous * 8, guest_key ? tail.zw : uint2(0,0));
++        }
++#endif
+     }
+ #if DXR_INSTANCE_PAGED
+     else if (any(native_address != 0)) {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index dcf8d152..81962b12 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -3817,7 +3817,7 @@ struct Deferred {
+     /// memory they go to, the bytes of a row, the rows, the title's row
+     /// pitch.
+     backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
+-    bvh_status: Vec<(crate::texback::ReadBack, Box<dyn Fn(u32, u32, u64) + Send + Sync>)>,
++    bvh_status: Vec<(crate::texback::ReadBack, usize, Box<dyn Fn(u32, u32, u64, &[u64]) + Send + Sync>)>,
+     /// Title textures of the kinds copied back ([`crate::texback`]) that
+     /// the list's shaders write, copied when the list closes.
+     back_wanted: Vec<crate::texback::Target>,
+@@ -6726,12 +6726,15 @@ pub(crate) fn walls_trace() -> bool {
+ /// without it, so the title read a buffer nobody wrote, as before read-backs
+ /// were made (the exposure metering's two small float targets, every frame).
+ fn read_backs(list: &HostList) {
+-    for (buffer, completed) in &list.deferred().bvh_status {
+-        // SAFETY: the probe owns these sixteen bytes through this flight.
++    for (buffer, maximum_requests, completed) in &list.deferred().bvh_status {
++        // SAFETY: the probe owns the sixteen-byte header through this
++        // flight. Every request below the reported limit was written.
+         let status = unsafe { buffer.data().cast::<u32>().read_unaligned() };
+         let matched = unsafe { buffer.data().add(4).cast::<u32>().read_unaligned() };
+         let native_bytes = unsafe { buffer.data().add(8).cast::<u64>().read_unaligned() };
+-        completed(status, matched, native_bytes);
++        let count = (status as usize).min(*maximum_requests).min(buffer.capacity().saturating_sub(16) as usize / 8);
++        let requests = unsafe { std::slice::from_raw_parts(buffer.data().add(16).cast::<u64>(), count) };
++        completed(status, matched, native_bytes, requests);
+     }
+     // Textures shaders wrote that the title reads on the CPU
+     // ([`crate::texback`]).
+@@ -11135,7 +11138,14 @@ impl HostList {
+     pub(crate) fn defer_bvh_status(
+         &self, buffer: crate::texback::ReadBack, completed: impl Fn(u32, u32, u64) + Send + Sync + 'static,
+     ) {
+-        self.deferred().bvh_status.push((buffer, Box::new(completed)));
++        self.defer_bvh_requests(buffer, 0, move |status, matched, bytes, _| completed(status, matched, bytes));
++    }
++
++    pub(crate) fn defer_bvh_requests(
++        &self, buffer: crate::texback::ReadBack, max_requests: usize,
++        completed: impl Fn(u32, u32, u64, &[u64]) + Send + Sync + 'static,
++    ) {
++        self.deferred().bvh_status.push((buffer, max_requests, Box::new(completed)));
+     }
+ 
+     #[cfg(test)]

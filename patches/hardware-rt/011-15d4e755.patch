@@ -1,0 +1,727 @@
+From 15d4e755083e47db6d37230879aea66554aee5cb Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 04:15:33 +0300
+Subject: [PATCH] Build and validate native scene snapshots from game instances
+
+
+diff --git a/crates/victory-gpu/src/dxr.rs b/crates/victory-gpu/src/dxr.rs
+index 9b536d55..5229f369 100644
+--- a/crates/victory-gpu/src/dxr.rs
++++ b/crates/victory-gpu/src/dxr.rs
+@@ -32,6 +32,14 @@ mod gpu_commands;
+ mod gpu_probe;
+ #[cfg(windows)]
+ mod native_blas;
++#[cfg(windows)]
++mod native_bindings;
++#[cfg(windows)]
++mod instance_commands;
++#[cfg(windows)]
++mod native_tlas;
++#[cfg(windows)]
++pub(crate) mod native_scene;
+ 
+ /// `VICTORY_BVH_SIZE_ANSWER`'s meaning: on unless `0`.
+ pub fn parse_answers(value: Option<&str>) -> bool {
+@@ -449,6 +457,10 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs:
+         // SAFETY: the method the title imported, with the title's arguments.
+         let real: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void) = unsafe { std::mem::transmute(real) };
+         real(this, list, n, descs);
++        #[cfg(windows)]
++        if gpu_probe::scene_enabled() {
++            gpu_probe::queue_scene(list.cast(), n, descs as u64, None);
++        }
+     }
+     // The builder may have recorded a size while it ran; the title needs
+     // ours when it reads the slot.
+@@ -482,7 +494,11 @@ extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs
+     let result = real(this, list, n, descs, sizes);
+     #[cfg(windows)]
+     if result >= 0 && geometry_ready() {
+-        gpu_probe::queue(list.cast(), n, descs as u64);
++        if gpu_probe::scene_enabled() {
++            gpu_probe::queue_scene(list.cast(), n, descs as u64, Some(sizes as u64));
++        } else {
++            gpu_probe::queue(list.cast(), n, descs as u64);
++        }
+     }
+     result
+ }
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 40e0a27e..69966e5a 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -4,7 +4,7 @@
+ use super::gpu_commands::PagedDecoder;
+ use super::native_blas::{BottomLevel, triangles};
+ use super::packed_mesh::{MESHLET_INDEX_FORMAT, PACKED_POSITION_FORMAT};
+-use super::{BUILD_DESC_BYTES, Geometry, Inputs, geometries, title_bytes};
++use super::{BUILD_DESC_BYTES, ELEMENT_BYTES, BuildDesc, Geometry, Inputs, TOLD_SIZES, geometries, qword, title_bytes};
+ use crate::host::{Host, HostList, host, transition};
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+@@ -88,7 +88,7 @@ pub(super) fn queue(list: crate::object::This, count: u32, descs: u64) {
+         if ATTEMPTS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_ATTEMPTS).then_some(n + 1)).is_err() {
+             return false;
+         }
+-        match record(list, state, sample) {
++        match record(list, state, sample, None) {
+             Ok(()) => true,
+             Err(stage) => {
+                 tracing::info!(stage, "bvh GPU decoder probe skipped");
+@@ -98,16 +98,85 @@ pub(super) fn queue(list: crate::object::This, count: u32, descs: u64) {
+     }));
+ }
+ 
++pub(super) fn scene_enabled() -> bool {
++    super::native_scene::enabled() && super::geometry_ready()
++}
++
++enum SceneWork {
++    Bottom(Sample, u64, u64),
++    Top(Inputs, u64, u64),
++    Forget(u64, u64),
++}
++
++pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, sizes: Option<u64>) {
++    use super::native_scene;
++    const MAX_RECORDS: u32 = 4096;
++    static BUILDS: AtomicU32 = AtomicU32::new(0);
++    let stride = if sizes.is_some() { BUILD_DESC_BYTES } else { ELEMENT_BYTES };
++    let count = count.min(4096) as usize;
++    let Some(bytes) = title_bytes(descs, count * stride) else { return };
++    let declared = sizes.and_then(|sizes| title_bytes(sizes, count * 8));
++    let mut work = Vec::new();
++    let mut builds = 0;
++    for (i, raw) in bytes.chunks_exact(stride).enumerate() {
++        let Some(desc) = BuildDesc::parse(raw).filter(BuildDesc::plausible) else { continue };
++        let geometry = geometries(&desc.inputs).unwrap_or_default();
++        let reported = if let Some(declared) = &declared {
++            Some(qword(declared, 8 * i))
++        } else if sizes.is_none() {
++            TOLD_SIZES.lock().unwrap_or_else(|e| e.into_inner()).sizes.get(&desc.inputs.key(&geometry)).copied()
++        } else {
++            None
++        };
++        let reported = reported.filter(|&len| len >= 256 && len <= 16 << 20 && desc.dest + len <= 1 << 40);
++        let span = reported.unwrap_or(256);
++        if desc.inputs.top {
++            work.push(SceneWork::Top(desc.inputs, desc.dest, span));
++        } else if builds < 32 && BUILDS.load(Relaxed) < MAX_RECORDS
++            && let (Some(span), [geom]) = (reported, &geometry[..])
++            && let Some(sample) = Sample::new(*geom)
++        {
++            work.push(SceneWork::Bottom(sample, desc.dest, span));
++            builds += 1;
++        } else {
++            work.push(SceneWork::Forget(desc.dest, span));
++        }
++    }
++    if work.is_empty() {
++        return;
++    }
++    crate::list::external(list, Box::new(move |list, state| {
++        let mut changed = false;
++        for entry in work {
++            match entry {
++                SceneWork::Bottom(sample, at, span) => {
++                    if BUILDS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_RECORDS).then_some(n + 1)).is_ok()
++                        && record(list, state, sample, Some((at, span))).is_ok()
++                    {
++                        changed = true;
++                    } else {
++                        native_scene::forget(list, at, span);
++                    }
++                }
++                SceneWork::Top(input, at, span) => {
++                    native_scene::forget(list, at, span);
++                    changed |= native_scene::record(list, state, input);
++                }
++                SceneWork::Forget(at, span) => native_scene::forget(list, at, span),
++            }
++        }
++        changed
++    }));
++}
++
+ fn compile(host: &Host) -> windows::core::Result<PagedDecoder> {
+     let source = concat!("#define DXR_PAGED_SOURCE 1\n", include_str!("decode_meshlet.hlsl"));
+     let shader = crate::hlsl::dxc_compile_for("bvh paged meshlet decoder", source, "main", "cs_6_6")?;
+     PagedDecoder::new(&host.device, &shader)
+ }
+ 
+-fn record(list: &HostList, state: &crate::draw::State, sample: Sample) -> Result<(), &'static str> {
+-    use crate::descriptor::host::HostHeap;
+-    static HEAP: OnceLock<Option<HostHeap>> = OnceLock::new();
+-    let heap = state.view_heap().or_else(|| HEAP.get_or_init(HostHeap::for_dxr_probe).as_ref()).ok_or("heap")?;
++fn record(list: &HostList, state: &crate::draw::State, sample: Sample, origin: Option<(u64, u64)>) -> Result<(), &'static str> {
++    let heap = super::native_scene::view_heap(state).ok_or("heap")?;
+     let index_bytes = sample.index_bytes();
+     let host = host().ok_or("device")?;
+     static DECODER: OnceLock<Option<PagedDecoder>> = OnceLock::new();
+@@ -143,6 +212,7 @@ fn record(list: &HostList, state: &crate::draw::State, sample: Sample) -> Result
+     let copy_to = D3D12_RESOURCE_STATE_COPY_DEST;
+     let copy_from = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     let shader = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    let mut completion = None;
+     // SAFETY: all addresses reference live resources of the expected size.
+     // Keep the private output, backing objects and read-back until reset.
+     unsafe {
+@@ -183,6 +253,7 @@ fn record(list: &HostList, state: &crate::draw::State, sample: Sample) -> Result
+                     Ok(bottom) => {
+                         list.keep(&bottom.structure);
+                         list.keep(&bottom.scratch);
++                        completion = origin.map(|(at, span)| super::native_scene::prepare_bottom(list, at, span, bottom.structure));
+                     }
+                     Err(error) => tracing::info!(%error, "bvh private native build unavailable"),
+                 }
+@@ -201,7 +272,19 @@ fn record(list: &HostList, state: &crate::draw::State, sample: Sample) -> Result
+     list.keep(&position);
+     list.keep(&status);
+     list.keep(&heap.heap);
+-    list.defer_bvh_status(back, sample.indices, sample.vertices);
++    if let Some((at, span)) = origin
++        && completion.is_none()
++    {
++        super::native_scene::forget(list, at, span);
++    }
++    let (indices, vertices) = (sample.indices, sample.vertices);
++    list.defer_bvh_status(back, move |status, _, native_bytes| {
++        if let Some(completed) = &completion {
++            completed(status, native_bytes);
++        } else {
++            tracing::info!(status, indices, vertices, native_bytes, "bvh GPU decoder probe completed");
++        }
++    });
+     Ok(())
+ }
+ 
+diff --git a/crates/victory-gpu/src/dxr/instance_commands.rs b/crates/victory-gpu/src/dxr/instance_commands.rs
+index 20a03e0e..fcf6cb7a 100644
+--- a/crates/victory-gpu/src/dxr/instance_commands.rs
++++ b/crates/victory-gpu/src/dxr/instance_commands.rs
+@@ -31,6 +31,7 @@ impl InstanceRebinder {
+     /// The caller orders producers, initializes the four-byte status and
+     /// keeps inputs, outputs and this pipeline alive through execution.
+     /// Output is valid as a complete scene only with a zero status.
++    #[allow(dead_code)] // Also exercised by the contiguous fixtures.
+     pub(super) unsafe fn record(
+         &self,
+         list: &ID3D12GraphicsCommandList,
+@@ -58,4 +59,26 @@ impl InstanceRebinder {
+         }
+         Ok(())
+     }
++
++    /// The first two words hold instance and mapping counts. The
++    /// remaining words describe the guest address and its page directory.
++    pub(super) unsafe fn record_paged(
++        &self,
++        list: &ID3D12GraphicsCommandList,
++        heap: &ID3D12DescriptorHeap,
++        words: &[u32; 7],
++        [directory, mapping, output, status]: [u64; 4],
++    ) {
++        unsafe {
++            list.SetDescriptorHeaps(&[Some(heap.clone())]);
++            list.SetComputeRootSignature(&self.root);
++            list.SetPipelineState(&self.pipeline);
++            list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
++            list.SetComputeRootShaderResourceView(1, directory);
++            list.SetComputeRootShaderResourceView(2, mapping);
++            list.SetComputeRootUnorderedAccessView(3, output);
++            list.SetComputeRootUnorderedAccessView(4, status);
++            list.Dispatch(words[0].div_ceil(64), 1, 1);
++        }
++    }
+ }
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 2d7167cd..9382660f 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -87,6 +87,10 @@ impl<Resource: Clone> Bindings<Resource> {
+             .filter_map(|(&guest, entry)| Some((guest, entry.native.get()?.clone())))
+             .collect()
+     }
++
++    pub(super) fn len(&self) -> usize {
++        self.entries.len()
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+new file mode 100644
+index 00000000..c254a17d
+--- /dev/null
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -0,0 +1,236 @@
++//! Shadow the game's scene builds and verify the native result. The live
++//! renderer keeps its original structures until the shadow covers the
++//! entire pass and the native shader binding is available.
++
++use super::instance_commands::InstanceRebinder;
++use super::native_bindings::{Bindings, Pending};
++use super::native_tlas::TopLevel;
++use super::Inputs;
++use crate::host::{HostList, host, transition};
++use std::sync::{Arc, LazyLock, Mutex, OnceLock};
++use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::{Acquire, Release, AcqRel, Relaxed}};
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::Interface;
++
++const MAX_BINDINGS: usize = 4096;
++const MAX_INSTANCES: u32 = 65_536;
++const MAX_CHECKS: u32 = 12;
++static CHECKS: AtomicU32 = AtomicU32::new(0);
++
++struct Ledger {
++    generation: u64,
++    bindings: Bindings<ID3D12Resource>,
++}
++
++static LEDGER: LazyLock<Mutex<Ledger>> =
++    LazyLock::new(|| Mutex::new(Ledger { generation: 0, bindings: Bindings::new() }));
++
++fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
++    LEDGER.lock().unwrap_or_else(|error| error.into_inner())
++}
++
++pub(super) fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_BVH_NATIVE_SCENE").is_some_and(|v| v == "1"))
++}
++
++pub(crate) fn copy(list: &HostList, to: u64, from: u64, bytes: u64) {
++    if enabled() && (to >= 1 << 32 || from >= 1 << 32) {
++        list.defer_host(move || {
++            let mut state = ledger();
++            let before = state.bindings.len();
++            if state.bindings.copy(to, from, bytes) || before != state.bindings.len() {
++                state.generation = state.generation.wrapping_add(1);
++            }
++        });
++    }
++}
++
++pub(super) fn forget(list: &HostList, at: u64, bytes: u64) {
++    list.defer_host(move || {
++        let mut state = ledger();
++        let before = state.bindings.len();
++        state.bindings.forget_range(at, bytes);
++        if before != state.bindings.len() {
++            state.generation = state.generation.wrapping_add(1);
++        }
++    });
++}
++
++enum Flight {
++    Unsent,
++    Sent(Option<Pending<ID3D12Resource>>),
++    Used,
++}
++
++/// Each recording owns one proof. If the same recording runs again, a
++/// readback cannot identify which submission produced the bytes.
++pub(super) fn prepare_bottom(
++    list: &HostList, at: u64, bytes: u64, resource: ID3D12Resource,
++) -> impl Fn(u32, u64) + Send + Sync + 'static {
++    let flight = Arc::new(Mutex::new(Flight::Unsent));
++    let sent = flight.clone();
++    list.defer_host(move || {
++        let mut phase = sent.lock().unwrap_or_else(|e| e.into_inner());
++        let mut state = ledger();
++        state.bindings.forget_range(at, bytes);
++        state.generation = state.generation.wrapping_add(1);
++        let prior = std::mem::replace(&mut *phase, Flight::Used);
++        if matches!(prior, Flight::Unsent) && state.bindings.len() < MAX_BINDINGS {
++            *phase = Flight::Sent(state.bindings.reserve(at, bytes));
++        }
++    });
++    move |status, native_bytes| {
++        let phase = std::mem::replace(&mut *flight.lock().unwrap_or_else(|e| e.into_inner()), Flight::Used);
++        if status == 0 && native_bytes != 0 && let Flight::Sent(Some(ticket)) = phase {
++            let mut state = ledger();
++            if ticket.publish(resource.clone()) {
++                state.generation = state.generation.wrapping_add(1);
++            }
++        }
++    }
++}
++
++pub(super) fn view_heap(state: &crate::draw::State) -> Option<&crate::descriptor::host::HostHeap> {
++    use crate::descriptor::host::HostHeap;
++    static HEAP: OnceLock<Option<HostHeap>> = OnceLock::new();
++    state.view_heap().or_else(|| HEAP.get_or_init(HostHeap::for_dxr_probe).as_ref())
++}
++
++fn instance_range(input: Inputs) -> Option<(u64, u64)> {
++    let bytes = u64::from(input.count) * 64;
++    let end = input.descs.checked_add(bytes)?;
++    (input.top && !input.pointers && (1..=MAX_INSTANCES).contains(&input.count)
++        && input.descs >= 1 << 32 && end <= 1 << 40 && input.descs.is_multiple_of(16))
++        .then_some((input.descs, bytes))
++}
++
++pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs) -> bool {
++    let Some(range) = instance_range(input) else { return false };
++    if CHECKS.load(Relaxed) >= MAX_CHECKS {
++        return false;
++    }
++    let (generation, entries) = {
++        let state = ledger();
++        let entries = state.bindings.snapshot();
++        if entries.is_empty() {
++            return false;
++        }
++        (state.generation, entries)
++    };
++    if CHECKS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_CHECKS).then_some(n + 1)).is_err() {
++        return false;
++    }
++    match record_scene(list, state, input, range, generation, entries) {
++        Some(()) => true,
++        None => {
++            tracing::info!("bvh native scene could not prepare GPU resources");
++            false
++        }
++    }
++}
++
++fn record_scene(
++    list: &HostList, state: &crate::draw::State, input: Inputs, range: (u64, u64),
++    generation: u64, entries: Vec<(u64, ID3D12Resource)>,
++) -> Option<()> {
++    let heap = view_heap(state)?;
++    let host = host()?;
++    let device = host.device.cast::<ID3D12Device5>().ok()?;
++    let native_list = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
++    static REBINDER: OnceLock<Option<InstanceRebinder>> = OnceLock::new();
++    let kernel = REBINDER.get_or_init(|| {
++        let shader = concat!("#define DXR_INSTANCE_PAGED 1\n", include_str!("rebind_instances.hlsl"));
++        match crate::hlsl::dxc_compile_for("bvh paged scene instances", shader, "main", "cs_6_6")
++            .and_then(|code| InstanceRebinder::new(&host.device, &code))
++        {
++            Ok(pipeline) => Some(pipeline),
++            Err(error) => {
++                tracing::warn!(%error, "bvh native scene pipeline unavailable");
++                None
++            }
++        }
++    }).as_ref()?;
++    let (mapping, mapped) = list.upload(host, entries.len() as u64 * 16)?;
++    let (zero, clear) = list.upload(host, 16)?;
++    let output = host.uav_buffer(range.1)?;
++    let status = host.uav_buffer(16)?;
++    let back = crate::texback::take_read_back(host, 16)?;
++    let memory = crate::memory::ready(
++        list, heap, crate::memory::Sources::Ranges(&[range]), &[], &[], crate::memory::Use::Reads, None,
++    )?;
++    let words = [
++        input.count, entries.len() as u32, range.0 as u32, (range.0 >> 32) as u32,
++        memory.base, memory.copy_count, victory_shader::emit::MEMORY_PAGES,
++    ];
++    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    let common = D3D12_RESOURCE_STATE_COMMON;
++    let dst = D3D12_RESOURCE_STATE_COPY_DEST;
++    let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    let shader_read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    let l = &list.list;
++    // SAFETY: these are private resources retained by this recording.
++    // The kernel only passes validated resident BLAS addresses or NULL
++    // (inactive instances) to the private build.
++    unsafe {
++        for (i, (guest, blas)) in entries.iter().enumerate() {
++            mapped.add(i * 16).cast::<[u64; 2]>().write_unaligned([*guest, blas.GetGPUVirtualAddress()]);
++            list.keep(blas);
++        }
++        clear.write_bytes(0, 16);
++        l.ResourceBarrier(&[
++            crate::indirect::uav_barrier(), transition(&status, common, dst), transition(&output, common, uav),
++        ]);
++        l.CopyBufferRegion(&status, 0, &zero, 0, 16);
++        l.ResourceBarrier(&[transition(&status, dst, uav)]);
++        kernel.record_paged(l, &heap.heap, &words, [
++            memory.directory, mapping.GetGPUVirtualAddress(), output.GetGPUVirtualAddress(), status.GetGPUVirtualAddress(),
++        ]);
++        l.ResourceBarrier(&[transition(&output, uav, shader_read)]);
++        match TopLevel::record(&device, &native_list, output.GetGPUVirtualAddress(), input.count, status.GetGPUVirtualAddress() + 8) {
++            Ok(scene) => {
++                list.keep(&scene.structure);
++                list.keep(&scene.scratch);
++            }
++            Err(error) => tracing::info!(%error, "bvh native scene build unavailable"),
++        }
++        l.ResourceBarrier(&[transition(&status, uav, src)]);
++        l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
++        l.ResourceBarrier(&[transition(&status, src, common), transition(&output, shader_read, common)]);
++    }
++    list.keep(&heap.heap);
++    list.keep(&output);
++    list.keep(&status);
++    // A copy or new build may have replaced an address between recording
++    // and submission. The diagnostic build remains private in that case.
++    let issued = Arc::new(AtomicU8::new(0));
++    let submit = issued.clone();
++    list.defer_host(move || {
++        let current = ledger().generation == generation;
++        let want = if current { 1 } else { 2 };
++        if submit.compare_exchange(0, want, AcqRel, Acquire).is_err() {
++            submit.store(2, Release);
++        }
++    });
++    list.defer_bvh_status(back, move |missing, matched, native_bytes| {
++        let stale = issued.swap(2, AcqRel) != 1;
++        let instances = input.count;
++        let complete = !stale && missing == 0 && matched > 0 && native_bytes != 0;
++        tracing::info!(instances, matched, missing, stale, native_bytes, complete, "bvh native scene checked");
++    });
++    Some(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_bounded_contiguous_gpu_instance_arrays_are_read() {
++        let valid = Inputs { top: true, flags: 0, count: 5, pointers: false, descs: 0x1_0000_ffd0 };
++        assert_eq!(instance_range(valid), Some((valid.descs, 320)));
++        assert!(instance_range(Inputs { pointers: true, ..valid }).is_none());
++        assert!(instance_range(Inputs { descs: (1 << 40) - 32, ..valid }).is_none());
++        assert!(instance_range(Inputs { count: MAX_INSTANCES + 1, ..valid }).is_none());
++    }
++}
+diff --git a/crates/victory-gpu/src/dxr/native_tlas.rs b/crates/victory-gpu/src/dxr/native_tlas.rs
+index d73d3849..fddfe678 100644
+--- a/crates/victory-gpu/src/dxr/native_tlas.rs
++++ b/crates/victory-gpu/src/dxr/native_tlas.rs
+@@ -8,7 +8,7 @@ use windows::core::Result;
+ 
+ pub(super) struct TopLevel {
+     pub(super) structure: ID3D12Resource,
+-    scratch: ID3D12Resource,
++    pub(super) scratch: ID3D12Resource,
+     count: u32,
+ }
+ 
+@@ -20,6 +20,7 @@ impl TopLevel {
+         list: &ID3D12GraphicsCommandList4,
+         instances: u64,
+         count: u32,
++        current_size: u64,
+     ) -> Result<Self> {
+         check(instances, count)?;
+         let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+@@ -33,12 +34,13 @@ impl TopLevel {
+         let scratch = buffer(device, sizes.ScratchDataSizeInBytes.max(sizes.UpdateScratchDataSizeInBytes),
+             D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+         let scene = Self { structure, scratch, count };
+-        unsafe { scene.write(list, instances, false) };
++        unsafe { scene.write(list, instances, false, current_size) };
+         Ok(scene)
+     }
+ 
+     /// The instance count and active/inactive positions remain fixed.
+     /// Order the earlier build and readers before recording this update.
++    #[allow(dead_code)] // Enables reuse once the instance set can be compared.
+     pub(super) unsafe fn update(
+         &self,
+         list: &ID3D12GraphicsCommandList4,
+@@ -49,11 +51,11 @@ impl TopLevel {
+         if count != self.count {
+             return Err(E_INVALIDARG.into());
+         }
+-        unsafe { self.write(list, instances, true) };
++        unsafe { self.write(list, instances, true, 0) };
+         Ok(())
+     }
+ 
+-    unsafe fn write(&self, list: &ID3D12GraphicsCommandList4, instances: u64, update: bool) {
++    unsafe fn write(&self, list: &ID3D12GraphicsCommandList4, instances: u64, update: bool, current_size: u64) {
+         let mut layout = inputs(instances, self.count);
+         let dest = unsafe { self.structure.GetGPUVirtualAddress() };
+         let source = if update {
+@@ -62,13 +64,17 @@ impl TopLevel {
+         } else {
+             0
+         };
++        let postbuild = (current_size != 0).then_some(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
++            DestBuffer: current_size,
++            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
++        });
+         unsafe {
+             list.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                 DestAccelerationStructureData: dest,
+                 SourceAccelerationStructureData: source,
+                 ScratchAccelerationStructureData: self.scratch.GetGPUVirtualAddress(),
+                 Inputs: layout,
+-            }, None);
++            }, postbuild.as_ref().map(std::slice::from_ref));
+         }
+     }
+ }
+diff --git a/crates/victory-gpu/src/dxr/rebind_instances.hlsl b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+index 932d9a12..8b9e715e 100644
+--- a/crates/victory-gpu/src/dxr/rebind_instances.hlsl
++++ b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+@@ -4,6 +4,12 @@
+ cbuffer Layout : register(b0) {
+     uint instance_count;
+     uint mapping_count;
++#if DXR_INSTANCE_PAGED
++    uint2 guest_instances;
++    uint copy_base;
++    uint copy_count;
++    uint directory_pages;
++#endif
+ };
+ 
+ ByteAddressBuffer source_instances : register(t0);
+@@ -11,6 +17,32 @@ ByteAddressBuffer mapping : register(t1);
+ RWByteAddressBuffer native_instances : register(u0);
+ RWByteAddressBuffer status : register(u1);
+ 
++#if DXR_INSTANCE_PAGED
++bool load_guest(uint offset, out uint4 value)
++{
++    value = 0;
++    uint low = guest_instances.x + offset;
++    uint high = guest_instances.y + uint(low < guest_instances.x);
++    uint page = (high << 16) | (low >> 16);
++    if (high > 255 || page >= directory_pages || (low & 15u) != 0)
++        return false;
++    uint2 entry = source_instances.Load2(8 * page);
++    uint copy = entry.x & 0x7fffffffu;
++    uint within = low & 0xffffu;
++    if (copy == 0 || copy > copy_count || copy_base > 0xffffffffu - copy
++            || entry.y > 0xffffffffu - within || (entry.y & 3u) != 0)
++        return false;
++    RWByteAddressBuffer data = ResourceDescriptorHeap[NonUniformResourceIndex(copy_base + copy)];
++    uint bytes;
++    data.GetDimensions(bytes);
++    uint at = entry.y + within;
++    if (at > bytes || bytes - at < 16)
++        return false;
++    value = data.Load4(at);
++    return true;
++}
++#endif
++
+ bool less_address(uint2 a, uint2 b)
+ {
+     return a.y < b.y || (a.y == b.y && a.x < b.x);
+@@ -40,21 +72,55 @@ bool rebind(uint2 guest, out uint2 host)
+     return false;
+ }
+ 
++#if DXR_INSTANCE_PAGED
++[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=7,b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)")]
++#else
+ [RootSignature("RootConstants(num32BitConstants=2,b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)")]
++#endif
+ [numthreads(64, 1, 1)]
+ void main(uint3 thread : SV_DispatchThreadID)
+ {
+     if (thread.x >= instance_count)
+         return;
+     uint start = 64 * thread.x;
+-    native_instances.Store4(start, source_instances.Load4(start));
+-    native_instances.Store4(start + 16, source_instances.Load4(start + 16));
+-    native_instances.Store4(start + 32, source_instances.Load4(start + 32));
+-    native_instances.Store2(start + 48, source_instances.Load2(start + 48));
++    uint4 x,y,z,tail;
++    bool valid = true;
++#if DXR_INSTANCE_PAGED
++    bool a = load_guest(start, x);
++    bool b = load_guest(start + 16, y);
++    bool c = load_guest(start + 32, z);
++    bool d = load_guest(start + 48, tail);
++    uint flags = tail.y >> 24;
++    valid = a && b && c && d && all(isfinite(asfloat(x))) && all(isfinite(asfloat(y)))
++        && all(isfinite(asfloat(z))) && (flags & ~15u) == 0 && (flags & 12u) != 12u;
++#else
++    x = source_instances.Load4(start);
++    y = source_instances.Load4(start + 16);
++    z = source_instances.Load4(start + 32);
++    tail = source_instances.Load4(start + 48);
++#endif
+     uint2 native_address;
+-    if (!rebind(source_instances.Load2(start + 56), native_address)) {
++    bool matched = rebind(tail.zw, native_address);
++    if (!valid) {
++        x = uint4(0x3f800000,0,0,0);
++        y = uint4(0,0x3f800000,0,0);
++        z = uint4(0,0,0x3f800000,0);
++        tail = 0;
++        native_address = 0;
++    }
++    if (!valid || !matched) {
+         uint previous;
+         status.InterlockedAdd(0, 1, previous);
+     }
++#if DXR_INSTANCE_PAGED
++    else if (any(native_address != 0)) {
++        uint previous;
++        status.InterlockedAdd(4, 1, previous);
++    }
++#endif
++    native_instances.Store4(start, x);
++    native_instances.Store4(start + 16, y);
++    native_instances.Store4(start + 32, z);
++    native_instances.Store2(start + 48, tail.xy);
+     native_instances.Store2(start + 56, native_address);
+ }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 98e84cf4..dcf8d152 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -3817,7 +3817,7 @@ struct Deferred {
+     /// memory they go to, the bytes of a row, the rows, the title's row
+     /// pitch.
+     backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
+-    bvh_status: Vec<(crate::texback::ReadBack, u32, u32)>,
++    bvh_status: Vec<(crate::texback::ReadBack, Box<dyn Fn(u32, u32, u64) + Send + Sync>)>,
+     /// Title textures of the kinds copied back ([`crate::texback`]) that
+     /// the list's shaders write, copied when the list closes.
+     back_wanted: Vec<crate::texback::Target>,
+@@ -6726,11 +6726,12 @@ pub(crate) fn walls_trace() -> bool {
+ /// without it, so the title read a buffer nobody wrote, as before read-backs
+ /// were made (the exposure metering's two small float targets, every frame).
+ fn read_backs(list: &HostList) {
+-    for (buffer, indices, vertices) in &list.deferred().bvh_status {
++    for (buffer, completed) in &list.deferred().bvh_status {
+         // SAFETY: the probe owns these sixteen bytes through this flight.
+         let status = unsafe { buffer.data().cast::<u32>().read_unaligned() };
++        let matched = unsafe { buffer.data().add(4).cast::<u32>().read_unaligned() };
+         let native_bytes = unsafe { buffer.data().add(8).cast::<u64>().read_unaligned() };
+-        tracing::info!(status, indices, vertices, native_bytes, "bvh GPU decoder probe completed");
++        completed(status, matched, native_bytes);
+     }
+     // Textures shaders wrote that the title reads on the CPU
+     // ([`crate::texback`]).
+@@ -11131,8 +11132,10 @@ impl HostList {
+         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+     }
+ 
+-    pub(crate) fn defer_bvh_status(&self, buffer: crate::texback::ReadBack, indices: u32, vertices: u32) {
+-        self.deferred().bvh_status.push((buffer, indices, vertices));
++    pub(crate) fn defer_bvh_status(
++        &self, buffer: crate::texback::ReadBack, completed: impl Fn(u32, u32, u64) + Send + Sync + 'static,
++    ) {
++        self.deferred().bvh_status.push((buffer, Box::new(completed)));
+     }
+ 
+     #[cfg(test)]
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index c9fc95d3..1954fdfc 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -1231,6 +1231,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
+     if len == 0 {
+         return;
+     }
++    crate::dxr::native_scene::copy(list, to as u64, from as u64, len as u64);
+     let placed = list.place_copy(to as usize, from as usize, len);
+     let late = !placed && crate::host::place::late_size_copy(to as usize, from as usize, len);
+     if placed {

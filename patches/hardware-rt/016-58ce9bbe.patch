@@ -1,0 +1,459 @@
+From 58ce9bbefb32038e5b3c7bff9fdf70329cd56d1a Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:19:44 +0300
+Subject: [PATCH] Track ordered BVH copies using per-build size answers
+
+
+diff --git a/crates/victory-gpu/src/dxr.rs b/crates/victory-gpu/src/dxr.rs
+index fae6e6f1..11413c6a 100644
+--- a/crates/victory-gpu/src/dxr.rs
++++ b/crates/victory-gpu/src/dxr.rs
+@@ -404,8 +404,15 @@ fn put_answer(slot: u64, size: u64) {
+     crate::host::write_mapped(slot as *mut u8, bytes.as_ptr(), bytes.len());
+ }
+ 
++struct SizeAnswer {
++    index: usize,
++    dest: u64,
++    slot: u64,
++    bytes: u64,
++}
++
+ /// Writes the answer into each compacted-size slot of a batched build.
+-fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
++fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<SizeAnswer> {
+     let mut answered = Vec::new();
+     let Some(bytes) = title_bytes(descs, ELEMENT_BYTES * (n as usize).min(4096)) else {
+         return answered;
+@@ -433,7 +440,7 @@ fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
+                 continue;
+             }
+             put_answer(slot, size);
+-            answered.push((slot, size));
++            answered.push(SizeAnswer { index: k, dest: element.desc.dest, slot, bytes: size });
+         }
+     }
+     answered
+@@ -459,12 +466,12 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs:
+         real(this, list, n, descs);
+         #[cfg(windows)]
+         if gpu_probe::scene_enabled() {
+-            gpu_probe::queue_scene(list.cast(), n, descs as u64, None);
++            gpu_probe::queue_scene(list.cast(), n, descs as u64, None, &answered);
+         }
+     }
+     // The builder may have recorded a size while it ran; the title needs
+     // ours when it reads the slot.
+-    for (slot, size) in answered {
++    for SizeAnswer { slot, bytes: size, .. } in answered {
+         if title_bytes(slot, 8).is_some_and(|b| qword(&b, 0) != size) {
+             put_answer(slot, size);
+         }
+@@ -495,7 +502,7 @@ extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs
+     #[cfg(windows)]
+     if result >= 0 && geometry_ready() {
+         if gpu_probe::scene_enabled() {
+-            gpu_probe::queue_scene(list.cast(), n, descs as u64, Some(sizes as u64));
++            gpu_probe::queue_scene(list.cast(), n, descs as u64, Some(sizes as u64), &[]);
+         }
+         gpu_probe::queue(list.cast(), n, descs as u64);
+     }
+@@ -793,7 +800,12 @@ mod tests {
+         // kind of information is the builder's again.
+         assert!(hold_slot(slot(3)));
+         let answered = answer_sizes(std::ptr::null_mut(), 3, elements.as_ptr() as u64);
+-        assert_eq!(answered, [(slot(0), 0x2000), (slot(1), 0x3000), (slot(2), 0x1000)]);
++        let seen: Vec<_> = answered.iter().map(|a| (a.index, a.dest, a.slot, a.bytes)).collect();
++        assert_eq!(seen, [
++            (0, 0xd_6000_0100, slot(0), 0x2000),
++            (1, 0xd_6000_4100, slot(1), 0x3000),
++            (2, 0xd_6000_8100, slot(2), 0x1000),
++        ]);
+         assert_eq!(*slots, [0x2000, 0x3000, 0x1000, 0xAAAA]);
+         // The builder's stores land late: off the answered slots only.
+         let title: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 2e28a2d9..06ebcda9 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -3,8 +3,9 @@
+ 
+ use super::gpu_commands::PagedDecoder;
+ use super::native_blas::{BottomLevel, triangles};
++use super::native_bindings::Extent;
+ use super::packed_mesh::{MESHLET_INDEX_FORMAT, PACKED_POSITION_FORMAT};
+-use super::{BUILD_DESC_BYTES, ELEMENT_BYTES, BuildDesc, Geometry, Inputs, TOLD_SIZES, geometries, qword, title_bytes};
++use super::{BUILD_DESC_BYTES, ELEMENT_BYTES, BuildDesc, Geometry, Inputs, SizeAnswer, TOLD_SIZES, geometries, qword, title_bytes};
+ use crate::host::{Host, HostList, host, transition};
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+@@ -121,12 +122,12 @@ pub(super) fn scene_enabled() -> bool {
+ }
+ 
+ enum SceneWork {
+-    Bottom(Vec<Sample>, u64, Option<u64>, bool),
++    Bottom(Vec<Sample>, u64, Extent, bool),
+     Top(Inputs, u64, u64),
+     Forget(u64, u64),
+ }
+ 
+-pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, sizes: Option<u64>) {
++pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, sizes: Option<u64>, answers: &[SizeAnswer]) {
+     use super::native_scene;
+     static STATIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+@@ -138,6 +139,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+     let mut builds = 0;
+     let mut parsed = 0;
+     let mut have_extent = 0;
++    let mut answered_extents = 0;
+     let mut tops = 0;
+     for i in 0..count {
+         let Some(raw) = descs.checked_add((i * stride) as u64).and_then(|at| title_bytes(at, stride)) else { continue };
+@@ -152,9 +154,23 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+         } else {
+             TOLD_SIZES.lock().unwrap_or_else(|e| e.into_inner()).sizes.get(&desc.inputs.key(&geometry)).copied()
+         };
+-        let reported = reported.filter(|&len| len >= 256 && len <= 16 << 20 && desc.dest + len <= 1 << 40);
+-        have_extent += usize::from(reported.is_some());
+-        let span = reported.unwrap_or(256);
++        let valid_extent = |&len: &u64| len >= 256 && len <= 16 << 20 && desc.dest + len <= 1 << 40;
++        let begin = answers.partition_point(|a| a.index < i);
++        let candidates = answers[begin..].iter().take_while(|a| a.index == i);
++        let answered = answers.get(begin)
++            .filter(|a| a.index == i && a.dest == desc.dest && valid_extent(&a.bytes))
++            .filter(|first| candidates.clone().all(|a| a.dest == first.dest && a.bytes == first.bytes))
++            .map(|a| a.bytes);
++        let extent = if let Some(bytes) = answered {
++            answered_extents += 1;
++            Extent::SizeAnswer(bytes)
++        } else if let Some(bytes) = reported.filter(valid_extent) {
++            Extent::Confirmed(bytes)
++        } else {
++            Extent::AddressOnly
++        };
++        have_extent += usize::from(!matches!(extent, Extent::AddressOnly));
++        let span = extent.bytes();
+         if desc.inputs.top {
+             tops += 1;
+             work.push(SceneWork::Top(desc.inputs, desc.dest, span));
+@@ -163,7 +179,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+             let samples = (builds < 24 && (requested || counter.load(Relaxed) < budget))
+                 .then(|| samples(&geometry)).flatten();
+             if let Some(samples) = samples {
+-                work.push(SceneWork::Bottom(samples, desc.dest, reported, requested));
++                work.push(SceneWork::Bottom(samples, desc.dest, extent, requested));
+                 builds += 1;
+             } else {
+                 work.push(SceneWork::Forget(desc.dest, span));
+@@ -174,7 +190,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+     static DYNAMIC_LOG: AtomicU32 = AtomicU32::new(0);
+     let log = if rehydrate { &STATIC_LOG } else { &DYNAMIC_LOG };
+     if log.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_ok() {
+-        tracing::info!(rehydrate, count, parsed, have_extent, tops, builds, "bvh native scene input batches");
++        tracing::info!(rehydrate, count, parsed, have_extent, answered_extents, tops, builds, "bvh native scene input batches");
+     }
+     if work.is_empty() {
+         return;
+@@ -206,7 +222,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+                             }
+                         }
+                     }
+-                    native_scene::forget(list, at, span.unwrap_or(256));
++                    native_scene::forget(list, at, span.bytes());
+                 }
+                 SceneWork::Top(input, at, span) => {
+                     native_scene::forget(list, at, span);
+@@ -296,7 +312,7 @@ impl PreparedGeometry {
+     }
+ }
+ 
+-fn record(list: &HostList, state: &crate::draw::State, samples: &[Sample], origin: Option<(u64, Option<u64>)>) -> Result<(), &'static str> {
++fn record(list: &HostList, state: &crate::draw::State, samples: &[Sample], origin: Option<(u64, Extent)>) -> Result<(), &'static str> {
+     let heap = super::native_scene::view_heap(state).ok_or("heap")?;
+     let host = host().ok_or("device")?;
+     let device = host.device.cast::<ID3D12Device5>().map_err(|_| "device-dxr")?;
+@@ -374,7 +390,7 @@ fn record(list: &HostList, state: &crate::draw::State, samples: &[Sample], origi
+     if let Some((at, span)) = origin
+         && completion.is_none()
+     {
+-        super::native_scene::forget(list, at, span.unwrap_or(256));
++        super::native_scene::forget(list, at, span.bytes());
+     }
+     let indices: u32 = samples.iter().map(|s| s.indices).sum();
+     let vertices: u32 = samples.iter().map(|s| s.vertices).sum();
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 8c52690e..e0ba854a 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -14,10 +14,27 @@ impl<Resource> Pending<Resource> {
+ 
+ struct Entry<Resource> {
+     end: u64,
+-    exact: bool,
++    confirmed_bytes: Option<u64>,
++    answered_bytes: Option<u64>,
+     native: Arc<OnceLock<Resource>>,
+ }
+ 
++#[derive(Clone, Copy)]
++pub(super) enum Extent {
++    AddressOnly,
++    SizeAnswer(u64),
++    Confirmed(u64),
++}
++
++impl Extent {
++    pub(super) fn bytes(self) -> u64 {
++        match self {
++            Self::AddressOnly => 256,
++            Self::SizeAnswer(bytes) | Self::Confirmed(bytes) => bytes,
++        }
++    }
++}
++
+ pub(super) struct Bindings<Resource> {
+     entries: BTreeMap<u64, Entry<Resource>>,
+ }
+@@ -30,11 +47,8 @@ impl<Resource: Clone> Bindings<Resource> {
+     /// Record that the old contents have been superseded. Any producer
+     /// that completes late can only fill this specific generation. The
+     /// caller supplies a submission event, not a recording timestamp.
+-    pub(super) fn reserve(&mut self, guest: u64, bytes: u64) -> Option<Pending<Resource>> {
+-        self.reserve_address(guest, bytes, true)
+-    }
+-
+-    pub(super) fn reserve_address(&mut self, guest: u64, bytes: u64, exact: bool) -> Option<Pending<Resource>> {
++    pub(super) fn reserve(&mut self, guest: u64, extent: Extent) -> Option<Pending<Resource>> {
++        let bytes = extent.bytes();
+         let end = guest.checked_add(bytes)?;
+         if guest == 0 || bytes == 0 || end > 1 << 40 || !guest.is_multiple_of(256) {
+             return None;
+@@ -42,7 +56,9 @@ impl<Resource: Clone> Bindings<Resource> {
+         self.forget_range(guest, bytes);
+         let native = Arc::new(OnceLock::new());
+         let pending = Pending(Arc::downgrade(&native));
+-        self.entries.insert(guest, Entry { end, exact, native });
++        let confirmed_bytes = if let Extent::Confirmed(bytes) = extent { Some(bytes) } else { None };
++        let answered_bytes = if let Extent::SizeAnswer(bytes) = extent { Some(bytes) } else { None };
++        self.entries.insert(guest, Entry { end, confirmed_bytes, answered_bytes, native });
+         Some(pending)
+     }
+ 
+@@ -53,14 +69,21 @@ impl<Resource: Clone> Bindings<Resource> {
+         if destination == source {
+             return self.entries.contains_key(&source);
+         }
+-        let known = self.entries.get(&source).filter(|entry| entry.exact && entry.end - source == bytes)
++        // An answer was supplied to the title as a compacted size. A whole
++        // ordered copy of that capacity covers its structure, including any
++        // padding. Keep the original address provisional until its header is read.
++        let known = self.entries.get(&source).filter(|entry| {
++            entry.confirmed_bytes == Some(bytes) || entry.answered_bytes == Some(bytes)
++        })
+             .map(|entry| Arc::clone(&entry.native));
+         self.forget_range(destination, bytes);
+         if let Some(native) = known
+             && destination != 0 && destination.is_multiple_of(256)
+             && let Some(end) = destination.checked_add(bytes).filter(|&end| end <= 1 << 40)
+         {
+-            self.entries.insert(destination, Entry { end, exact: true, native });
++            self.entries.insert(destination, Entry {
++                end, confirmed_bytes: Some(bytes), answered_bytes: None, native,
++            });
+             return true;
+         }
+         false
+@@ -96,7 +119,7 @@ impl<Resource: Clone> Bindings<Resource> {
+ 
+     pub(super) fn snapshot_with_proof(&self) -> Vec<(u64, Resource, bool)> {
+         self.entries.iter()
+-            .filter_map(|(&guest, entry)| Some((guest, entry.native.get()?.clone(), entry.exact)))
++            .filter_map(|(&guest, entry)| Some((guest, entry.native.get()?.clone(), entry.confirmed_bytes.is_some())))
+             .collect()
+     }
+ 
+@@ -106,7 +129,7 @@ impl<Resource: Clone> Bindings<Resource> {
+     {
+         snapshot.iter().all(|(guest, native, exact)| {
+             self.entries.get(guest).is_some_and(|entry| {
+-                entry.native.get() == Some(native) && (!exact || entry.exact)
++                entry.native.get() == Some(native) && (!exact || entry.confirmed_bytes.is_some())
+             })
+         })
+     }
+@@ -116,7 +139,7 @@ impl<Resource: Clone> Bindings<Resource> {
+     }
+ 
+     pub(super) fn exact_len(&self) -> usize {
+-        self.entries.values().filter(|entry| entry.exact && entry.native.get().is_some()).count()
++        self.entries.values().filter(|entry| entry.confirmed_bytes.is_some() && entry.native.get().is_some()).count()
+     }
+ 
+     /// Promote only the still-current reservation. An overlapping
+@@ -130,8 +153,11 @@ impl<Resource: Clone> Bindings<Resource> {
+         if !pending.0.ptr_eq(&Arc::downgrade(&entry.native)) {
+             return false;
+         }
+-        entry.end = end;
+-        entry.exact = true;
++        if entry.answered_bytes.is_some_and(|answer| bytes > answer) {
++            entry.answered_bytes = None;
++        }
++        entry.end = entry.answered_bytes.map_or(end, |answer| end.max(guest + answer));
++        entry.confirmed_bytes = Some(bytes);
+         true
+     }
+ }
+@@ -145,13 +171,13 @@ mod tests {
+     fn late_results_cannot_resurrect_a_superseded_destination() {
+         let mut table = Bindings::new();
+         let guest = 0x1_0000_0100;
+-        let earlier = table.reserve(guest, 128).unwrap();
+-        let current = table.reserve(guest, 128).unwrap();
++        let earlier = table.reserve(guest, Extent::Confirmed(128)).unwrap();
++        let current = table.reserve(guest, Extent::Confirmed(128)).unwrap();
+         assert!(!earlier.publish(10));
+         assert!(current.publish(11));
+         assert!(!current.publish(12));
+         table.forget_range(guest + 64, 4);
+-        let next = table.reserve(guest, 128).unwrap();
++        let next = table.reserve(guest, Extent::Confirmed(128)).unwrap();
+         assert!(!current.publish(13));
+         assert!(next.publish(14));
+         assert_eq!(table.snapshot(), vec![(guest, 14)]);
+@@ -162,15 +188,15 @@ mod tests {
+         let source = 0x1_0000_0200;
+         let alias = 0x1_0000_0100;
+         let mut table = Bindings::new();
+-        let ready = table.reserve(source, 128).unwrap();
++        let ready = table.reserve(source, Extent::Confirmed(128)).unwrap();
+         assert!(ready.publish(Arc::new(4)));
+         assert!(table.copy(alias, source, 128));
+         let original = table.snapshot();
+         assert!(!table.copy(alias, source, 127));
+-        let changing = table.reserve(source, 128).unwrap();
++        let changing = table.reserve(source, Extent::Confirmed(128)).unwrap();
+         assert!(table.copy(alias, source, 128));
+         assert!(table.snapshot().is_empty());
+-        let newer = table.reserve(source, 128).unwrap();
++        let newer = table.reserve(source, Extent::Confirmed(128)).unwrap();
+         assert!(changing.publish(Arc::new(9)));
+         assert!(newer.publish(Arc::new(12)));
+         assert_eq!(original, vec![(alias, Arc::new(4)), (source, Arc::new(4))]);
+@@ -181,7 +207,7 @@ mod tests {
+     fn an_unknown_extent_can_match_its_address_but_cannot_be_copied() {
+         let mut table = Bindings::new();
+         let address = 0x1_0000_0100;
+-        let pending = table.reserve_address(address, 256, false).unwrap();
++        let pending = table.reserve(address, Extent::AddressOnly).unwrap();
+         assert!(pending.publish(7));
+         assert!(!table.copy(address + 256, address, 256));
+         assert_eq!(table.exact_len(), 0);
+@@ -191,15 +217,46 @@ mod tests {
+         assert!(table.copy(address + 0x1000, address, 512));
+     }
+ 
++    #[test]
++    fn a_whole_answered_copy_waits_for_the_original_submission() {
++        let mut table = Bindings::new();
++        let source = 0x1_0000_0100;
++        let first = source + 0x1000;
++        let second = first + 0x1000;
++        let pending = table.reserve(source, Extent::SizeAnswer(512)).unwrap();
++        assert!(!table.copy(first, source, 256));
++        assert!(table.copy(first, source, 512));
++        assert!(table.copy(second, first, 512));
++        assert!(table.snapshot_with_proof().is_empty());
++        table.forget_range(source + 400, 4);
++        assert!(pending.publish(7));
++        assert_eq!(table.snapshot_with_proof(), [(first, 7, true), (second, 7, true)]);
++        table.forget_range(first + 400, 4);
++        assert_eq!(table.snapshot_with_proof(), [(second, 7, true)]);
++    }
++
++    #[test]
++    fn a_smaller_header_keeps_the_whole_answered_capacity_copyable() {
++        let mut table = Bindings::new();
++        let source = 0x1_0000_0100;
++        let destination = source + 0x1000;
++        let pending = table.reserve(source, Extent::SizeAnswer(512)).unwrap();
++        assert!(pending.publish(7));
++        assert_eq!(table.snapshot_with_proof(), [(source, 7, false)]);
++        assert!(table.confirm_extent(source, &pending, 256));
++        assert!(table.copy(destination, source, 512));
++        assert_eq!(table.snapshot_with_proof(), [(source, 7, true), (destination, 7, true)]);
++    }
++
+     #[test]
+     fn unrelated_publication_does_not_age_a_snapshot() {
+         let mut table = Bindings::new();
+         let guest = 0x1_0000_0100;
+-        assert!(table.reserve(guest, 128).unwrap().publish(2));
++        assert!(table.reserve(guest, Extent::Confirmed(128)).unwrap().publish(2));
+         let snapshot = table.snapshot_with_proof();
+-        assert!(table.reserve(guest + 256, 128).unwrap().publish(5));
++        assert!(table.reserve(guest + 256, Extent::Confirmed(128)).unwrap().publish(5));
+         assert!(table.still_current(&snapshot));
+-        assert!(table.reserve(guest, 128).unwrap().publish(3));
++        assert!(table.reserve(guest, Extent::Confirmed(128)).unwrap().publish(3));
+         assert!(!table.still_current(&snapshot));
+     }
+ }
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 89328989..a2212803 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -3,7 +3,7 @@
+ //! entire pass and the native shader binding is available.
+ 
+ use super::instance_commands::InstanceRebinder;
+-use super::native_bindings::{Bindings, Pending};
++use super::native_bindings::{Bindings, Extent, Pending};
+ use super::native_tlas::TopLevel;
+ use super::Inputs;
+ use crate::host::{HostList, host, transition};
+@@ -143,9 +143,9 @@ enum Flight {
+ /// Each recording owns one proof. If the same recording runs again, a
+ /// readback cannot identify which submission produced the bytes.
+ pub(super) fn prepare_bottom(
+-    list: &HostList, at: u64, extent: Option<u64>, resource: ID3D12Resource,
++    list: &HostList, at: u64, extent: Extent, resource: ID3D12Resource,
+ ) -> impl Fn(u32, u32, u64) + Send + Sync + 'static {
+-    let bytes = extent.unwrap_or(256);
++    let bytes = extent.bytes();
+     let flight = Arc::new(Mutex::new(Flight::Unsent));
+     let sent = flight.clone();
+     list.defer_host(move || {
+@@ -155,14 +155,20 @@ pub(super) fn prepare_bottom(
+         state.generation = state.generation.wrapping_add(1);
+         let prior = std::mem::replace(&mut *phase, Flight::Used);
+         if matches!(prior, Flight::Unsent) && state.bindings.len() < MAX_BINDINGS {
+-            let pending = if extent.is_some() { state.bindings.reserve(at, bytes) }
+-                else { state.bindings.reserve_address(at, bytes, false) };
++            let pending = state.bindings.reserve(at, extent);
+             *phase = Flight::Sent(pending);
+         }
+     });
+     move |status, guest_bytes, native_bytes| {
+         let phase = std::mem::replace(&mut *flight.lock().unwrap_or_else(|e| e.into_inner()), Flight::Used);
+         if status == 0 && native_bytes != 0 && let Flight::Sent(Some(ticket)) = phase {
++            if let Extent::SizeAnswer(answer) = extent
++                && u64::from(guest_bytes) > answer
++            {
++                // A contradicting header also disqualifies early copies
++                // that are waiting on this producer's result.
++                return;
++            }
+             let mut state = ledger();
+             if guest_bytes != 0 {
+                 state.bindings.confirm_extent(at, &ticket, u64::from(guest_bytes));
+@@ -380,7 +386,7 @@ mod tests {
+         let list = host.new_list().expect("command list");
+         let guest = 0x1_2000_0000;
+         let resource = host.uav_buffer(256).expect("identity of synthetic native buffer");
+-        let publish = prepare_bottom(&list, guest, Some(256), resource.clone());
++        let publish = prepare_bottom(&list, guest, Extent::Confirmed(256), resource.clone());
+         let back = crate::texback::take_read_back(host, 16).expect("status readback");
+         let (upload, mapped) = list.upload(host, 16).expect("status upload");
+         // SAFETY: the two resources are both retained by the recorded list.

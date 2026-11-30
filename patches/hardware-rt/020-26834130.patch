@@ -1,0 +1,115 @@
+From 26834130ed9ce5cd95abb2787e97c8968db33b68 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:49:02 +0300
+Subject: [PATCH] Extend diagnostic model budgets and classify sampled missing
+ references
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 4dba0d30..bdc0a4a9 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -154,8 +154,8 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     static STATIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     let rehydrate = addresses.is_some();
+-    let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 3072, &STATIC_BUILDS) }
+-        else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
++    let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 4608, &STATIC_BUILDS) }
++        else { (ELEMENT_BYTES, 1536, &DYNAMIC_BUILDS) };
+     let count = count.min(4096) as usize;
+     let mut work = Vec::new();
+     let mut builds = 0;
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 86f5a75a..c29d2b9a 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -1,7 +1,7 @@
+ //! Published native structures keyed by the title's acceleration-structure
+ //! addresses. Mutations must be applied in observed GPU submission order.
+ 
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, BTreeSet};
+ use std::sync::{Arc, OnceLock, Weak};
+ 
+ pub(super) struct Pending<Resource>(Weak<OnceLock<Resource>>);
+@@ -39,6 +39,14 @@ pub(super) struct Bindings<Resource> {
+     entries: BTreeMap<u64, Entry<Resource>>,
+ }
+ 
++#[derive(Default)]
++pub(super) struct MissingBindings {
++    pub(super) ready: usize,
++    pub(super) pending: usize,
++    pub(super) interior: usize,
++    pub(super) absent: usize,
++}
++
+ impl<Resource: Clone> Bindings<Resource> {
+     pub(super) fn new() -> Self {
+         Self { entries: BTreeMap::new() }
+@@ -142,6 +150,27 @@ impl<Resource: Clone> Bindings<Resource> {
+         self.entries.values().filter(|entry| entry.confirmed_bytes.is_some() && entry.native.get().is_some()).count()
+     }
+ 
++    /// The lookup snapshot may be older than this table. Classify the
++    /// sampled missing addresses once, as they stand at readback.
++    pub(super) fn classify_missing(&self, addresses: &[u64]) -> MissingBindings {
++        let addresses: BTreeSet<_> = addresses.iter().copied().filter(|&at| at != 0).collect();
++        let mut counts = MissingBindings::default();
++        for at in addresses {
++            if let Some(entry) = self.entries.get(&at) {
++                if entry.native.get().is_some() {
++                    counts.ready += 1;
++                } else {
++                    counts.pending += 1;
++                }
++            } else if self.entries.range(..at).next_back().is_some_and(|(_, entry)| entry.end > at) {
++                counts.interior += 1;
++            } else {
++                counts.absent += 1;
++            }
++        }
++        counts
++    }
++
+     /// Promote only the still-current reservation. An overlapping
+     /// allocation would make the observed range ambiguous.
+     pub(super) fn confirm_extent(&mut self, guest: u64, pending: &Pending<Resource>, bytes: u64) -> bool {
+@@ -248,6 +277,17 @@ mod tests {
+         assert_eq!(table.snapshot_with_proof(), [(source, 7, true), (destination, 7, true)]);
+     }
+ 
++    #[test]
++    fn missing_samples_distinguish_inside_pending_and_absent_addresses() {
++        let mut table = Bindings::new();
++        let ready = 0x1_0000_0100;
++        let pending = ready + 1024;
++        assert!(table.reserve(ready, Extent::Confirmed(512)).unwrap().publish(3));
++        assert!(table.reserve(pending, Extent::AddressOnly).is_some());
++        let counts = table.classify_missing(&[0, ready, ready + 256, ready + 256, pending, pending + 256]);
++        assert_eq!((counts.ready, counts.pending, counts.interior, counts.absent), (1, 1, 1, 1));
++    }
++
+     #[test]
+     fn unrelated_publication_does_not_age_a_snapshot() {
+         let mut table = Bindings::new();
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 13bc9431..2c474900 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -334,10 +334,13 @@ fn record_scene(
+         let matched = counters & 0xffff;
+         let unverified = counters >> 16;
+         let complete = !stale && missing == 0 && matched > 0 && native_bytes != 0 && unverified == 0;
++        let sampled = ledger().bindings.classify_missing(requests);
+         if matched > 0 && !requests.is_empty() {
+             REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember(crate::frame::current(), requests);
+         }
+-        tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges, "bvh native scene checked");
++        tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
++            sampled_ready = sampled.ready, sampled_pending = sampled.pending,
++            sampled_interior = sampled.interior, sampled_absent = sampled.absent, "bvh native scene checked");
+     });
+     Some(())
+ }

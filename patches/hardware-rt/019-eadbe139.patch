@@ -1,0 +1,297 @@
+From eadbe139a6f13928217856db7cab11a0bfe90eb6 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:42:24 +0300
+Subject: [PATCH] Read packed rehydration extents through their alternate CPU
+ view
+
+
+diff --git a/crates/victory-gpu/src/dxr.rs b/crates/victory-gpu/src/dxr.rs
+index 11413c6a..d14bf9cf 100644
+--- a/crates/victory-gpu/src/dxr.rs
++++ b/crates/victory-gpu/src/dxr.rs
+@@ -485,7 +485,7 @@ const REHYDRATE_SYMBOL: &str = "?RehydrateRaytracingAccelerationStructureBatched
+ 
+ /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X`,
+ /// wrapped to name its geometry ([`geometry_ready`]).
+-extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void, sizes: *const u64) -> i32 {
++extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void, addresses: *const u64) -> i32 {
+     if native_input::enabled() {
+         native_input::observe(n, descs as u64, BUILD_DESC_BYTES as u64, true);
+     }
+@@ -498,11 +498,11 @@ extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs
+     }
+     // SAFETY: the method the title imported, with the title's arguments.
+     let real: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void, *const u64) -> i32 = unsafe { std::mem::transmute(real) };
+-    let result = real(this, list, n, descs, sizes);
++    let result = real(this, list, n, descs, addresses);
+     #[cfg(windows)]
+     if result >= 0 && geometry_ready() {
+         if gpu_probe::scene_enabled() {
+-            gpu_probe::queue_scene(list.cast(), n, descs as u64, Some(sizes as u64), &[]);
++            gpu_probe::queue_scene(list.cast(), n, descs as u64, Some(addresses as u64), &[]);
+         }
+         gpu_probe::queue(list.cast(), n, descs as u64);
+     }
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 9dd468fd..4dba0d30 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -5,7 +5,7 @@ use super::gpu_commands::PagedDecoder;
+ use super::native_blas::{BottomLevel, triangles};
+ use super::native_bindings::Extent;
+ use super::packed_mesh::{MESHLET_INDEX_FORMAT, PACKED_POSITION_FORMAT};
+-use super::{BUILD_DESC_BYTES, ELEMENT_BYTES, BuildDesc, Geometry, Inputs, SizeAnswer, TOLD_SIZES, geometries, qword, title_bytes};
++use super::{BUILD_DESC_BYTES, ELEMENT_BYTES, BuildDesc, Geometry, Inputs, SizeAnswer, TOLD_SIZES, dword, geometries, qword, title_bytes};
+ use crate::host::{Host, HostList, host, transition};
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+@@ -127,11 +127,33 @@ enum SceneWork {
+     Forget(u64, u64),
+ }
+ 
+-pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, sizes: Option<u64>, answers: &[SizeAnswer]) {
++// The rehydration call names an alternate CPU view of the packed model.
++// Its header covers the storage for the expanded version as well.
++fn packed_source_extent(header: &[u8; 16]) -> Option<u64> {
++    let flags = dword(header, 0);
++    let nodes = u64::from(dword(header, 4));
++    let leaves = u64::from(dword(header, 12));
++    (flags & 0xffff == 6 && flags & 0x8100_0000 == 0x8100_0000
++        && flags & 0x00f5_0000 == 0 && leaves > 0 && leaves <= nodes && nodes < 1 << 18)
++        .then_some((nodes + 1) * 64)
++}
++
++fn packed_source_at(address: u64) -> Option<u64> {
++    if address == 0 || !crate::texture::committed(address as *const u8, 16) {
++        return None;
++    }
++    let mut header = [0; 16];
++    // SAFETY: the destination is a private 16-byte buffer and the source
++    // was readable when checked. A concurrent unmap is handled by safecopy.
++    unsafe { crate::safecopy::copy(header.as_mut_ptr(), address as *const u8, header.len()) }
++        .then(|| packed_source_extent(&header)).flatten()
++}
++
++pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, addresses: Option<u64>, answers: &[SizeAnswer]) {
+     use super::native_scene;
+     static STATIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+-    let rehydrate = sizes.is_some();
++    let rehydrate = addresses.is_some();
+     let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 3072, &STATIC_BUILDS) }
+         else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
+     let count = count.min(4096) as usize;
+@@ -140,8 +162,8 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+     let mut parsed = 0;
+     let mut have_extent = 0;
+     let mut answered_extents = 0;
+-    let mut size_words = 0;
+-    let mut size_zeroes = 0;
++    let mut alias_addresses = 0;
++    let mut alias_extents = 0;
+     let mut tops = 0;
+     for i in 0..count {
+         let Some(raw) = descs.checked_add((i * stride) as u64).and_then(|at| title_bytes(at, stride)) else { continue };
+@@ -151,24 +173,37 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+         }
+         parsed += 1;
+         let geometry = geometries(&desc.inputs).unwrap_or_default();
+-        let reported = if let Some(sizes) = sizes {
+-            let value = sizes.checked_add((8 * i) as u64).and_then(|at| title_bytes(at, 8)).map(|raw| qword(&raw, 0));
+-            size_words += usize::from(value.is_some());
+-            size_zeroes += usize::from(value == Some(0));
+-            value
+-        } else {
++        let reported = if !rehydrate {
+             TOLD_SIZES.lock().unwrap_or_else(|e| e.into_inner()).sizes.get(&desc.inputs.key(&geometry)).copied()
++        } else {
++            None
+         };
+         let valid_extent = |&len: &u64| len >= 256 && len <= 16 << 20 && desc.dest + len <= 1 << 40;
++        let alias = addresses.and_then(|at| at.checked_add((8 * i) as u64))
++            .and_then(|at| title_bytes(at, 8)).map(|raw| qword(&raw, 0)).filter(|&at| at != 0);
++        alias_addresses += usize::from(alias.is_some());
++        let packed_bytes = if rehydrate && !desc.inputs.top {
++            let at_dest = packed_source_at(desc.dest);
++            let at_alias = alias.filter(|&at| at != desc.dest).and_then(packed_source_at);
++            alias_extents += usize::from(at_alias.is_some());
++            match (at_dest, at_alias) {
++                (Some(first), Some(second)) if first != second => None,
++                (dest, alias) => dest.or(alias),
++            }
++        } else {
++            None
++        };
+         let begin = answers.partition_point(|a| a.index < i);
+         let candidates = answers[begin..].iter().take_while(|a| a.index == i);
+         let answered = answers.get(begin)
+             .filter(|a| a.index == i && a.dest == desc.dest && valid_extent(&a.bytes))
+             .filter(|first| candidates.clone().all(|a| a.dest == first.dest && a.bytes == first.bytes))
+             .map(|a| a.bytes);
+-        let extent = if let Some(bytes) = answered {
++        let extent = if let Some(bytes) = packed_bytes.filter(valid_extent) {
++            Extent::CopyBound(bytes)
++        } else if let Some(bytes) = answered {
+             answered_extents += 1;
+-            Extent::SizeAnswer(bytes)
++            Extent::CopyBound(bytes)
+         } else if let Some(bytes) = reported.filter(valid_extent) {
+             Extent::Confirmed(bytes)
+         } else {
+@@ -195,7 +230,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+     static DYNAMIC_LOG: AtomicU32 = AtomicU32::new(0);
+     let log = if rehydrate { &STATIC_LOG } else { &DYNAMIC_LOG };
+     if log.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_ok() {
+-        tracing::info!(rehydrate, count, parsed, have_extent, answered_extents, size_words, size_zeroes, tops, builds, "bvh native scene input batches");
++        tracing::info!(rehydrate, count, parsed, have_extent, answered_extents, alias_addresses, alias_extents, tops, builds, "bvh native scene input batches");
+     }
+     if work.is_empty() {
+         return;
+@@ -206,7 +241,13 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+             match entry {
+                 SceneWork::Bottom(samples, at, span, requested) => {
+                     let targeted = requested && native_scene::take_rebuild(at);
+-                    if targeted || counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).is_ok() {
++                    let slot = if targeted { None } else {
++                        counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).ok()
++                    };
++                    if slot == Some(budget - 1) {
++                        tracing::info!(rehydrate, budget, "bvh scene build budget reached");
++                    }
++                    if targeted || slot.is_some() {
+                         match record(list, state, &samples, Some((at, span))) {
+                             Ok(()) => {
+                                 if targeted {
+@@ -424,6 +465,21 @@ mod tests {
+         assert_eq!(heap.dynamic(crate::memory::COPIES + 1), Some(1));
+     }
+ 
++    #[test]
++    fn alternate_view_only_supplies_a_bounded_packed_structure_extent() {
++        let header = |flags: u32, nodes: u32, leaves: u32| {
++            let mut bytes = [0u8; 16];
++            bytes[..4].copy_from_slice(&flags.to_le_bytes());
++            bytes[4..8].copy_from_slice(&nodes.to_le_bytes());
++            bytes[12..16].copy_from_slice(&leaves.to_le_bytes());
++            bytes
++        };
++        assert_eq!(packed_source_extent(&header(0x8102_0006, 7, 2)), Some(512));
++        assert_eq!(packed_source_extent(&header(0x8002_0006, 7, 2)), None);
++        assert_eq!(packed_source_extent(&header(0x8102_0006, 7, 8)), None);
++        assert_eq!(packed_source_extent(&header(0x8102_0006, 1 << 18, 2)), None);
++    }
++
+     #[test]
+     fn bounds_packed_header_stride_and_dispatch() {
+         let make = |vertices, vertex_stride| Geometry::Triangles {
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index e0ba854a..86f5a75a 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -15,14 +15,14 @@ impl<Resource> Pending<Resource> {
+ struct Entry<Resource> {
+     end: u64,
+     confirmed_bytes: Option<u64>,
+-    answered_bytes: Option<u64>,
++    copy_bound: Option<u64>,
+     native: Arc<OnceLock<Resource>>,
+ }
+ 
+ #[derive(Clone, Copy)]
+ pub(super) enum Extent {
+     AddressOnly,
+-    SizeAnswer(u64),
++    CopyBound(u64),
+     Confirmed(u64),
+ }
+ 
+@@ -30,7 +30,7 @@ impl Extent {
+     pub(super) fn bytes(self) -> u64 {
+         match self {
+             Self::AddressOnly => 256,
+-            Self::SizeAnswer(bytes) | Self::Confirmed(bytes) => bytes,
++            Self::CopyBound(bytes) | Self::Confirmed(bytes) => bytes,
+         }
+     }
+ }
+@@ -57,8 +57,8 @@ impl<Resource: Clone> Bindings<Resource> {
+         let native = Arc::new(OnceLock::new());
+         let pending = Pending(Arc::downgrade(&native));
+         let confirmed_bytes = if let Extent::Confirmed(bytes) = extent { Some(bytes) } else { None };
+-        let answered_bytes = if let Extent::SizeAnswer(bytes) = extent { Some(bytes) } else { None };
+-        self.entries.insert(guest, Entry { end, confirmed_bytes, answered_bytes, native });
++        let copy_bound = if let Extent::CopyBound(bytes) = extent { Some(bytes) } else { None };
++        self.entries.insert(guest, Entry { end, confirmed_bytes, copy_bound, native });
+         Some(pending)
+     }
+ 
+@@ -69,11 +69,11 @@ impl<Resource: Clone> Bindings<Resource> {
+         if destination == source {
+             return self.entries.contains_key(&source);
+         }
+-        // An answer was supplied to the title as a compacted size. A whole
+-        // ordered copy of that capacity covers its structure, including any
+-        // padding. Keep the original address provisional until its header is read.
++        // A whole ordered copy of the established capacity covers the
++        // structure and its padding. The original stays provisional until
++        // its post-build header is read.
+         let known = self.entries.get(&source).filter(|entry| {
+-            entry.confirmed_bytes == Some(bytes) || entry.answered_bytes == Some(bytes)
++            entry.confirmed_bytes == Some(bytes) || entry.copy_bound == Some(bytes)
+         })
+             .map(|entry| Arc::clone(&entry.native));
+         self.forget_range(destination, bytes);
+@@ -82,7 +82,7 @@ impl<Resource: Clone> Bindings<Resource> {
+             && let Some(end) = destination.checked_add(bytes).filter(|&end| end <= 1 << 40)
+         {
+             self.entries.insert(destination, Entry {
+-                end, confirmed_bytes: Some(bytes), answered_bytes: None, native,
++                end, confirmed_bytes: Some(bytes), copy_bound: None, native,
+             });
+             return true;
+         }
+@@ -153,10 +153,10 @@ impl<Resource: Clone> Bindings<Resource> {
+         if !pending.0.ptr_eq(&Arc::downgrade(&entry.native)) {
+             return false;
+         }
+-        if entry.answered_bytes.is_some_and(|answer| bytes > answer) {
+-            entry.answered_bytes = None;
++        if entry.copy_bound.is_some_and(|answer| bytes > answer) {
++            entry.copy_bound = None;
+         }
+-        entry.end = entry.answered_bytes.map_or(end, |answer| end.max(guest + answer));
++        entry.end = entry.copy_bound.map_or(end, |answer| end.max(guest + answer));
+         entry.confirmed_bytes = Some(bytes);
+         true
+     }
+@@ -223,7 +223,7 @@ mod tests {
+         let source = 0x1_0000_0100;
+         let first = source + 0x1000;
+         let second = first + 0x1000;
+-        let pending = table.reserve(source, Extent::SizeAnswer(512)).unwrap();
++        let pending = table.reserve(source, Extent::CopyBound(512)).unwrap();
+         assert!(!table.copy(first, source, 256));
+         assert!(table.copy(first, source, 512));
+         assert!(table.copy(second, first, 512));
+@@ -240,7 +240,7 @@ mod tests {
+         let mut table = Bindings::new();
+         let source = 0x1_0000_0100;
+         let destination = source + 0x1000;
+-        let pending = table.reserve(source, Extent::SizeAnswer(512)).unwrap();
++        let pending = table.reserve(source, Extent::CopyBound(512)).unwrap();
+         assert!(pending.publish(7));
+         assert_eq!(table.snapshot_with_proof(), [(source, 7, false)]);
+         assert!(table.confirm_extent(source, &pending, 256));
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index a313b3c0..13bc9431 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -168,7 +168,7 @@ pub(super) fn prepare_bottom(
+     move |status, guest_bytes, native_bytes| {
+         let phase = std::mem::replace(&mut *flight.lock().unwrap_or_else(|e| e.into_inner()), Flight::Used);
+         if status == 0 && native_bytes != 0 && let Flight::Sent(Some(ticket)) = phase {
+-            if let Extent::SizeAnswer(answer) = extent
++            if let Extent::CopyBound(answer) = extent
+                 && u64::from(guest_bytes) > answer
+             {
+                 // A contradicting header also disqualifies early copies

@@ -1,0 +1,45 @@
+From 32fe32845b0d94eb2c1107f801dcd5407ba09c80 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sun, 29 Nov 2026 15:22:11 +0300
+Subject: [PATCH] Read the shared BVH box payload before branching on precision
+
+
+diff --git a/crates/victory-shader/src/emit/intersect.rs b/crates/victory-shader/src/emit/intersect.rs
+index dd8e9ce7..04888774 100644
+--- a/crates/victory-shader/src/emit/intersect.rs
++++ b/crates/victory-shader/src/emit/intersect.rs
+@@ -468,6 +468,10 @@ impl<'a> Lower<'a> {
+     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
+         let head = self.cur;
+         let children = self.bvh_node_words(at, None, 0, 4);
++        // Both box formats use the same first 48 bytes of coordinates. Read
++        // those bytes before the format branch so a mixed wave issues one
++        // set of loads. The wide format alone reads the second half.
++        let prefix = self.bvh_node_words(at, None, 16, 12);
+         let k5 = self.s.m.i32(5);
+         let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
+         let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
+@@ -478,21 +482,18 @@ impl<'a> Lower<'a> {
+         // 32-bit floats: 24 dwords from byte 16.
+         self.cur = wide_block;
+         let k16 = self.s.m.i32(16);
+-        let mut words = self.bvh_node_words(at, None, 16, 12);
+         let (second, second_there) = self.bvh_second_words(at);
+-        words.extend(second);
+-        let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
++        let floats: Vec<V> = prefix.iter().copied().chain(second).map(|w| self.as_float(w)).collect();
+         // (The look for the second half goes on in another block.)
+         let wide_block = self.cur;
+         self.s.m.terminate(wide_block, Term::Br(join));
+         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
+         // of a dword first.
+         self.cur = half_block;
+-        let words = self.bvh_node_words(at, None, 16, 12);
+         let f32t = self.s.t.f32;
+         let mut halves = Vec::with_capacity(24);
+         for n in 0..24 {
+-            let mut h = words[n / 2];
++            let mut h = prefix[n / 2];
+             if n % 2 == 1 {
+                 h = self.s.m.bin(half_block, Bin::LShr, h, k16);
+             }

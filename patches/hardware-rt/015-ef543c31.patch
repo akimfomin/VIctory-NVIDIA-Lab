@@ -1,0 +1,179 @@
+From ef543c31779c6b79f5cc08acc63197376c06fded Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 04:48:48 +0300
+Subject: [PATCH] Verify current scene references and count uncertain bindings
+ per instance
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 2a37a93e..8c52690e 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -87,12 +87,30 @@ impl<Resource: Clone> Bindings<Resource> {
+     /// Copy references, sorted for the GPU's lookup. The consumer must
+     /// hold the returned resources through the last traversal that names
+     /// them. A later overwrite of an address does not change this snapshot.
++    #[cfg(test)]
+     pub(super) fn snapshot(&self) -> Vec<(u64, Resource)> {
+         self.entries.iter()
+             .filter_map(|(&guest, entry)| Some((guest, entry.native.get()?.clone())))
+             .collect()
+     }
+ 
++    pub(super) fn snapshot_with_proof(&self) -> Vec<(u64, Resource, bool)> {
++        self.entries.iter()
++            .filter_map(|(&guest, entry)| Some((guest, entry.native.get()?.clone(), entry.exact)))
++            .collect()
++    }
++
++    pub(super) fn still_current(&self, snapshot: &[(u64, Resource, bool)]) -> bool
++    where
++        Resource: PartialEq,
++    {
++        snapshot.iter().all(|(guest, native, exact)| {
++            self.entries.get(guest).is_some_and(|entry| {
++                entry.native.get() == Some(native) && (!exact || entry.exact)
++            })
++        })
++    }
++
+     pub(super) fn len(&self) -> usize {
+         self.entries.len()
+     }
+@@ -172,4 +190,16 @@ mod tests {
+         assert!(!table.copy(address + 0x1000, address, 256));
+         assert!(table.copy(address + 0x1000, address, 512));
+     }
++
++    #[test]
++    fn unrelated_publication_does_not_age_a_snapshot() {
++        let mut table = Bindings::new();
++        let guest = 0x1_0000_0100;
++        assert!(table.reserve(guest, 128).unwrap().publish(2));
++        let snapshot = table.snapshot_with_proof();
++        assert!(table.reserve(guest + 256, 128).unwrap().publish(5));
++        assert!(table.still_current(&snapshot));
++        assert!(table.reserve(guest, 128).unwrap().publish(3));
++        assert!(!table.still_current(&snapshot));
++    }
+ }
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 7bca91eb..89328989 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::core::Interface;
+ 
+ const MAX_BINDINGS: usize = 4096;
+-const MAX_INSTANCES: u32 = 65_536;
++const MAX_INSTANCES: u32 = 65_535;
+ const MAX_CHECKS: u32 = 16;
+ const MIN_MODELS: u32 = 384;
+ const FRAME_SPACING: u64 = 32;
+@@ -206,7 +206,7 @@ pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs)
+     }
+     let (generation, exact_ranges, entries) = {
+         let state = ledger();
+-        let entries = state.bindings.snapshot();
++        let entries = state.bindings.snapshot_with_proof();
+         if entries.is_empty() {
+             return false;
+         }
+@@ -223,7 +223,7 @@ pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs)
+ 
+ fn record_scene(
+     list: &HostList, state: &crate::draw::State, input: Inputs, range: (u64, u64),
+-    generation: u64, exact_ranges: usize, entries: Vec<(u64, ID3D12Resource)>,
++    generation: u64, exact_ranges: usize, entries: Vec<(u64, ID3D12Resource, bool)>,
+ ) -> Option<()> {
+     let heap = view_heap(state)?;
+     let host = host()?;
+@@ -268,8 +268,9 @@ fn record_scene(
+     // The kernel only passes validated resident BLAS addresses or NULL
+     // (inactive instances) to the private build.
+     unsafe {
+-        for (i, (guest, blas)) in entries.iter().enumerate() {
+-            mapped.add(i * 16).cast::<[u64; 2]>().write_unaligned([*guest, blas.GetGPUVirtualAddress()]);
++        for (i, (guest, blas, exact)) in entries.iter().enumerate() {
++            let address = blas.GetGPUVirtualAddress() | u64::from(!exact);
++            mapped.add(i * 16).cast::<[u64; 2]>().write_unaligned([*guest, address]);
+             list.keep(blas);
+         }
+         clear.write_bytes(0, 16);
+@@ -306,20 +307,25 @@ fn record_scene(
+     let mapped_models = entries.len();
+     let submit = issued.clone();
+     list.defer_host(move || {
+-        let current = ledger().generation == generation;
++        let current = {
++            let state = ledger();
++            state.generation == generation || state.bindings.still_current(&entries)
++        };
+         let want = if current { 1 } else { 2 };
+         if submit.compare_exchange(0, want, AcqRel, Acquire).is_err() {
+             submit.store(2, Release);
+         }
+     });
+-    list.defer_bvh_requests(back, request_capacity, move |missing, matched, native_bytes, requests| {
++    list.defer_bvh_requests(back, request_capacity, move |missing, counters, native_bytes, requests| {
+         let stale = issued.swap(2, AcqRel) != 1;
+         let instances = input.count;
+-        let complete = !stale && missing == 0 && matched > 0 && native_bytes != 0 && exact_ranges == mapped_models;
++        let matched = counters & 0xffff;
++        let unverified = counters >> 16;
++        let complete = !stale && missing == 0 && matched > 0 && native_bytes != 0 && unverified == 0;
+         if matched > 0 && !requests.is_empty() {
+             REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember(crate::frame::current(), requests);
+         }
+-        tracing::info!(instances, matched, missing, stale, native_bytes, complete, mapped_models, exact_ranges, "bvh native scene checked");
++        tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges, "bvh native scene checked");
+     });
+     Some(())
+ }
+diff --git a/crates/victory-gpu/src/dxr/rebind_instances.hlsl b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+index 6a86f77b..c5e179e2 100644
+--- a/crates/victory-gpu/src/dxr/rebind_instances.hlsl
++++ b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+@@ -52,9 +52,10 @@ bool less_address(uint2 a, uint2 b)
+     return a.y < b.y || (a.y == b.y && a.x < b.x);
+ }
+ 
+-bool rebind(uint2 guest, out uint2 host)
++bool rebind(uint2 guest, out uint2 host, out bool unverified)
+ {
+     host = uint2(0, 0);
++    unverified = false;
+     if (all(guest == 0))
+         return true;
+     uint first = 0;
+@@ -63,6 +64,10 @@ bool rebind(uint2 guest, out uint2 host)
+         uint row = first + (end - first) / 2;
+         uint4 entry = mapping.Load4(16 * row);
+         if (all(entry.xy == guest)) {
++#if DXR_INSTANCE_PAGED
++            unverified = (entry.z & 1) != 0;
++            entry.z &= ~1u;
++#endif
+             if (all(entry.zw == 0) || (entry.z & 255) != 0)
+                 return false;
+             host = entry.zw;
+@@ -104,7 +109,8 @@ void main(uint3 thread : SV_DispatchThreadID)
+     tail = source_instances.Load4(start + 48);
+ #endif
+     uint2 native_address;
+-    bool matched = rebind(tail.zw, native_address);
++    bool unverified;
++    bool matched = rebind(tail.zw, native_address, unverified);
+     if (!valid) {
+         x = uint4(0x3f800000,0,0,0);
+         y = uint4(0,0x3f800000,0,0);
+@@ -125,7 +131,8 @@ void main(uint3 thread : SV_DispatchThreadID)
+ #if DXR_INSTANCE_PAGED
+     else if (any(native_address != 0)) {
+         uint previous;
+-        status.InterlockedAdd(4, 1, previous);
++        // With at most 65,535 instances the two counters fit without carry.
++        status.InterlockedAdd(4, 1 + (uint(unverified) << 16), previous);
+     }
+ #endif
+     native_instances.Store4(start, x);

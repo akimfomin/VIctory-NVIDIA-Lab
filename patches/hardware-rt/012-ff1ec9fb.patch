@@ -1,0 +1,352 @@
+From ff1ec9fbf0669b132b4d9fbd9b000553fee544f9 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 04:23:17 +0300
+Subject: [PATCH] Diagnose and preserve address matches when geometry extents
+ are absent
+
+
+diff --git a/crates/victory-gpu/src/dxr.rs b/crates/victory-gpu/src/dxr.rs
+index 5229f369..fae6e6f1 100644
+--- a/crates/victory-gpu/src/dxr.rs
++++ b/crates/victory-gpu/src/dxr.rs
+@@ -496,9 +496,8 @@ extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs
+     if result >= 0 && geometry_ready() {
+         if gpu_probe::scene_enabled() {
+             gpu_probe::queue_scene(list.cast(), n, descs as u64, Some(sizes as u64));
+-        } else {
+-            gpu_probe::queue(list.cast(), n, descs as u64);
+         }
++        gpu_probe::queue(list.cast(), n, descs as u64);
+     }
+     result
+ }
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 69966e5a..9a8b6960 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -103,45 +103,59 @@ pub(super) fn scene_enabled() -> bool {
+ }
+ 
+ enum SceneWork {
+-    Bottom(Sample, u64, u64),
++    Bottom(Sample, u64, Option<u64>),
+     Top(Inputs, u64, u64),
+     Forget(u64, u64),
+ }
+ 
+ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, sizes: Option<u64>) {
+     use super::native_scene;
+-    const MAX_RECORDS: u32 = 4096;
+-    static BUILDS: AtomicU32 = AtomicU32::new(0);
+-    let stride = if sizes.is_some() { BUILD_DESC_BYTES } else { ELEMENT_BYTES };
++    static STATIC_BUILDS: AtomicU32 = AtomicU32::new(0);
++    static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
++    let rehydrate = sizes.is_some();
++    let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 3072, &STATIC_BUILDS) }
++        else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
+     let count = count.min(4096) as usize;
+-    let Some(bytes) = title_bytes(descs, count * stride) else { return };
+-    let declared = sizes.and_then(|sizes| title_bytes(sizes, count * 8));
+     let mut work = Vec::new();
+     let mut builds = 0;
+-    for (i, raw) in bytes.chunks_exact(stride).enumerate() {
+-        let Some(desc) = BuildDesc::parse(raw).filter(BuildDesc::plausible) else { continue };
++    let mut parsed = 0;
++    let mut have_extent = 0;
++    let mut tops = 0;
++    for i in 0..count {
++        let Some(raw) = descs.checked_add((i * stride) as u64).and_then(|at| title_bytes(at, stride)) else { continue };
++        let Some(desc) = BuildDesc::parse(&raw) else { continue };
++        if !(1 << 32..1 << 40).contains(&desc.dest) || !desc.dest.is_multiple_of(256) {
++            continue;
++        }
++        parsed += 1;
+         let geometry = geometries(&desc.inputs).unwrap_or_default();
+-        let reported = if let Some(declared) = &declared {
+-            Some(qword(declared, 8 * i))
+-        } else if sizes.is_none() {
+-            TOLD_SIZES.lock().unwrap_or_else(|e| e.into_inner()).sizes.get(&desc.inputs.key(&geometry)).copied()
++        let reported = if let Some(sizes) = sizes {
++            sizes.checked_add((8 * i) as u64).and_then(|at| title_bytes(at, 8)).map(|raw| qword(&raw, 0))
+         } else {
+-            None
++            TOLD_SIZES.lock().unwrap_or_else(|e| e.into_inner()).sizes.get(&desc.inputs.key(&geometry)).copied()
+         };
+         let reported = reported.filter(|&len| len >= 256 && len <= 16 << 20 && desc.dest + len <= 1 << 40);
++        have_extent += usize::from(reported.is_some());
+         let span = reported.unwrap_or(256);
+         if desc.inputs.top {
++            tops += 1;
+             work.push(SceneWork::Top(desc.inputs, desc.dest, span));
+-        } else if builds < 32 && BUILDS.load(Relaxed) < MAX_RECORDS
+-            && let (Some(span), [geom]) = (reported, &geometry[..])
++        } else if builds < 24 && counter.load(Relaxed) < budget
++            && let [geom] = &geometry[..]
+             && let Some(sample) = Sample::new(*geom)
+         {
+-            work.push(SceneWork::Bottom(sample, desc.dest, span));
++            work.push(SceneWork::Bottom(sample, desc.dest, reported));
+             builds += 1;
+         } else {
+             work.push(SceneWork::Forget(desc.dest, span));
+         }
+     }
++    static STATIC_LOG: AtomicU32 = AtomicU32::new(0);
++    static DYNAMIC_LOG: AtomicU32 = AtomicU32::new(0);
++    let log = if rehydrate { &STATIC_LOG } else { &DYNAMIC_LOG };
++    if log.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_ok() {
++        tracing::info!(rehydrate, count, parsed, have_extent, tops, builds, "bvh native scene input batches");
++    }
+     if work.is_empty() {
+         return;
+     }
+@@ -150,13 +164,21 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+         for entry in work {
+             match entry {
+                 SceneWork::Bottom(sample, at, span) => {
+-                    if BUILDS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_RECORDS).then_some(n + 1)).is_ok()
+-                        && record(list, state, sample, Some((at, span))).is_ok()
+-                    {
+-                        changed = true;
+-                    } else {
+-                        native_scene::forget(list, at, span);
++                    if counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).is_ok() {
++                        match record(list, state, sample, Some((at, span))) {
++                            Ok(()) => {
++                                changed = true;
++                                continue;
++                            }
++                            Err(stage) => {
++                                static FAILED: AtomicU32 = AtomicU32::new(0);
++                                if FAILED.fetch_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1)).is_ok() {
++                                    tracing::info!(stage, "bvh native model could not record");
++                                }
++                            }
++                        }
+                     }
++                    native_scene::forget(list, at, span.unwrap_or(256));
+                 }
+                 SceneWork::Top(input, at, span) => {
+                     native_scene::forget(list, at, span);
+@@ -175,9 +197,13 @@ fn compile(host: &Host) -> windows::core::Result<PagedDecoder> {
+     PagedDecoder::new(&host.device, &shader)
+ }
+ 
+-fn record(list: &HostList, state: &crate::draw::State, sample: Sample, origin: Option<(u64, u64)>) -> Result<(), &'static str> {
++fn record(list: &HostList, state: &crate::draw::State, sample: Sample, origin: Option<(u64, Option<u64>)>) -> Result<(), &'static str> {
+     let heap = super::native_scene::view_heap(state).ok_or("heap")?;
+-    let index_bytes = sample.index_bytes();
++    let index_bytes = if origin.is_some() {
++        sample.index_bytes().min((u64::from(sample.indices) * 4 + 65_536) as u32)
++    } else {
++        sample.index_bytes()
++    };
+     let host = host().ok_or("device")?;
+     static DECODER: OnceLock<Option<PagedDecoder>> = OnceLock::new();
+     let decoder = DECODER.get_or_init(|| match compile(host) {
+@@ -275,7 +301,7 @@ fn record(list: &HostList, state: &crate::draw::State, sample: Sample, origin: O
+     if let Some((at, span)) = origin
+         && completion.is_none()
+     {
+-        super::native_scene::forget(list, at, span);
++        super::native_scene::forget(list, at, span.unwrap_or(256));
+     }
+     let (indices, vertices) = (sample.indices, sample.vertices);
+     list.defer_bvh_status(back, move |status, _, native_bytes| {
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index 9382660f..dd4e21e1 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -14,6 +14,7 @@ impl<Resource> Pending<Resource> {
+ 
+ struct Entry<Resource> {
+     end: u64,
++    exact: bool,
+     native: Arc<OnceLock<Resource>>,
+ }
+ 
+@@ -30,6 +31,10 @@ impl<Resource: Clone> Bindings<Resource> {
+     /// that completes late can only fill this specific generation. The
+     /// caller supplies a submission event, not a recording timestamp.
+     pub(super) fn reserve(&mut self, guest: u64, bytes: u64) -> Option<Pending<Resource>> {
++        self.reserve_address(guest, bytes, true)
++    }
++
++    pub(super) fn reserve_address(&mut self, guest: u64, bytes: u64, exact: bool) -> Option<Pending<Resource>> {
+         let end = guest.checked_add(bytes)?;
+         if guest == 0 || bytes == 0 || end > 1 << 40 || !guest.is_multiple_of(256) {
+             return None;
+@@ -37,7 +42,7 @@ impl<Resource: Clone> Bindings<Resource> {
+         self.forget_range(guest, bytes);
+         let native = Arc::new(OnceLock::new());
+         let pending = Pending(Arc::downgrade(&native));
+-        self.entries.insert(guest, Entry { end, native });
++        self.entries.insert(guest, Entry { end, exact, native });
+         Some(pending)
+     }
+ 
+@@ -48,14 +53,14 @@ impl<Resource: Clone> Bindings<Resource> {
+         if destination == source {
+             return self.entries.contains_key(&source);
+         }
+-        let known = self.entries.get(&source).filter(|entry| entry.end - source == bytes)
++        let known = self.entries.get(&source).filter(|entry| entry.exact && entry.end - source == bytes)
+             .map(|entry| Arc::clone(&entry.native));
+         self.forget_range(destination, bytes);
+         if let Some(native) = known
+             && destination != 0 && destination.is_multiple_of(256)
+             && let Some(end) = destination.checked_add(bytes).filter(|&end| end <= 1 << 40)
+         {
+-            self.entries.insert(destination, Entry { end, native });
++            self.entries.insert(destination, Entry { end, exact: true, native });
+             return true;
+         }
+         false
+@@ -91,6 +96,10 @@ impl<Resource: Clone> Bindings<Resource> {
+     pub(super) fn len(&self) -> usize {
+         self.entries.len()
+     }
++
++    pub(super) fn exact_len(&self) -> usize {
++        self.entries.values().filter(|entry| entry.exact && entry.native.get().is_some()).count()
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -133,4 +142,15 @@ mod tests {
+         assert_eq!(original, vec![(alias, Arc::new(4)), (source, Arc::new(4))]);
+         assert_eq!(table.snapshot(), vec![(alias, Arc::new(9)), (source, Arc::new(12))]);
+     }
++
++    #[test]
++    fn an_unknown_extent_can_match_its_address_but_cannot_be_copied() {
++        let mut table = Bindings::new();
++        let address = 0x1_0000_0100;
++        let pending = table.reserve_address(address, 256, false).unwrap();
++        assert!(pending.publish(7));
++        assert!(!table.copy(address + 256, address, 256));
++        assert_eq!(table.exact_len(), 0);
++        assert_eq!(table.snapshot(), vec![(address, 7)]);
++    }
+ }
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index c254a17d..d6fa2dbc 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -66,8 +66,9 @@ enum Flight {
+ /// Each recording owns one proof. If the same recording runs again, a
+ /// readback cannot identify which submission produced the bytes.
+ pub(super) fn prepare_bottom(
+-    list: &HostList, at: u64, bytes: u64, resource: ID3D12Resource,
++    list: &HostList, at: u64, extent: Option<u64>, resource: ID3D12Resource,
+ ) -> impl Fn(u32, u64) + Send + Sync + 'static {
++    let bytes = extent.unwrap_or(256);
+     let flight = Arc::new(Mutex::new(Flight::Unsent));
+     let sent = flight.clone();
+     list.defer_host(move || {
+@@ -77,7 +78,9 @@ pub(super) fn prepare_bottom(
+         state.generation = state.generation.wrapping_add(1);
+         let prior = std::mem::replace(&mut *phase, Flight::Used);
+         if matches!(prior, Flight::Unsent) && state.bindings.len() < MAX_BINDINGS {
+-            *phase = Flight::Sent(state.bindings.reserve(at, bytes));
++            let pending = if extent.is_some() { state.bindings.reserve(at, bytes) }
++                else { state.bindings.reserve_address(at, bytes, false) };
++            *phase = Flight::Sent(pending);
+         }
+     });
+     move |status, native_bytes| {
+@@ -86,6 +89,11 @@ pub(super) fn prepare_bottom(
+             let mut state = ledger();
+             if ticket.publish(resource.clone()) {
+                 state.generation = state.generation.wrapping_add(1);
++                static PUBLISHED: AtomicU32 = AtomicU32::new(0);
++                let published = PUBLISHED.fetch_add(1, Relaxed) + 1;
++                if published == 1 || published.is_multiple_of(64) {
++                    tracing::info!(published, exact_ranges = state.bindings.exact_len(), "bvh native models published");
++                }
+             }
+         }
+     }
+@@ -110,18 +118,18 @@ pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs)
+     if CHECKS.load(Relaxed) >= MAX_CHECKS {
+         return false;
+     }
+-    let (generation, entries) = {
++    let (generation, exact_ranges, entries) = {
+         let state = ledger();
+         let entries = state.bindings.snapshot();
+         if entries.is_empty() {
+             return false;
+         }
+-        (state.generation, entries)
++        (state.generation, state.bindings.exact_len(), entries)
+     };
+     if CHECKS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_CHECKS).then_some(n + 1)).is_err() {
+         return false;
+     }
+-    match record_scene(list, state, input, range, generation, entries) {
++    match record_scene(list, state, input, range, generation, exact_ranges, entries) {
+         Some(()) => true,
+         None => {
+             tracing::info!("bvh native scene could not prepare GPU resources");
+@@ -132,7 +140,7 @@ pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs)
+ 
+ fn record_scene(
+     list: &HostList, state: &crate::draw::State, input: Inputs, range: (u64, u64),
+-    generation: u64, entries: Vec<(u64, ID3D12Resource)>,
++    generation: u64, exact_ranges: usize, entries: Vec<(u64, ID3D12Resource)>,
+ ) -> Option<()> {
+     let heap = view_heap(state)?;
+     let host = host()?;
+@@ -204,6 +212,7 @@ fn record_scene(
+     // A copy or new build may have replaced an address between recording
+     // and submission. The diagnostic build remains private in that case.
+     let issued = Arc::new(AtomicU8::new(0));
++    let mapped_models = entries.len();
+     let submit = issued.clone();
+     list.defer_host(move || {
+         let current = ledger().generation == generation;
+@@ -215,8 +224,8 @@ fn record_scene(
+     list.defer_bvh_status(back, move |missing, matched, native_bytes| {
+         let stale = issued.swap(2, AcqRel) != 1;
+         let instances = input.count;
+-        let complete = !stale && missing == 0 && matched > 0 && native_bytes != 0;
+-        tracing::info!(instances, matched, missing, stale, native_bytes, complete, "bvh native scene checked");
++        let complete = !stale && missing == 0 && matched > 0 && native_bytes != 0 && exact_ranges == mapped_models;
++        tracing::info!(instances, matched, missing, stale, native_bytes, complete, mapped_models, exact_ranges, "bvh native scene checked");
+     });
+     Some(())
+ }
+@@ -233,4 +242,32 @@ mod tests {
+         assert!(instance_range(Inputs { descs: (1 << 40) - 32, ..valid }).is_none());
+         assert!(instance_range(Inputs { count: MAX_INSTANCES + 1, ..valid }).is_none());
+     }
++
++    #[test]
++    fn host_list_publishes_the_native_resource_only_after_readback() {
++        if std::env::var_os("VICTORY_TEST_BVH_DXC").is_none() {
++            return;
++        }
++        let host = host().expect("D3D12");
++        let list = host.new_list().expect("command list");
++        let guest = 0x1_2000_0000;
++        let resource = host.uav_buffer(256).expect("identity of synthetic native buffer");
++        let publish = prepare_bottom(&list, guest, Some(256), resource.clone());
++        let back = crate::texback::take_read_back(host, 16).expect("status readback");
++        let (upload, mapped) = list.upload(host, 16).expect("status upload");
++        // SAFETY: the two resources are both retained by the recorded list.
++        // Sixteen synthetic bytes represent a successful build.
++        unsafe {
++            mapped.cast::<[u64; 2]>().write_unaligned([0, 256]);
++            list.list.CopyBufferRegion(back.resource(), 0, &upload, 0, 16);
++        }
++        list.defer_bvh_status(back, move |status, _, bytes| publish(status, bytes));
++        assert!(ledger().bindings.snapshot().iter().all(|(address, _)| *address != guest));
++        list.close();
++        host.execute_sync_internal(&list);
++        let mut state = ledger();
++        let found = state.bindings.snapshot();
++        assert!(found.iter().any(|(address, native)| *address == guest && *native == resource));
++        state.bindings.forget_range(guest, 256);
++    }
+ }

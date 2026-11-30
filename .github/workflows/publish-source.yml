@@ -1,0 +1,71 @@
+name: Publish reviewed source branches
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: reviewed-source-branches
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'akimfomin/VIctory-NVIDIA-Lab' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify patch stacks and prepare source commits
+        shell: bash
+        env:
+          REVIEWED_MAIN: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init review
+          git -C review fetch --depth=1 https://github.com/akimfomin/VIctory-NVIDIA-Lab.git "$REVIEWED_MAIN"
+          git -C review checkout --detach FETCH_HEAD
+          review="$PWD/review"
+          git init source
+          cd source
+          git config core.hooksPath /dev/null
+          git config user.name PortBridge
+          git config user.email 201861029+akimfomin@users.noreply.github.com
+          git fetch --depth=1 https://github.com/trustno1-coder/VIctory-NVIDIA.git 829188e969ffd2907e5867c5d9aca29bd91cb1b6
+          git checkout --detach FETCH_HEAD
+
+          public_tree() {
+            expected="$1"
+            test "$(git rev-parse 'HEAD^{tree}')" = "$expected"
+            git rm --cached -r --ignore-unmatch -- .github/workflows crates/victory-formats/src/bcpack-tables.bin >&2
+            notice="$(git hash-object -w "$review/docs/SOURCE.md")"
+            authors="$(git hash-object -w "$review/AUTHORS.json")"
+            git update-index --add --cacheinfo "100644,$notice,PORTBRIDGE-SOURCE.md"
+            git update-index --add --cacheinfo "100644,$authors,PORTBRIDGE-AUTHORS.json"
+            if git ls-files | grep -Ei '\.(bin|dll|exe|xvc|zip|7z|rpf|pdb|dat|pfx|pem|mp4|png|jpe?g)$'; then
+              echo "Unexpected binary or media in public tree" >&2
+              return 1
+            fi
+            git write-tree
+          }
+
+          git am "$review"/patches/control/*.patch
+          control_tree="$(public_tree 346a19be8dee5aa4d180e4501175938550fd2341)"
+          control="$(git commit-tree "$control_tree" -m 'Import reviewed control source at e660311e')"
+          git reset --hard HEAD
+
+          git am "$review"/patches/hardware-rt/*.patch
+          rt_tree="$(public_tree 16ccf0765bf82e3a51d8e9a3e3bbe6401bf4fccb)"
+          experiment="$(git commit-tree "$rt_tree" -p "$control" -m 'Import experimental hardware RT source at 98b744ef')"
+          git update-ref refs/heads/stable/control "$control"
+          git update-ref refs/heads/experiment/hardware-rt "$experiment"
+      - name: Publish both source branches atomically
+        working-directory: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          authorization="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$authorization"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $authorization" push --atomic +            https://github.com/akimfomin/VIctory-NVIDIA-Lab.git +            refs/heads/stable/control refs/heads/experiment/hardware-rt

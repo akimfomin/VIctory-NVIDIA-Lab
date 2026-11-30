@@ -1,0 +1,134 @@
+From d7ffe3c15fb994d36fcea19d490fbb57a760ef42 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sun, 29 Nov 2026 15:48:50 +0300
+Subject: [PATCH] Skip BVH reads when a node cannot use its payload
+
+
+diff --git a/crates/victory-shader/src/emit/intersect.rs b/crates/victory-shader/src/emit/intersect.rs
+index 89889628..88e1b881 100644
+--- a/crates/victory-shader/src/emit/intersect.rs
++++ b/crates/victory-shader/src/emit/intersect.rs
+@@ -208,7 +208,18 @@ impl<'a> Lower<'a> {
+         }
+         let k7 = self.s.m.i32(7);
+         let kind = self.s.m.bin(c, Bin::And, pointer, k7);
++        let zero = self.s.m.i32(0);
++        let gate = self.begin_guarded(guard);
++        let head = self.cur;
++        let k4 = self.s.m.i32(4);
++        let k5 = self.s.m.i32(5);
+         let k6 = self.s.m.i32(6);
++        let reads_node = self.s.m.cmp(head, pred::IULT, kind, k6);
++        let is_box = self.s.m.cmp(head, pred::IUGE, kind, k4);
++        let (read, join) = (self.s.m.new_block(), self.s.m.new_block());
++        self.s.m.terminate(head, Term::CondBr(reads_node, read, join));
++        self.cur = read;
++        let saved_looks = self.looks.len();
+         let at = match nodes {
+             BvhNodes::Resource => {
+                 let src = self
+@@ -219,8 +230,8 @@ impl<'a> Lower<'a> {
+                 let handle = self.handle(site, src, false, (11, 0))?;
+                 // (pointer >> 3) << 6 from the buffer's start.
+                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
+-                let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
+-                let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
++                let byte = self.s.m.bin(self.cur, Bin::And, pointer, kind_bits);
++                let byte = self.s.m.bin(self.cur, Bin::Shl, byte, k3);
+                 NodeAt::Buffer { handle, byte }
+             }
+             BvhNodes::Memory { .. } => {
+@@ -235,15 +246,10 @@ impl<'a> Lower<'a> {
+                     *w = self.i32_of(v)?;
+                 }
+                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
+-                // One look for the node's copy, before the branches: a
+-                // node is 64 bytes on 64, so its first half lies in one
+-                // 64 KiB page whatever its kind. Only triangles and boxes
+-                // read the page, so only they can ask the host to fetch it.
+-                let reads_node = self.s.m.cmp(c, pred::IULT, kind, k6);
+-                let fault_guard = guard.map_or(reads_node, |active| {
+-                    self.s.m.bin(c, Bin::And, active, reads_node)
+-                });
+-                let (handle, byte, mapped) = self.bvh_memory(low, high, Some(fault_guard), true);
++                // At this point the instruction is active and its node
++                // actually reads memory. Inactive lanes and kinds 6–7 do
++                // not look up a view or request a missing page.
++                let (handle, byte, mapped) = self.bvh_memory(low, high, None, true);
+                 NodeAt::Memory {
+                     handle,
+                     byte,
+@@ -253,21 +259,28 @@ impl<'a> Lower<'a> {
+                 }
+             }
+         };
+-        let zero = self.s.m.i32(0);
+-        let gate = self.begin_guarded(guard);
+-        let head = self.cur;
+-        let k4 = self.s.m.i32(4);
+-        let pair = self.s.m.bin(head, Bin::And, pointer, k6);
+-        let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
+-        let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
+-        let (box_block, leaf_block) = (self.s.m.new_block(), self.s.m.new_block());
+-        let (triangle_block, join) = (self.s.m.new_block(), self.s.m.new_block());
+-        self.s
+-            .m
+-            .terminate(head, Term::CondBr(is_box, box_block, leaf_block));
+-        self.s
+-            .m
+-            .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
++        let missing = if let NodeAt::Memory { mapped, .. } = at {
++            // A missing first page makes every small box child invalid and
++            // gives a triangle three identical zero vertices. Wide boxes
++            // still check their second page so its fault is reported.
++            let lookup = self.cur;
++            let wide_box = self.s.m.cmp(lookup, pred::EQ, kind, k5);
++            let visit = self.s.m.bin(lookup, Bin::Or, mapped, wide_box);
++            let (ready, absent) = (self.s.m.new_block(), self.s.m.new_block());
++            self.s.m.terminate(lookup, Term::CondBr(visit, ready, absent));
++            let none = self.s.m.i32(bvh::NONE);
++            let output = bvh::MISS.map(|miss| {
++                let miss = self.s.m.i32(miss.to_bits());
++                self.s.m.select(absent, is_box, none, miss)
++            });
++            self.s.m.terminate(absent, Term::Br(join));
++            self.cur = ready;
++            Some((output, absent))
++        } else {
++            None
++        };
++        let (box_block, triangle_block) = (self.s.m.new_block(), self.s.m.new_block());
++        self.s.m.terminate(self.cur, Term::CondBr(is_box, box_block, triangle_block));
+         self.cur = box_block;
+         let boxes = self.bvh_boxes(at, kind, &ray, sort);
+         let box_end = self.cur;
+@@ -277,6 +290,9 @@ impl<'a> Lower<'a> {
+         let triangle_end = self.cur;
+         self.s.m.terminate(triangle_end, Term::Br(join));
+         self.cur = join;
++        // Views discovered inside the node-read branch do not dominate
++        // later instructions, even when their guest block is the same.
++        self.looks.truncate(saved_looks);
+         // Kinds 6 and 7 (an instance, a procedural primitive): the hardware
+         // returns 0xFFFFFFFF in all four dwords (AMD GPURT
+         // IntersectCommon.hlsl: "User defined node. HW returns -1"); a
+@@ -287,14 +303,11 @@ impl<'a> Lower<'a> {
+         let mut results = Vec::with_capacity(4);
+         for k in 0..4 {
+             let phi = self.s.m.phi(join, i32t);
+-            self.s.m.set_phi(
+-                phi,
+-                vec![
+-                    (boxes[k], box_end),
+-                    (triangle[k], triangle_end),
+-                    (other[k], leaf_block),
+-                ],
+-            );
++            let mut inputs = vec![(boxes[k], box_end), (triangle[k], triangle_end), (other[k], head)];
++            if let Some((output, absent)) = missing {
++                inputs.push((output[k], absent));
++            }
++            self.s.m.set_phi(phi, inputs);
+             results.push((phi, zero));
+         }
+         let results = self.end_guarded(gate, &results);

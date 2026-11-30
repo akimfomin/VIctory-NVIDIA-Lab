@@ -1,0 +1,359 @@
+From 7ec5aa5c9f71ead7133ec6c4dcc443533c00a2bd Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 04:05:07 +0300
+Subject: [PATCH] Build transformed console geometry and validate native scene
+ updates
+
+
+diff --git a/crates/victory-gpu/src/dxr/decode_meshlet.hlsl b/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
+index 13fdd351..02dc9c30 100644
+--- a/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
++++ b/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
+@@ -14,6 +14,8 @@ cbuffer Layout : register(b0) {
+     uint copy_base;
+     uint copy_count;
+     uint directory_pages;
++    uint2 transform_address;
++    uint transform_offset;
+ #endif
+ };
+ #if DXR_PAGED_SOURCE
+@@ -33,17 +35,17 @@ static const uint MeshletRecord = 16;
+ static const uint PositionHeader = 32;
+ static const uint InvalidIndex = 1;
+ static const uint InvalidPosition = 2;
++static const uint InvalidTransform = 4;
+ 
+ bool fits(uint offset, uint length, uint capacity)
+ {
+     return offset <= capacity && length <= capacity - offset;
+ }
+ 
+-bool source_word(bool position, uint offset, out uint word)
++#if DXR_PAGED_SOURCE
++bool guest_word(uint2 base, uint offset, out uint word)
+ {
+     word = 0;
+-#if DXR_PAGED_SOURCE
+-    uint2 base = position ? position_address : index_address;
+     uint low = base.x + offset;
+     uint high = base.y + uint(low < base.x);
+     if (base.y > 255 || high > 255 || (low & 3) != 0)
+@@ -60,10 +62,18 @@ bool source_word(bool position, uint offset, out uint word)
+         return false;
+     RWByteAddressBuffer bytes = ResourceDescriptorHeap[NonUniformResourceIndex(copy_base + copy)];
+     word = bytes.Load(entry.y + in_page);
++    return true;
++}
++#endif
++
++bool source_word(bool position, uint offset, out uint word)
++{
++#if DXR_PAGED_SOURCE
++    return guest_word(position ? position_address : index_address, offset, word);
+ #else
+     word = position ? source_positions.Load(offset) : source_indices.Load(offset);
+-#endif
+     return true;
++#endif
+ }
+ 
+ bool source_xyz(uint offset, out float3 xyz)
+@@ -154,7 +164,7 @@ uint decode_position(uint vertex)
+ }
+ 
+ #if DXR_PAGED_SOURCE
+-[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=13,b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)")]
++[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=16,b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)")]
+ #else
+ [RootSignature("RootConstants(num32BitConstants=6,b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)")]
+ #endif
+@@ -170,6 +180,17 @@ void main(uint3 thread : SV_DispatchThreadID)
+         positions.Store3(thread.x * 12, uint3(0,0,0));
+         errors |= decode_position(thread.x);
+     }
++#if DXR_PAGED_SOURCE
++    if (thread.x < 12 && any(transform_address != 0)) {
++        uint word;
++        uint offset = thread.x * 4;
++        if (!guest_word(transform_address, offset, word) || !isfinite(asfloat(word))) {
++            word = asuint(thread.x % 5 == 0 ? 1.0 : 0.0);
++            errors |= InvalidTransform;
++        }
++        positions.Store(transform_offset + offset, word);
++    }
++#endif
+     if (errors != 0) {
+         uint previous;
+         status.InterlockedOr(0, errors, previous);
+diff --git a/crates/victory-gpu/src/dxr/gpu_commands.rs b/crates/victory-gpu/src/dxr/gpu_commands.rs
+index ea5e5cd8..dea2aa0f 100644
+--- a/crates/victory-gpu/src/dxr/gpu_commands.rs
++++ b/crates/victory-gpu/src/dxr/gpu_commands.rs
+@@ -34,7 +34,7 @@ impl PagedDecoder {
+         &self,
+         list: &ID3D12GraphicsCommandList,
+         heap: &ID3D12DescriptorHeap,
+-        layout: &[u32; 13],
++        layout: &[u32; 16],
+         directory: u64,
+         [indices, positions, status]: [u64; 3],
+     ) {
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index d7b84776..40e0a27e 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -26,7 +26,7 @@ struct Sample {
+     stride: u32,
+     format: u32,
+     flags: u32,
+-    transform: bool,
++    transform: u64,
+ }
+ 
+ impl Sample {
+@@ -46,6 +46,7 @@ impl Sample {
+             || vertices == 0 || vertices > MAX_ELEMENTS || step < width || step > 0x3fff || !step.is_multiple_of(4)
+             || !(1 << 32..1 << 40).contains(&index) || !(1 << 32..1 << 40).contains(&position)
+             || (index | position) & 3 != 0 || flags & !3 != 0
++            || (transform != 0 && (!(1 << 32..=(1 << 40) - 48).contains(&transform) || !transform.is_multiple_of(16)))
+         {
+             return None;
+         }
+@@ -53,7 +54,7 @@ impl Sample {
+         if position_bytes > MAX_BYTES || position + position_bytes > 1 << 40 {
+             return None;
+         }
+-        Some(Self { indices, vertices, index, position, position_bytes: position_bytes as u32, stride, format, flags, transform: transform != 0 })
++        Some(Self { indices, vertices, index, position, position_bytes: position_bytes as u32, stride, format, flags, transform })
+     }
+ 
+     fn index_bytes(self) -> u32 {
+@@ -118,19 +119,24 @@ fn record(list: &HostList, state: &crate::draw::State, sample: Sample) -> Result
+         }
+     }).as_ref().ok_or("pipeline")?;
+     let index = host.uav_buffer(u64::from(sample.indices) * 4).ok_or("index-output")?;
+-    let position = host.uav_buffer(u64::from(sample.vertices) * 12).ok_or("position-output")?;
++    let position_bytes = u64::from(sample.vertices) * 12;
++    let transform_offset = position_bytes.next_multiple_of(16);
++    let output_bytes = if sample.transform == 0 { position_bytes } else { transform_offset + 48 };
++    let position = host.uav_buffer(output_bytes).ok_or("position-output")?;
+     let status = host.uav_buffer(16).ok_or("status-output")?;
+     let back = crate::texback::take_read_back(host, 16).ok_or("readback")?;
+     let (zero, mapped) = list.upload(host, 16).ok_or("status-upload")?;
+-    let ranges = [(sample.index, u64::from(index_bytes)), (sample.position, u64::from(sample.position_bytes))];
++    let ranges = [(sample.index, u64::from(index_bytes)), (sample.position, u64::from(sample.position_bytes)), (sample.transform, 48)];
++    let ranges = &ranges[..if sample.transform == 0 { 2 } else { 3 }];
+     let ready = crate::memory::ready(
+-        list, heap, crate::memory::Sources::Ranges(&ranges), &[], &[], crate::memory::Use::Reads, None,
++        list, heap, crate::memory::Sources::Ranges(ranges), &[], &[], crate::memory::Use::Reads, None,
+     ).ok_or("pages")?;
+     let words = [
+         index_bytes, sample.position_bytes, sample.indices, sample.vertices, sample.stride, sample.format,
+         sample.index as u32, (sample.index >> 32) as u32,
+         sample.position as u32, (sample.position >> 32) as u32,
+         ready.base, ready.copy_count, victory_shader::emit::MEMORY_PAGES,
++        sample.transform as u32, (sample.transform >> 32) as u32, transform_offset as u32,
+     ];
+     let l = &list.list;
+     let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+@@ -158,30 +164,30 @@ fn record(list: &HostList, state: &crate::draw::State, sample: Sample) -> Result
+             transition(&index, uav, shader),
+             transition(&position, uav, shader),
+         ]);
+-        // The decoder always writes finite positions and in-range indices.
++        // The decoder writes finite positions and matrices, and in-range indices.
+         // If any input was invalid the private build remains unused, and
+         // the result will report the decoder error rather than a proof.
+-        if !sample.transform {
+-            match (
+-                host.device.cast::<ID3D12Device5>(),
+-                l.cast::<ID3D12GraphicsCommandList4>(),
+-                triangles(
+-                    position.GetGPUVirtualAddress(), sample.vertices,
+-                    Some((index.GetGPUVirtualAddress(), sample.indices)),
+-                    D3D12_RAYTRACING_GEOMETRY_FLAGS(sample.flags as i32),
+-                ),
+-            ) {
+-                (Ok(device), Ok(native), Some(geometry)) => {
+-                    match BottomLevel::record(&device, &native, &[geometry], Some(status.GetGPUVirtualAddress() + 8)) {
+-                        Ok(bottom) => {
+-                            list.keep(&bottom.structure);
+-                            list.keep(&bottom.scratch);
+-                        }
+-                        Err(error) => tracing::info!(%error, "bvh private native build unavailable"),
++        let transform = if sample.transform == 0 { 0 } else { position.GetGPUVirtualAddress() + transform_offset };
++        match (
++            host.device.cast::<ID3D12Device5>(),
++            l.cast::<ID3D12GraphicsCommandList4>(),
++            triangles(
++                position.GetGPUVirtualAddress(), sample.vertices,
++                Some((index.GetGPUVirtualAddress(), sample.indices)),
++                transform,
++                D3D12_RAYTRACING_GEOMETRY_FLAGS(sample.flags as i32),
++            ),
++        ) {
++            (Ok(device), Ok(native), Some(geometry)) => {
++                match BottomLevel::record(&device, &native, &[geometry], Some(status.GetGPUVirtualAddress() + 8)) {
++                    Ok(bottom) => {
++                        list.keep(&bottom.structure);
++                        list.keep(&bottom.scratch);
+                     }
++                    Err(error) => tracing::info!(%error, "bvh private native build unavailable"),
+                 }
+-                _ => tracing::info!("bvh private native build requirements unavailable"),
+             }
++            _ => tracing::info!("bvh private native build requirements unavailable"),
+         }
+         l.ResourceBarrier(&[transition(&status, uav, copy_from)]);
+         l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
+@@ -228,4 +234,16 @@ mod tests {
+         assert!(Sample::new(make(MAX_ELEMENTS, 0x83fc)).is_none());
+         assert!(Sample::new(make(MAX_ELEMENTS + 1, 0x8008)).is_none());
+     }
++
++    #[test]
++    fn requires_a_complete_aligned_transform_range() {
++        let make = |transform| Geometry::Triangles {
++            flags: 0, transform, index_format: MESHLET_INDEX_FORMAT, vertex_format: PACKED_POSITION_FORMAT,
++            indices: 6, vertices: 4, index_buffer: 0x2_0000_0000, vertex_buffer: 0x2_0001_0000, vertex_stride: 0x8008,
++        };
++        let last = (1 << 40) - 48;
++        assert_eq!(Sample::new(make(last)).unwrap().transform, last);
++        assert!(Sample::new(make(last + 4)).is_none());
++        assert!(Sample::new(make(last + 16)).is_none());
++    }
+ }
+diff --git a/crates/victory-gpu/src/dxr/native_blas.rs b/crates/victory-gpu/src/dxr/native_blas.rs
+index 8d429403..a96f40ec 100644
+--- a/crates/victory-gpu/src/dxr/native_blas.rs
++++ b/crates/victory-gpu/src/dxr/native_blas.rs
+@@ -12,10 +12,11 @@ pub(super) fn triangles(
+     position: u64,
+     vertex_count: u32,
+     indices: Option<(u64, u32)>,
++    transform: u64,
+     flags: D3D12_RAYTRACING_GEOMETRY_FLAGS,
+ ) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
+     let (index, index_count) = indices.unwrap_or((0, 0));
+-    if position == 0 || !position.is_multiple_of(4) || vertex_count == 0
++    if position == 0 || !position.is_multiple_of(4) || vertex_count == 0 || !transform.is_multiple_of(16)
+         || (flags.0 & !3) != 0
+         || match indices {
+             Some(_) => index == 0 || !index.is_multiple_of(4) || index_count == 0 || !index_count.is_multiple_of(3),
+@@ -29,6 +30,7 @@ pub(super) fn triangles(
+         Flags: flags,
+         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+             Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
++                Transform3x4: transform,
+                 IndexFormat: if indices.is_some() { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_UNKNOWN },
+                 IndexCount: index_count,
+                 IndexBuffer: index,
+@@ -90,7 +92,7 @@ impl BottomLevel {
+     }
+ }
+ 
+-fn buffer(device: &ID3D12Device, bytes: u64, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
++pub(super) fn buffer(device: &ID3D12Device, bytes: u64, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
+     let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+     let desc = D3D12_RESOURCE_DESC {
+         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+diff --git a/crates/victory-gpu/src/dxr/native_tlas.rs b/crates/victory-gpu/src/dxr/native_tlas.rs
+new file mode 100644
+index 00000000..d73d3849
+--- /dev/null
++++ b/crates/victory-gpu/src/dxr/native_tlas.rs
+@@ -0,0 +1,93 @@
++//! Native top-level build and in-place update of an already-validated
++//! instance array. The caller verifies its bindings before using the scene.
++
++use super::native_blas::buffer;
++use windows::Win32::Foundation::E_INVALIDARG;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::Result;
++
++pub(super) struct TopLevel {
++    pub(super) structure: ID3D12Resource,
++    scratch: ID3D12Resource,
++    count: u32,
++}
++
++impl TopLevel {
++    /// The caller provides a complete instance array of `count` entries
++    /// and keeps every BLAS it references alive through traversal.
++    pub(super) unsafe fn record(
++        device: &ID3D12Device5,
++        list: &ID3D12GraphicsCommandList4,
++        instances: u64,
++        count: u32,
++    ) -> Result<Self> {
++        check(instances, count)?;
++        let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
++        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs(instances, count), &mut sizes) };
++        if sizes.ResultDataMaxSizeInBytes == 0 || sizes.ScratchDataSizeInBytes == 0
++            || sizes.UpdateScratchDataSizeInBytes == 0
++        {
++            return Err(E_INVALIDARG.into());
++        }
++        let structure = buffer(device, sizes.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
++        let scratch = buffer(device, sizes.ScratchDataSizeInBytes.max(sizes.UpdateScratchDataSizeInBytes),
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
++        let scene = Self { structure, scratch, count };
++        unsafe { scene.write(list, instances, false) };
++        Ok(scene)
++    }
++
++    /// The instance count and active/inactive positions remain fixed.
++    /// Order the earlier build and readers before recording this update.
++    pub(super) unsafe fn update(
++        &self,
++        list: &ID3D12GraphicsCommandList4,
++        instances: u64,
++        count: u32,
++    ) -> Result<()> {
++        check(instances, count)?;
++        if count != self.count {
++            return Err(E_INVALIDARG.into());
++        }
++        unsafe { self.write(list, instances, true) };
++        Ok(())
++    }
++
++    unsafe fn write(&self, list: &ID3D12GraphicsCommandList4, instances: u64, update: bool) {
++        let mut layout = inputs(instances, self.count);
++        let dest = unsafe { self.structure.GetGPUVirtualAddress() };
++        let source = if update {
++            layout.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
++            dest
++        } else {
++            0
++        };
++        unsafe {
++            list.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
++                DestAccelerationStructureData: dest,
++                SourceAccelerationStructureData: source,
++                ScratchAccelerationStructureData: self.scratch.GetGPUVirtualAddress(),
++                Inputs: layout,
++            }, None);
++        }
++    }
++}
++
++fn check(instances: u64, count: u32) -> Result<()> {
++    if instances == 0 || !instances.is_multiple_of(u64::from(D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT))
++        || count == 0 || count > D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE
++    {
++        return Err(E_INVALIDARG.into());
++    }
++    Ok(())
++}
++
++fn inputs(instances: u64, count: u32) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
++    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
++        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
++        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE,
++        NumDescs: count,
++        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
++        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: instances },
++    }
++}

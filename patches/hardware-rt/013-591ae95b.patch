@@ -1,0 +1,633 @@
+From 591ae95bae8bb749cd3286a5dca2511c851c0e61 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 04:34:53 +0300
+Subject: [PATCH] Cover mixed geometry and sample native scenes after loading
+
+
+diff --git a/crates/victory-gpu/src/dxr/decode_meshlet.hlsl b/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
+index 02dc9c30..93dba937 100644
+--- a/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
++++ b/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
+@@ -16,6 +16,8 @@ cbuffer Layout : register(b0) {
+     uint directory_pages;
+     uint2 transform_address;
+     uint transform_offset;
++    uint index_format;
++    uint2 original_blas;
+ #endif
+ };
+ #if DXR_PAGED_SOURCE
+@@ -88,6 +90,29 @@ bool source_xyz(uint offset, out float3 xyz)
+ 
+ uint decode_index(uint index)
+ {
++#if DXR_PAGED_SOURCE
++    if (index_format != 53) {
++        uint vertex = index;
++        if (index_format != 0) {
++            uint width = index_format == 57 ? 2 : 4;
++            if (index_format != 57 && index_format != 42)
++                return InvalidIndex;
++            uint prefix = index_address.x & 3u;
++            uint offset = prefix + index * width;
++            if ((prefix & (width - 1)) != 0 || !fits(offset, width, index_bytes))
++                return InvalidIndex;
++            uint raw;
++            uint2 first = uint2(index_address.x & ~3u, index_address.y);
++            if (!guest_word(first, offset & ~3u, raw))
++                return InvalidIndex;
++            vertex = width == 2 ? ((raw >> (8 * (offset & 3))) & 65535u) : raw;
++        }
++        if (vertex >= vertex_count)
++            return InvalidIndex;
++        indices.Store(index * 4, vertex);
++        return 0;
++    }
++#endif
+     if (index_bytes < IndexHeader || index_count == 0 || index_count > (64u << 18)
+             || index_count % 3 != 0 || vertex_count == 0 || vertex_count > 65536)
+         return InvalidIndex;
+@@ -164,7 +189,7 @@ uint decode_position(uint vertex)
+ }
+ 
+ #if DXR_PAGED_SOURCE
+-[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=16,b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)")]
++[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=19,b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)")]
+ #else
+ [RootSignature("RootConstants(num32BitConstants=6,b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)")]
+ #endif
+@@ -181,6 +206,15 @@ void main(uint3 thread : SV_DispatchThreadID)
+         errors |= decode_position(thread.x);
+     }
+ #if DXR_PAGED_SOURCE
++    if (thread.x == 0 && any(original_blas != 0)) {
++        // The original builder's packed header uses 64-byte nodes. Its
++        // count omits the terminal node (memory::packed_len in the layer).
++        uint header, nodes;
++        if (guest_word(original_blas, 0, header) && guest_word(original_blas, 4, nodes)
++                && (header & 0xffffu) == 6 && (header & 0x81000000u) == 0x81000000u
++                && nodes > 0 && nodes < (1u << 20))
++            status.Store(4, (nodes + 1) * 64);
++    }
+     if (thread.x < 12 && any(transform_address != 0)) {
+         uint word;
+         uint offset = thread.x * 4;
+diff --git a/crates/victory-gpu/src/dxr/gpu_commands.rs b/crates/victory-gpu/src/dxr/gpu_commands.rs
+index dea2aa0f..b459b738 100644
+--- a/crates/victory-gpu/src/dxr/gpu_commands.rs
++++ b/crates/victory-gpu/src/dxr/gpu_commands.rs
+@@ -34,7 +34,7 @@ impl PagedDecoder {
+         &self,
+         list: &ID3D12GraphicsCommandList,
+         heap: &ID3D12DescriptorHeap,
+-        layout: &[u32; 16],
++        layout: &[u32; 19],
+         directory: u64,
+         [indices, positions, status]: [u64; 3],
+     ) {
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 9a8b6960..f16493f8 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -27,14 +27,22 @@ struct Sample {
+     format: u32,
+     flags: u32,
+     transform: u64,
++    index_format: u32,
+ }
+ 
+ impl Sample {
+     fn new(geom: Geometry) -> Option<Self> {
+         let Geometry::Triangles {
+-            index_format: MESHLET_INDEX_FORMAT, vertex_format: format, indices, vertices,
++            index_format, vertex_format: format, indices, vertices,
+             index_buffer: index, vertex_buffer, vertex_stride, flags, transform,
+         } = geom else { return None };
++        let align = match index_format {
++            0 if indices == 0 && index == 0 => 1,
++            57 => 2,
++            MESHLET_INDEX_FORMAT | 42 => 4,
++            _ => return None,
++        };
++        let indices = if index_format == 0 { vertices } else { indices };
+         let (width, header, stride) = match format {
+             6 => (12, 0, u32::try_from(vertex_stride).ok()?),
+             PACKED_POSITION_FORMAT => (8, 32, u32::try_from(vertex_stride).ok()?),
+@@ -44,8 +52,9 @@ impl Sample {
+         let position = vertex_buffer.checked_sub(header)?;
+         if indices == 0 || !indices.is_multiple_of(3) || indices > MAX_ELEMENTS
+             || vertices == 0 || vertices > MAX_ELEMENTS || step < width || step > 0x3fff || !step.is_multiple_of(4)
+-            || !(1 << 32..1 << 40).contains(&index) || !(1 << 32..1 << 40).contains(&position)
+-            || (index | position) & 3 != 0 || flags & !3 != 0
++            || (index_format != 0 && (!(1 << 32..1 << 40).contains(&index) || !index.is_multiple_of(align)))
++            || !(1 << 32..1 << 40).contains(&position)
++            || position & 3 != 0 || flags & !3 != 0
+             || (transform != 0 && (!(1 << 32..=(1 << 40) - 48).contains(&transform) || !transform.is_multiple_of(16)))
+         {
+             return None;
+@@ -54,10 +63,19 @@ impl Sample {
+         if position_bytes > MAX_BYTES || position + position_bytes > 1 << 40 {
+             return None;
+         }
+-        Some(Self { indices, vertices, index, position, position_bytes: position_bytes as u32, stride, format, flags, transform })
++        if matches!(index_format, 42 | 57) && index + u64::from(indices) * align > 1 << 40 {
++            return None;
++        }
++        Some(Self { indices, vertices, index, position, position_bytes: position_bytes as u32, stride, format, flags, transform, index_format })
+     }
+ 
+     fn index_bytes(self) -> u32 {
++        match self.index_format {
++            0 => return 0,
++            42 => return self.indices * 4,
++            57 => return (self.index as u32 & 3) + self.indices * 2,
++            _ => {}
++        }
+         // Header, largest meshlet-record table, triangle codes, and the
+         // farthest legal lookup in the 16-bit index lists. The GPU checks
+         // each page it actually reads, including GPU-written sources.
+@@ -88,7 +106,7 @@ pub(super) fn queue(list: crate::object::This, count: u32, descs: u64) {
+         if ATTEMPTS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_ATTEMPTS).then_some(n + 1)).is_err() {
+             return false;
+         }
+-        match record(list, state, sample, None) {
++        match record(list, state, &[sample], None) {
+             Ok(()) => true,
+             Err(stage) => {
+                 tracing::info!(stage, "bvh GPU decoder probe skipped");
+@@ -103,7 +121,7 @@ pub(super) fn scene_enabled() -> bool {
+ }
+ 
+ enum SceneWork {
+-    Bottom(Sample, u64, Option<u64>),
++    Bottom(Vec<Sample>, u64, Option<u64>),
+     Top(Inputs, u64, u64),
+     Forget(u64, u64),
+ }
+@@ -140,14 +158,14 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+         if desc.inputs.top {
+             tops += 1;
+             work.push(SceneWork::Top(desc.inputs, desc.dest, span));
+-        } else if builds < 24 && counter.load(Relaxed) < budget
+-            && let [geom] = &geometry[..]
+-            && let Some(sample) = Sample::new(*geom)
+-        {
+-            work.push(SceneWork::Bottom(sample, desc.dest, reported));
+-            builds += 1;
+         } else {
+-            work.push(SceneWork::Forget(desc.dest, span));
++            let samples = (builds < 24 && counter.load(Relaxed) < budget).then(|| samples(&geometry)).flatten();
++            if let Some(samples) = samples {
++                work.push(SceneWork::Bottom(samples, desc.dest, reported));
++                builds += 1;
++            } else {
++                work.push(SceneWork::Forget(desc.dest, span));
++            }
+         }
+     }
+     static STATIC_LOG: AtomicU32 = AtomicU32::new(0);
+@@ -163,9 +181,9 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+         let mut changed = false;
+         for entry in work {
+             match entry {
+-                SceneWork::Bottom(sample, at, span) => {
++                SceneWork::Bottom(samples, at, span) => {
+                     if counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).is_ok() {
+-                        match record(list, state, sample, Some((at, span))) {
++                        match record(list, state, &samples, Some((at, span))) {
+                             Ok(()) => {
+                                 changed = true;
+                                 continue;
+@@ -191,20 +209,88 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, siz
+     }));
+ }
+ 
++fn samples(geometries: &[Geometry]) -> Option<Vec<Sample>> {
++    if !(1..=16).contains(&geometries.len()) {
++        return None;
++    }
++    let samples: Vec<_> = geometries.iter().copied().map(Sample::new).collect::<Option<_>>()?;
++    let bytes: u64 = samples.iter().map(|sample| {
++        4 * u64::from(sample.indices) + 12 * u64::from(sample.vertices) + 64
++    }).sum();
++    (bytes <= 8 << 20).then_some(samples)
++}
++
+ fn compile(host: &Host) -> windows::core::Result<PagedDecoder> {
+     let source = concat!("#define DXR_PAGED_SOURCE 1\n", include_str!("decode_meshlet.hlsl"));
+     let shader = crate::hlsl::dxc_compile_for("bvh paged meshlet decoder", source, "main", "cs_6_6")?;
+     PagedDecoder::new(&host.device, &shader)
+ }
+ 
+-fn record(list: &HostList, state: &crate::draw::State, sample: Sample, origin: Option<(u64, Option<u64>)>) -> Result<(), &'static str> {
++struct PreparedGeometry {
++    source: Sample,
++    index: ID3D12Resource,
++    position: ID3D12Resource,
++    index_bytes: u32,
++    transform_offset: u64,
++}
++
++impl PreparedGeometry {
++    fn new(host: &Host, source: Sample, diagnostic_scene: bool) -> Result<Self, &'static str> {
++        let index_bytes = if diagnostic_scene && source.index_format == MESHLET_INDEX_FORMAT {
++            source.index_bytes().min(source.indices * 4 + 65_536)
++        } else {
++            source.index_bytes()
++        };
++        let index = host.uav_buffer(u64::from(source.indices) * 4).ok_or("index-output")?;
++        let vertices = u64::from(source.vertices) * 12;
++        let transform_offset = vertices.next_multiple_of(16);
++        let bytes = if source.transform == 0 { vertices } else { transform_offset + 48 };
++        let position = host.uav_buffer(bytes).ok_or("position-output")?;
++        Ok(Self { source, index, position, index_bytes, transform_offset })
++    }
++
++    fn append_ranges(&self, ranges: &mut Vec<(u64, u64)>) {
++        let source = self.source;
++        ranges.push((source.position, u64::from(source.position_bytes)));
++        if self.index_bytes != 0 {
++            ranges.push((source.index & !3, u64::from(self.index_bytes).next_multiple_of(4)));
++        }
++        if source.transform != 0 {
++            ranges.push((source.transform, 48));
++        }
++    }
++
++    fn descriptor(&self) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
++        let source = self.source;
++        // SAFETY: both buffers are live and owned by this preparation.
++        let position = unsafe { self.position.GetGPUVirtualAddress() };
++        let index = unsafe { self.index.GetGPUVirtualAddress() };
++        let transform = if source.transform == 0 { 0 } else { position + self.transform_offset };
++        triangles(
++            position, source.vertices, Some((index, source.indices)), transform,
++            D3D12_RAYTRACING_GEOMETRY_FLAGS(source.flags as i32),
++        )
++    }
++
++    fn layout(&self, pages: &crate::memory::Ready, original: u64) -> [u32; 19] {
++        let source = self.source;
++        [
++            self.index_bytes, source.position_bytes, source.indices, source.vertices, source.stride, source.format,
++            source.index as u32, (source.index >> 32) as u32,
++            source.position as u32, (source.position >> 32) as u32,
++            pages.base, pages.copy_count, victory_shader::emit::MEMORY_PAGES,
++            source.transform as u32, (source.transform >> 32) as u32, self.transform_offset as u32,
++            source.index_format,
++            original as u32, (original >> 32) as u32,
++        ]
++    }
++}
++
++fn record(list: &HostList, state: &crate::draw::State, samples: &[Sample], origin: Option<(u64, Option<u64>)>) -> Result<(), &'static str> {
+     let heap = super::native_scene::view_heap(state).ok_or("heap")?;
+-    let index_bytes = if origin.is_some() {
+-        sample.index_bytes().min((u64::from(sample.indices) * 4 + 65_536) as u32)
+-    } else {
+-        sample.index_bytes()
+-    };
+     let host = host().ok_or("device")?;
++    let device = host.device.cast::<ID3D12Device5>().map_err(|_| "device-dxr")?;
++    let native_list = list.list.cast::<ID3D12GraphicsCommandList4>().map_err(|_| "list-dxr")?;
+     static DECODER: OnceLock<Option<PagedDecoder>> = OnceLock::new();
+     let decoder = DECODER.get_or_init(|| match compile(host) {
+         Ok(value) => Some(value),
+@@ -213,89 +299,66 @@ fn record(list: &HostList, state: &crate::draw::State, sample: Sample, origin: O
+             None
+         }
+     }).as_ref().ok_or("pipeline")?;
+-    let index = host.uav_buffer(u64::from(sample.indices) * 4).ok_or("index-output")?;
+-    let position_bytes = u64::from(sample.vertices) * 12;
+-    let transform_offset = position_bytes.next_multiple_of(16);
+-    let output_bytes = if sample.transform == 0 { position_bytes } else { transform_offset + 48 };
+-    let position = host.uav_buffer(output_bytes).ok_or("position-output")?;
++    // Prepare every geometry before recording the first command.
++    let outputs = samples.iter().map(|&sample| PreparedGeometry::new(host, sample, origin.is_some()))
++        .collect::<Result<Vec<_>, _>>()?;
++    let descs = outputs.iter().map(PreparedGeometry::descriptor).collect::<Option<Vec<_>>>()
++        .ok_or("native-layout")?;
++    let mut ranges = Vec::with_capacity(outputs.len() * 3);
++    for output in &outputs {
++        output.append_ranges(&mut ranges);
++    }
++    if let Some((at, _)) = origin {
++        ranges.push((at, 8));
++    }
+     let status = host.uav_buffer(16).ok_or("status-output")?;
+     let back = crate::texback::take_read_back(host, 16).ok_or("readback")?;
+     let (zero, mapped) = list.upload(host, 16).ok_or("status-upload")?;
+-    let ranges = [(sample.index, u64::from(index_bytes)), (sample.position, u64::from(sample.position_bytes)), (sample.transform, 48)];
+-    let ranges = &ranges[..if sample.transform == 0 { 2 } else { 3 }];
+-    let ready = crate::memory::ready(
+-        list, heap, crate::memory::Sources::Ranges(ranges), &[], &[], crate::memory::Use::Reads, None,
++    let pages = crate::memory::ready(
++        list, heap, crate::memory::Sources::Ranges(&ranges), &[], &[], crate::memory::Use::Reads, None,
+     ).ok_or("pages")?;
+-    let words = [
+-        index_bytes, sample.position_bytes, sample.indices, sample.vertices, sample.stride, sample.format,
+-        sample.index as u32, (sample.index >> 32) as u32,
+-        sample.position as u32, (sample.position >> 32) as u32,
+-        ready.base, ready.copy_count, victory_shader::emit::MEMORY_PAGES,
+-        sample.transform as u32, (sample.transform >> 32) as u32, transform_offset as u32,
+-    ];
+     let l = &list.list;
++    let common = D3D12_RESOURCE_STATE_COMMON;
+     let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     let copy_to = D3D12_RESOURCE_STATE_COPY_DEST;
+     let copy_from = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     let shader = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+-    let mut completion = None;
+-    // SAFETY: all addresses reference live resources of the expected size.
+-    // Keep the private output, backing objects and read-back until reset.
+-    unsafe {
++    // SAFETY: each address has a resource retained by the recording.
++    // Any decode error prevents publication of the entire structure.
++    let completion = unsafe {
+         mapped.write_bytes(0, 16);
+-        let common = D3D12_RESOURCE_STATE_COMMON;
+-        l.ResourceBarrier(&[
+-            crate::indirect::uav_barrier(),
+-            transition(&status, common, copy_to),
+-            transition(&index, common, uav),
+-            transition(&position, common, uav),
+-        ]);
++        l.ResourceBarrier(&[crate::indirect::uav_barrier(), transition(&status, common, copy_to)]);
+         l.CopyBufferRegion(&status, 0, &zero, 0, 16);
+         l.ResourceBarrier(&[transition(&status, copy_to, uav)]);
+-        decoder.record(
+-            l, &heap.heap, &words, ready.directory,
+-            [index.GetGPUVirtualAddress(), position.GetGPUVirtualAddress(), status.GetGPUVirtualAddress()],
+-        );
+-        l.ResourceBarrier(&[
+-            transition(&index, uav, shader),
+-            transition(&position, uav, shader),
+-        ]);
+-        // The decoder writes finite positions and matrices, and in-range indices.
+-        // If any input was invalid the private build remains unused, and
+-        // the result will report the decoder error rather than a proof.
+-        let transform = if sample.transform == 0 { 0 } else { position.GetGPUVirtualAddress() + transform_offset };
+-        match (
+-            host.device.cast::<ID3D12Device5>(),
+-            l.cast::<ID3D12GraphicsCommandList4>(),
+-            triangles(
+-                position.GetGPUVirtualAddress(), sample.vertices,
+-                Some((index.GetGPUVirtualAddress(), sample.indices)),
+-                transform,
+-                D3D12_RAYTRACING_GEOMETRY_FLAGS(sample.flags as i32),
+-            ),
+-        ) {
+-            (Ok(device), Ok(native), Some(geometry)) => {
+-                match BottomLevel::record(&device, &native, &[geometry], Some(status.GetGPUVirtualAddress() + 8)) {
+-                    Ok(bottom) => {
+-                        list.keep(&bottom.structure);
+-                        list.keep(&bottom.scratch);
+-                        completion = origin.map(|(at, span)| super::native_scene::prepare_bottom(list, at, span, bottom.structure));
+-                    }
+-                    Err(error) => tracing::info!(%error, "bvh private native build unavailable"),
+-                }
+-            }
+-            _ => tracing::info!("bvh private native build requirements unavailable"),
++        for (geometry, output) in outputs.iter().enumerate() {
++            l.ResourceBarrier(&[transition(&output.index, common, uav), transition(&output.position, common, uav)]);
++            let original = if geometry == 0 { origin.map_or(0, |(at, _)| at) } else { 0 };
++            decoder.record(l, &heap.heap, &output.layout(&pages, original), pages.directory, [
++                output.index.GetGPUVirtualAddress(), output.position.GetGPUVirtualAddress(), status.GetGPUVirtualAddress(),
++            ]);
++            l.ResourceBarrier(&[transition(&output.index, uav, shader), transition(&output.position, uav, shader)]);
+         }
++        let completion = match BottomLevel::record(&device, &native_list, &descs, Some(status.GetGPUVirtualAddress() + 8)) {
++            Ok(bottom) => {
++                list.keep(&bottom.structure);
++                list.keep(&bottom.scratch);
++                origin.map(|(at, span)| super::native_scene::prepare_bottom(list, at, span, bottom.structure))
++            }
++            Err(error) => {
++                tracing::info!(%error, "bvh private native build unavailable");
++                None
++            }
++        };
+         l.ResourceBarrier(&[transition(&status, uav, copy_from)]);
+         l.CopyBufferRegion(back.resource(), 0, &status, 0, 16);
+-        l.ResourceBarrier(&[
+-            transition(&status, copy_from, common),
+-            transition(&index, shader, common),
+-            transition(&position, shader, common),
+-        ]);
+-    }
+-    list.keep(&index);
+-    list.keep(&position);
++        l.ResourceBarrier(&[transition(&status, copy_from, common)]);
++        for output in &outputs {
++            l.ResourceBarrier(&[transition(&output.index, shader, common), transition(&output.position, shader, common)]);
++            list.keep(&output.index);
++            list.keep(&output.position);
++        }
++        completion
++    };
+     list.keep(&status);
+     list.keep(&heap.heap);
+     if let Some((at, span)) = origin
+@@ -303,10 +366,11 @@ fn record(list: &HostList, state: &crate::draw::State, sample: Sample, origin: O
+     {
+         super::native_scene::forget(list, at, span.unwrap_or(256));
+     }
+-    let (indices, vertices) = (sample.indices, sample.vertices);
+-    list.defer_bvh_status(back, move |status, _, native_bytes| {
++    let indices: u32 = samples.iter().map(|s| s.indices).sum();
++    let vertices: u32 = samples.iter().map(|s| s.vertices).sum();
++    list.defer_bvh_status(back, move |status, guest_bytes, native_bytes| {
+         if let Some(completed) = &completion {
+-            completed(status, native_bytes);
++            completed(status, guest_bytes, native_bytes);
+         } else {
+             tracing::info!(status, indices, vertices, native_bytes, "bvh GPU decoder probe completed");
+         }
+@@ -355,4 +419,19 @@ mod tests {
+         assert!(Sample::new(make(last + 4)).is_none());
+         assert!(Sample::new(make(last + 16)).is_none());
+     }
++
++    #[test]
++    fn mixed_geometry_keeps_order_and_rejects_a_partial_description() {
++        let make = |index_format, indices, index_buffer| Geometry::Triangles {
++            flags: 0, transform: 0, index_format, vertex_format: 6, indices, vertices: 3,
++            index_buffer, vertex_buffer: 0x2_0001_0000, vertex_stride: 12,
++        };
++        let raw = make(57, 3, 0x2_0000_fffe);
++        let unindexed = make(0, 0, 0);
++        let both = samples(&[raw, unindexed]).unwrap();
++        assert_eq!(both[0].index_bytes(), 8);
++        assert_eq!(both[1].index_bytes(), 0);
++        assert_eq!(both[1].indices, 3);
++        assert!(samples(&[raw, make(57, 3, 0x2_0000_ffff)]).is_none());
++    }
+ }
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index dd4e21e1..2a37a93e 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -100,6 +100,22 @@ impl<Resource: Clone> Bindings<Resource> {
+     pub(super) fn exact_len(&self) -> usize {
+         self.entries.values().filter(|entry| entry.exact && entry.native.get().is_some()).count()
+     }
++
++    /// Promote only the still-current reservation. An overlapping
++    /// allocation would make the observed range ambiguous.
++    pub(super) fn confirm_extent(&mut self, guest: u64, pending: &Pending<Resource>, bytes: u64) -> bool {
++        let Some(end) = guest.checked_add(bytes).filter(|&end| end <= 1 << 40) else { return false };
++        if bytes < 128 || self.entries.range((std::ops::Bound::Excluded(guest), std::ops::Bound::Excluded(end))).next().is_some() {
++            return false;
++        }
++        let Some(entry) = self.entries.get_mut(&guest) else { return false };
++        if !pending.0.ptr_eq(&Arc::downgrade(&entry.native)) {
++            return false;
++        }
++        entry.end = end;
++        entry.exact = true;
++        true
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -152,5 +168,8 @@ mod tests {
+         assert!(!table.copy(address + 256, address, 256));
+         assert_eq!(table.exact_len(), 0);
+         assert_eq!(table.snapshot(), vec![(address, 7)]);
++        assert!(table.confirm_extent(address, &pending, 512));
++        assert!(!table.copy(address + 0x1000, address, 256));
++        assert!(table.copy(address + 0x1000, address, 512));
+     }
+ }
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index d6fa2dbc..54cd9762 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -8,14 +8,39 @@ use super::native_tlas::TopLevel;
+ use super::Inputs;
+ use crate::host::{HostList, host, transition};
+ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::{Acquire, Release, AcqRel, Relaxed}};
++use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Release, AcqRel, Relaxed}};
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::core::Interface;
+ 
+ const MAX_BINDINGS: usize = 4096;
+ const MAX_INSTANCES: u32 = 65_536;
+-const MAX_CHECKS: u32 = 12;
+-static CHECKS: AtomicU32 = AtomicU32::new(0);
++const MAX_CHECKS: u32 = 16;
++const MIN_MODELS: u32 = 384;
++const FRAME_SPACING: u64 = 32;
++static PUBLISHED: AtomicU32 = AtomicU32::new(0);
++static LAST_PUBLISHED: AtomicU64 = AtomicU64::new(0);
++static CADENCE: Mutex<SceneCadence> = Mutex::new(SceneCadence { checks: 0, last_count: 0, next_frame: 0 });
++
++struct SceneCadence {
++    checks: u32,
++    last_count: u32,
++    next_frame: u64,
++}
++
++impl SceneCadence {
++    fn allow(&mut self, frame: u64, models: u32, last_publish: u64) -> bool {
++        let settled = frame.saturating_sub(last_publish) >= FRAME_SPACING;
++        if self.checks >= MAX_CHECKS || models < MIN_MODELS || frame < self.next_frame
++            || (!settled && (self.checks >= MAX_CHECKS - 4 || models.saturating_sub(self.last_count) < 256))
++        {
++            return false;
++        }
++        self.checks += 1;
++        self.last_count = models;
++        self.next_frame = frame.saturating_add(FRAME_SPACING);
++        true
++    }
++}
+ 
+ struct Ledger {
+     generation: u64,
+@@ -67,7 +92,7 @@ enum Flight {
+ /// readback cannot identify which submission produced the bytes.
+ pub(super) fn prepare_bottom(
+     list: &HostList, at: u64, extent: Option<u64>, resource: ID3D12Resource,
+-) -> impl Fn(u32, u64) + Send + Sync + 'static {
++) -> impl Fn(u32, u32, u64) + Send + Sync + 'static {
+     let bytes = extent.unwrap_or(256);
+     let flight = Arc::new(Mutex::new(Flight::Unsent));
+     let sent = flight.clone();
+@@ -83,13 +108,16 @@ pub(super) fn prepare_bottom(
+             *phase = Flight::Sent(pending);
+         }
+     });
+-    move |status, native_bytes| {
++    move |status, guest_bytes, native_bytes| {
+         let phase = std::mem::replace(&mut *flight.lock().unwrap_or_else(|e| e.into_inner()), Flight::Used);
+         if status == 0 && native_bytes != 0 && let Flight::Sent(Some(ticket)) = phase {
+             let mut state = ledger();
++            if guest_bytes != 0 {
++                state.bindings.confirm_extent(at, &ticket, u64::from(guest_bytes));
++            }
+             if ticket.publish(resource.clone()) {
+                 state.generation = state.generation.wrapping_add(1);
+-                static PUBLISHED: AtomicU32 = AtomicU32::new(0);
++                LAST_PUBLISHED.store(crate::frame::current(), Relaxed);
+                 let published = PUBLISHED.fetch_add(1, Relaxed) + 1;
+                 if published == 1 || published.is_multiple_of(64) {
+                     tracing::info!(published, exact_ranges = state.bindings.exact_len(), "bvh native models published");
+@@ -115,7 +143,13 @@ fn instance_range(input: Inputs) -> Option<(u64, u64)> {
+ 
+ pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs) -> bool {
+     let Some(range) = instance_range(input) else { return false };
+-    if CHECKS.load(Relaxed) >= MAX_CHECKS {
++    let models = PUBLISHED.load(Relaxed);
++    if models < MIN_MODELS {
++        return false;
++    }
++    if !CADENCE.lock().unwrap_or_else(|e| e.into_inner()).allow(
++        crate::frame::current(), models, LAST_PUBLISHED.load(Relaxed),
++    ) {
+         return false;
+     }
+     let (generation, exact_ranges, entries) = {
+@@ -126,9 +160,6 @@ pub(super) fn record(list: &HostList, state: &crate::draw::State, input: Inputs)
+         }
+         (state.generation, state.bindings.exact_len(), entries)
+     };
+-    if CHECKS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_CHECKS).then_some(n + 1)).is_err() {
+-        return false;
+-    }
+     match record_scene(list, state, input, range, generation, exact_ranges, entries) {
+         Some(()) => true,
+         None => {
+@@ -243,6 +274,22 @@ mod tests {
+         assert!(instance_range(Inputs { count: MAX_INSTANCES + 1, ..valid }).is_none());
+     }
+ 
++    #[test]
++    fn scene_checks_leave_budget_for_the_loaded_world() {
++        let mut cadence = SceneCadence { checks: 0, last_count: 0, next_frame: 0 };
++        assert!(!cadence.allow(100, MIN_MODELS - 1, 100));
++        assert!(cadence.allow(100, MIN_MODELS, 100));
++        assert!(!cadence.allow(101, MIN_MODELS + 256, 101));
++        for i in 1..(MAX_CHECKS - 4) {
++            let frame = 100 + u64::from(i) * FRAME_SPACING;
++            assert!(cadence.allow(frame, MIN_MODELS + i * 256, frame));
++        }
++        let frame = 100 + u64::from(MAX_CHECKS) * FRAME_SPACING;
++        let models = MIN_MODELS + MAX_CHECKS * 256;
++        assert!(!cadence.allow(frame, models, frame));
++        assert!(cadence.allow(frame + FRAME_SPACING, models, frame));
++    }
++
+     #[test]
+     fn host_list_publishes_the_native_resource_only_after_readback() {
+         if std::env::var_os("VICTORY_TEST_BVH_DXC").is_none() {
+@@ -261,7 +308,7 @@ mod tests {
+             mapped.cast::<[u64; 2]>().write_unaligned([0, 256]);
+             list.list.CopyBufferRegion(back.resource(), 0, &upload, 0, 16);
+         }
+-        list.defer_bvh_status(back, move |status, _, bytes| publish(status, bytes));
++        list.defer_bvh_status(back, publish);
+         assert!(ledger().bindings.snapshot().iter().all(|(address, _)| *address != guest));
+         list.close();
+         host.execute_sync_internal(&list);

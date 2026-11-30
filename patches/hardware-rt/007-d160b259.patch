@@ -1,0 +1,118 @@
+From d160b259ae4a768faa01817d1a675a89ad00d708 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 03:53:50 +0300
+Subject: [PATCH] Retire native scene bindings after overlapping writes
+
+
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index d9aa644b..6a7aa094 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -11,6 +11,7 @@ pub(super) struct Pending {
+ 
+ struct Entry<Resource> {
+     generation: u64,
++    end: u64,
+     native: Option<Resource>,
+ }
+ 
+@@ -28,14 +29,15 @@ impl<Resource: Clone> Bindings<Resource> {
+     /// that completes late can publish only if its ticket still owns the
+     /// destination. The caller supplies a submission event, not a recording
+     /// timestamp, which may be observed in a different order.
+-    pub(super) fn reserve(&mut self, guest: u64) -> Option<Pending> {
+-        if guest == 0 || guest >= 1 << 40 || !guest.is_multiple_of(256) {
++    pub(super) fn reserve(&mut self, guest: u64, bytes: u64) -> Option<Pending> {
++        let end = guest.checked_add(bytes)?;
++        if guest == 0 || bytes == 0 || end > 1 << 40 || !guest.is_multiple_of(256) {
+             return None;
+         }
+-        self.entries.remove(&guest);
++        self.forget_range(guest, bytes);
+         self.serial = self.serial.checked_add(1)?;
+         let generation = self.serial;
+-        self.entries.insert(guest, Entry { generation, native: None });
++        self.entries.insert(guest, Entry { generation, end, native: None });
+         Some(Pending { guest, generation })
+     }
+ 
+@@ -50,17 +52,37 @@ impl<Resource: Clone> Bindings<Resource> {
+ 
+     /// Publish a confirmed copy of the same geometry. A source that could
+     /// not be resolved leaves its destination unavailable to future scenes.
+-    pub(super) fn copy(&mut self, destination: u64, source: u64) -> bool {
++    pub(super) fn copy(&mut self, destination: u64, source: u64, bytes: u64) -> bool {
+         if destination == source {
+             return self.entries.get(&source).is_some_and(|entry| entry.native.is_some());
+         }
+-        let Some(ticket) = self.reserve(destination) else { return false };
+-        let native = self.entries.get(&source).and_then(|entry| entry.native.clone());
+-        native.is_some_and(|resource| self.publish(ticket, resource))
++        let known = self.entries.get(&source).filter(|entry| entry.end - source == bytes)
++            .and_then(|entry| entry.native.clone());
++        if let Some(native) = known
++            && let Some(ticket) = self.reserve(destination, bytes)
++        {
++            return self.publish(ticket, native);
++        }
++        self.forget_range(destination, bytes);
++        false
+     }
+ 
+-    pub(super) fn forget(&mut self, guest: u64) {
+-        self.entries.remove(&guest);
++    pub(super) fn forget_range(&mut self, start: u64, bytes: u64) {
++        if bytes == 0 {
++            return;
++        }
++        // Allocations are disjoint. At most one of the earlier entries
++        // intersects the write, even if the write begins inside it.
++        if let Some((&guest, entry)) = self.entries.range(..start).next_back()
++            && entry.end > start
++        {
++            self.entries.remove(&guest);
++        }
++        let end = start.saturating_add(bytes);
++        let overwritten: Vec<_> = self.entries.range(start..end).map(|(&guest, _)| guest).collect();
++        for guest in overwritten {
++            self.entries.remove(&guest);
++        }
+     }
+ 
+     /// Copy references, sorted for the GPU's lookup. The consumer must
+@@ -82,13 +104,13 @@ mod tests {
+     fn late_results_cannot_resurrect_a_superseded_destination() {
+         let mut table = Bindings::new();
+         let guest = 0x1_0000_0100;
+-        let earlier = table.reserve(guest).unwrap();
+-        let current = table.reserve(guest).unwrap();
++        let earlier = table.reserve(guest, 128).unwrap();
++        let current = table.reserve(guest, 128).unwrap();
+         assert!(!table.publish(earlier, 10));
+         assert!(table.publish(current, 11));
+         assert!(!table.publish(current, 12));
+-        table.forget(guest);
+-        let next = table.reserve(guest).unwrap();
++        table.forget_range(guest + 64, 4);
++        let next = table.reserve(guest, 128).unwrap();
+         assert!(!table.publish(current, 13));
+         assert!(table.publish(next, 14));
+         assert_eq!(table.snapshot(), vec![(guest, 14)]);
+@@ -99,12 +121,13 @@ mod tests {
+         let source = 0x1_0000_0200;
+         let alias = 0x1_0000_0100;
+         let mut table = Bindings::new();
+-        let ready = table.reserve(source).unwrap();
++        let ready = table.reserve(source, 128).unwrap();
+         assert!(table.publish(ready, Arc::new(4)));
+-        assert!(table.copy(alias, source));
++        assert!(table.copy(alias, source, 128));
+         let original = table.snapshot();
+-        let changing = table.reserve(source).unwrap();
+-        assert!(!table.copy(alias, source));
++        assert!(!table.copy(alias, source, 127));
++        let changing = table.reserve(source, 128).unwrap();
++        assert!(!table.copy(alias, source, 128));
+         assert!(table.snapshot().is_empty());
+         assert!(table.publish(changing, Arc::new(9)));
+         assert_eq!(original, vec![(alias, Arc::new(4)), (source, Arc::new(4))]);

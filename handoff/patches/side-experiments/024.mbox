@@ -1,0 +1,598 @@
+From 22932692271bd19831a624728526d61e6a6903dc Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:27:23 +0300
+Subject: [PATCH] Reuse native BLAS scratch inside one command recording
+
+(cherry picked from commit 6049996f8fac9077be0b8dd0f5eb6d5b2e26479e)
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index b40d532f..c63b1ff6 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -477,10 +477,22 @@ fn record(
+         }
+         crate::cardmeter::end(l, decode_time);
+         let build_time = crate::cardmeter::begin_named(l, "native RT BLAS build");
+-        let completion = match BottomLevel::record(&device, &native_list, &descs, Some(status.GetGPUVirtualAddress() + 8)) {
++        let postbuild = Some(status.GetGPUVirtualAddress() + 8);
++        // The global UAV barrier above orders this scratch use after all
++        // earlier builds in the same recording.
++        let build = if origin.is_some() {
++            BottomLevel::record_with_scratch(&device, &native_list, &descs, postbuild, |required| {
++                list.bvh_scratch(required, |capacity| super::native_blas::buffer(&device, capacity, uav))
++            })
++        } else {
++            BottomLevel::record(&device, &native_list, &descs, postbuild)
++        };
++        let completion = match build {
+             Ok(bottom) => {
+                 list.keep(&bottom.structure);
+-                list.keep(&bottom.scratch);
++                if origin.is_none() {
++                    list.keep(&bottom.scratch);
++                }
+                 origin.map(|(at, span, epoch)| super::native_scene::prepare_bottom(list, at, span, epoch, bottom.structure))
+             }
+             Err(error) => {
+diff --git a/crates/victory-gpu/src/dxr/native_blas.rs b/crates/victory-gpu/src/dxr/native_blas.rs
+index a96f40ec..ec0d9058 100644
+--- a/crates/victory-gpu/src/dxr/native_blas.rs
++++ b/crates/victory-gpu/src/dxr/native_blas.rs
+@@ -58,6 +58,22 @@ impl BottomLevel {
+         list: &ID3D12GraphicsCommandList4,
+         geometry: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+         current_size: Option<u64>,
++    ) -> Result<Self> {
++        // SAFETY: same input and lifetime requirements as record; this call
++        // uses a new device-local scratch buffer for the build.
++        unsafe { Self::record_with_scratch(device, list, geometry, current_size, |bytes| {
++            buffer(device, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
++        }) }
++    }
++
++    /// Same requirements as `record`. The supplier returns enough scratch
++    /// in UAV state, ordered after any prior use in this list.
++    pub(super) unsafe fn record_with_scratch(
++        device: &ID3D12Device5,
++        list: &ID3D12GraphicsCommandList4,
++        geometry: &[D3D12_RAYTRACING_GEOMETRY_DESC],
++        current_size: Option<u64>,
++        scratch_buffer: impl FnOnce(u64) -> Result<ID3D12Resource>,
+     ) -> Result<Self> {
+         if geometry.is_empty() || geometry.len() > u32::MAX as usize {
+             return Err(E_INVALIDARG.into());
+@@ -75,7 +91,7 @@ impl BottomLevel {
+             return Err(E_INVALIDARG.into());
+         }
+         let structure = buffer(device, sizes.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+-        let scratch = buffer(device, sizes.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
++        let scratch = scratch_buffer(sizes.ScratchDataSizeInBytes)?;
+         let postbuild = current_size.map(|destination| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+             DestBuffer: destination,
+             InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index e5a0944b..ed1aed2c 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -3819,6 +3819,9 @@ struct Deferred {
+     backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
+     bvh_status: Vec<(crate::texback::ReadBack, usize, usize, Box<dyn Fn(u32, u32, u64, &[u64], &[u64]) + Send + Sync>)>,
+     bvh_compacts: Vec<crate::dxr::native_scene::CompactCheck>,
++    /// Scratch buffers in ascending capacity. Recorded builds may still
++    /// name the smaller ones after this list grows its capacity.
++    bvh_scratch: Vec<(ID3D12Resource, u64)>,
+     /// Title textures of the kinds copied back ([`crate::texback`]) that
+     /// the list's shaders write, copied when the list closes.
+     back_wanted: Vec<crate::texback::Target>,
+@@ -3890,6 +3893,7 @@ impl Deferred {
+         self.backs.clear();
+         self.bvh_status.clear();
+         self.bvh_compacts.clear();
++        self.bvh_scratch.clear();
+         self.back_wanted.clear();
+         self.texture_backs.clear();
+         self.budget_zeroed = false;
+@@ -11160,6 +11164,29 @@ impl HostList {
+         self.deferred().bvh_compacts.push(check);
+     }
+ 
++    pub(crate) fn bvh_scratch(
++        &self, required: u64, allocate: impl FnOnce(u64) -> windows::core::Result<ID3D12Resource>,
++    ) -> windows::core::Result<ID3D12Resource> {
++        use std::sync::atomic::AtomicU64;
++        static ALLOCATED: AtomicU64 = AtomicU64::new(0);
++        static REUSED: AtomicU64 = AtomicU64::new(0);
++        let mut deferred = self.deferred();
++        if let Some((resource, capacity)) = deferred.bvh_scratch.last()
++            && *capacity >= required
++        {
++            let reused = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
++            if reused.is_power_of_two() {
++                tracing::info!(reused, allocated = ALLOCATED.load(Ordering::Relaxed), "bvh native scratch reuse");
++            }
++            return Ok(resource.clone());
++        }
++        let capacity = required.checked_next_power_of_two().unwrap_or(required);
++        let resource = allocate(capacity)?;
++        ALLOCATED.fetch_add(1, Ordering::Relaxed);
++        deferred.bvh_scratch.push((resource.clone(), capacity));
++        Ok(resource)
++    }
++
+     pub(crate) fn defer_bvh_requests(
+         &self, buffer: crate::texback::ReadBack, max_requests: usize, usage_words: usize,
+         completed: impl Fn(u32, u32, u64, &[u64], &[u64]) + Send + Sync + 'static,
+From dde9f127e149ff6f74102e7149717fe5ff114c3b Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:56:54 +0300
+Subject: [PATCH] Raise bounded native geometry build allowance with scratch
+ reuse
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index c63b1ff6..858f4ca0 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -194,7 +194,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+     static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
+     let rehydrate = addresses.is_some();
+     let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 3072, &STATIC_BUILDS) }
+-        else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
++        else { (ELEMENT_BYTES, 1024, &DYNAMIC_BUILDS) };
+     let count = count.min(4096) as usize;
+     let mut work = Vec::new();
+     let mut builds = 0;
+From d07fa7511345c66b5211218c411b6062f8ef0e71 Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:18:16 +0300
+Subject: [PATCH] Skip the range epoch scan for a verified current page
+
+
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index f601b7d8..62326558 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -6339,7 +6339,7 @@ impl Shadow {
+         {
+             return false;
+         }
+-        let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
++        let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, || self.ranged_lockfree(from, to));
+         #[cfg(feature = "diagnostics")]
+         if same {
+             use crate::copystat::{C, add};
+@@ -6400,7 +6400,7 @@ impl Shadow {
+         {
+             return false;
+         }
+-        let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
++        let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, || self.ranged_lockfree(from, to));
+         #[cfg(feature = "diagnostics")]
+         if same {
+             use crate::copystat::{C, add};
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 18b26ed9..de19ad13 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -289,6 +289,20 @@ impl PageEpochs {
+         leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+     }
+ 
++    fn current_with_range(
++        &self,
++        first: usize,
++        last: usize,
++        taken: &[std::sync::atomic::AtomicU64],
++        ranged: impl FnOnce() -> u64,
++    ) -> bool {
++        // A fully copied page is sufficient and needs no SeqLock scan.
++        // When it is insufficient, read the epochs again after the range
++        // proof, so writes concurrent with that scan still invalidate it.
++        (last == first + 1 && self.all_within(first, last, taken, 0))
++            || self.all_within(first, last, taken, ranged())
++    }
++
+     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
+         use std::sync::atomic::Ordering::Acquire;
+         if last > Self::MAX_PAGES {
+@@ -1373,7 +1387,7 @@ pub(crate) fn nothing_new_with(
+     end: usize,
+     base: usize,
+     copied_at: &[std::sync::atomic::AtomicU64],
+-    ranged: u64,
++    ranged: impl FnOnce() -> u64,
+ ) -> bool {
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     let known = published(start, end);
+@@ -1388,7 +1402,7 @@ pub(crate) fn nothing_new_with(
+     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+         return false;
+     };
+-    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
++    WRITTEN_EPOCHS.current_with_range(first, last, taken, ranged)
+ }
+ 
+ /// Zero-allocation single-range lock-free [`nothing_new_with`]: skips [`JOURNAL`]
+@@ -1399,7 +1413,7 @@ pub(crate) fn nothing_new_single(
+     end: usize,
+     base: usize,
+     copied_at: &[std::sync::atomic::AtomicU64],
+-    ranged: u64,
++    ranged: impl FnOnce() -> u64,
+ ) -> bool {
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     let known = published(start, end);
+@@ -1414,7 +1428,7 @@ pub(crate) fn nothing_new_single(
+     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+         return false;
+     };
+-    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
++    WRITTEN_EPOCHS.current_with_range(first, last, taken, ranged)
+ }
+ 
+ /// [`nothing_new_all`]'s test of one range past the bits, `taken` cut to pages `first..last`.
+@@ -4337,6 +4351,21 @@ mod parts_tests {
+         assert_eq!(j.parts_since(9, 5), 0b100);
+     }
+ 
++    #[test]
++    fn copied_page_skips_the_range_proof_and_rereads_after_fallback() {
++        use std::sync::atomic::AtomicU64;
++        let table = PageEpochs::new();
++        let taken = [AtomicU64::new(5)];
++        table.set(102, 5);
++        assert!(table.current_with_range(102, 103, &taken, || panic!("page alone is current")));
++        table.set(102, 6);
++        assert!(table.current_with_range(102, 103, &taken, || 6));
++        assert!(!table.current_with_range(102, 103, &taken, || {
++            table.set(102, 7);
++            6
++        }));
++    }
++
+     #[test]
+     fn page_epochs_checks_single_and_multi_page_ranges() {
+         use std::sync::atomic::AtomicU64;
+@@ -5614,7 +5643,7 @@ mod tests {
+         assert!(asked(start + PAGE, start + 2 * PAGE).is_some());
+         // A copy that took its pages at `first` holds all of it.
+         let at_first = [first; 4].map(std::sync::atomic::AtomicU64::new);
+-        assert!(nothing_new_single(start, start + len, start / PAGE, &at_first, 0));
++        assert!(nothing_new_single(start, start + len, start / PAGE, &at_first, || 0));
+ 
+         // Bytes 0x1100..0x2100 of the second page: its parts 1 and 2.
+         owner_wrote(start + PAGE + 0x1100, 0x1000);
+@@ -5624,9 +5653,9 @@ mod tests {
+         assert_eq!(page, start / PAGE + 1);
+         assert!(first < write && write < second);
+         assert_eq!(parts_written(&[(page, first)]), [0b110]);
+-        assert!(!nothing_new_single(start, start + len, start / PAGE, &at_first, 0));
++        assert!(!nothing_new_single(start, start + len, start / PAGE, &at_first, || 0));
+         let at_second = [second; 4].map(std::sync::atomic::AtomicU64::new);
+-        assert!(nothing_new_single(start, start + len, start / PAGE, &at_second, 0));
++        assert!(nothing_new_single(start, start + len, start / PAGE, &at_second, || 0));
+ 
+         // A write across two pages is told of both; a range that is only
+         // partly owned is not owned.
+From 8df6b417a7bf898f20f5749d3d772c8f4ef3eb65 Mon Sep 17 00:00:00 2001
+From: Stas Darevskiy <contributor@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 06:36:39 +0000
+Subject: [PATCH] Copies remember the ranges they took whole in a memo of their
+ own: a part of a 64 KiB page that draws ask for again in every submission is
+ no longer read again unless it was written (VICTORY_RANGE_MEMO=0: the last
+ and the longest range only)
+
+(cherry picked from commit 8ab3c0342c7e5cc920f9e67c6cccabcc575e3cc3)
+
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 615c152f..6b29f727 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -14926,6 +14926,22 @@ impl Meter {
+                     per_frame(6) / 1e3
+                 );
+             }
++            {
++                // What the copies' memo of ranges taken whole saved
++                // (`crate::shadow::range_memo`): the proof of its saving is
++                // this line's MB beside the frame line's "copies ... MB".
++                let [looks, look_bytes, kept] =
++                    [0, 1, 2].map(|i| crate::shadow::MEMO_SAVED[i].swap(0, Ordering::Relaxed) as f64 / frames);
++                if looks != 0.0 || kept != 0.0 {
++                    tracing::info!(
++                        "ranges of copies known as taken whole by the memo alone, per frame (VICTORY_RANGE_MEMO=0: \
++                         the last and the longest only): {looks:.0} refreshes found to copy nothing ({:.1} MB not read \
++                         again), {:.1} MB more left out of refreshes that copied",
++                        look_bytes / 1e6,
++                        kept / 1e6
++                    );
++                }
++            }
+             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
+             tracing::info!(
+                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index f601b7d8..d106a9d4 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -71,6 +71,11 @@ pub(crate) struct Shadow {
+     /// `copy_lock`, read lock-free via SeqLock (`ranged_seq`).
+     ranged_seq: AtomicU64,
+     ranged: [(AtomicUsize, AtomicUsize, AtomicU64); 2],
++    /// More ranges taken whole, one slot for each by its ends' hash
++    /// ([`range_memo`], [`memo_slot`]), under the same lock and SeqLock as
++    /// `ranged`; empty with `VICTORY_RANGE_MEMO=0` or for a copy of one
++    /// 4 KiB page or less.
++    memo: Box<[(AtomicUsize, AtomicUsize, AtomicU64)]>,
+     /// Whether the memory is write-watched: unknown, yes, no.
+     watched: AtomicU8,
+     /// Ranges shaders of a submission not yet copied back may be writing:
+@@ -3621,6 +3626,62 @@ fn land_echo() -> bool {
+     crate::toggled!("VICTORY_LAND_ECHO")
+ }
+ 
++/// Whether a copy remembers more of the ranges it took whole than the last
++/// one and the longest (`ranged`): a slot each in a small table of its own,
++/// picked by the hash of the range's ends ([`memo_slot`]), so that a range
++/// asked for again in the next submission, or the next frame, is known as
++/// taken whole although other ranges of the copy were taken in between
++/// (`VICTORY_RANGE_MEMO=0`: the two slots alone, as before).
++///
++/// Why: in the drive of 2026-11-30 (d.log) the frame line read "copies 23.3
++/// ms 82.8 MB" a frame while the copies in the card's memory sent up only
++/// 17.0 MB a frame of what was copied: some 60 MB a frame were read from
++/// title memory (through the soft views' pages, "326487 reads of the GPU
++/// side served from the pages (17239 MB)" in 10 s, 1.7 GB/s), compared, and
++/// found as they were. The refreshes were 10,687 a frame in 33 flushes,
++/// 8,959 known to copy nothing and 1,727 that copied, some 48 KB each. That
++/// is what a page of 64 KiB that no refresh holds whole does: `copied`
++/// notes a page only when a refresh holds all of it (a page held in part
++/// "stays stale for the rest"), so a page of one of the title's big buffers
++/// (the 174 MB heap, the vertex and constant pools) whose draws each read a
++/// few KB of it is never noted, stays at 0 in `copied`, and `taken == 0`
++/// copies it again at every refresh, written or not, unless the range is
++/// one of the two `ranged` slots. With hundreds of ranges of a copy in a
++/// submission those two slots are taken by others long before the same
++/// range is asked for again by the next submission (19 a frame here): each
++/// such range was read again at every one, the same bytes up to 19 times a
++/// frame.
++///
++/// The memo says what the slots say, with the same proof: the range was
++/// taken whole after that asking, and a page of it written since (an
++/// asking's note above it) is copied again as before. Nothing takes a
++/// copy's notes back (`copied` is only ever raised), so a note that lives
++/// long is as good as one that lives short; a slot taken by another range
++/// only forgets, which copies as before. Its slot is read and written under
++/// `ranged`'s lock and SeqLock, three words more for each look.
++fn range_memo() -> bool {
++    crate::toggled!("VICTORY_RANGE_MEMO")
++}
++
++/// Slots of a copy's memo ([`range_memo`]): 64 of 24 bytes, some 7 MB for
++/// the 4,565 host copies of the drive.
++const MEMO_SLOTS: usize = 64;
++
++/// The memo's slot of `[from, to)` among `slots` (a power of two, or 0).
++fn memo_slot(from: usize, to: usize, slots: usize) -> usize {
++    if slots == 0 {
++        return 0;
++    }
++    let h = (from as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (to as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
++    ((h ^ (h >> 29)) as usize) & (slots - 1)
++}
++
++/// Since the last frame-rate line, what the memo saved ([`range_memo`]):
++/// refreshes found to copy nothing only by it, their bytes (each would have
++/// been read whole), and bytes of refreshes that did copy something that it
++/// kept from being read again.
++pub(crate) static MEMO_SAVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
+ /// Since the last frame-rate line: bytes found to be a landing's alone, and
+ /// bytes a landing was noted in that were the title's too.
+ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+@@ -5332,6 +5393,9 @@ impl Shadow {
+             copied: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
+             ranged_seq: AtomicU64::new(0),
+             ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
++            memo: (0..if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 })
++                .map(|_| (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)))
++                .collect(),
+             watched: AtomicU8::new(0),
+             pending: Mutex::default(),
+             has_pending: std::sync::atomic::AtomicBool::new(false),
+@@ -6339,7 +6403,13 @@ impl Shadow {
+         {
+             return false;
+         }
+-        let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
++        let (slots, memo) = self.ranged_lockfree_parts(from, to);
++        let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, slots.max(memo));
++        if same {
++            self.memo_answered(from, to, slots, memo, |slots| {
++                crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, slots)
++            });
++        }
+         #[cfg(feature = "diagnostics")]
+         if same {
+             use crate::copystat::{C, add};
+@@ -6400,7 +6470,13 @@ impl Shadow {
+         {
+             return false;
+         }
+-        let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
++        let (slots, memo) = self.ranged_lockfree_parts(from, to);
++        let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, slots.max(memo));
++        if same {
++            self.memo_answered(from, to, slots, memo, |slots| {
++                crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, slots)
++            });
++        }
+         #[cfg(feature = "diagnostics")]
+         if same {
+             use crate::copystat::{C, add};
+@@ -6410,26 +6486,26 @@ impl Shadow {
+         same
+     }
+ 
+-    /// Lock-free SeqLock read of `ranged` for [`Shadow::nothing_new_with`].
++    /// Lock-free SeqLock read of `ranged` (and the memo) for
++    /// [`Shadow::nothing_new_with`].
+     fn ranged_lockfree(&self, from: usize, to: usize) -> u64 {
++        let (slots, memo) = self.ranged_lockfree_parts(from, to);
++        slots.max(memo)
++    }
++
++    /// [`Shadow::ranged_lockfree`] as the two slots of `ranged` say it and
++    /// as the memo's slot of the range says it.
++    fn ranged_lockfree_parts(&self, from: usize, to: usize) -> (u64, u64) {
+         loop {
+             let s1 = self.ranged_seq.load(Ordering::Acquire);
+             if s1 & 1 != 0 {
+                 std::hint::spin_loop();
+                 continue;
+             }
+-            let mut best = 0u64;
+-            for slot in &self.ranged {
+-                let a = slot.0.load(Ordering::Relaxed);
+-                let b = slot.1.load(Ordering::Relaxed);
+-                let t = slot.2.load(Ordering::Relaxed);
+-                if a <= from && to <= b && t > best {
+-                    best = t;
+-                }
+-            }
++            let found = self.ranged_parts(from, to);
+             std::sync::atomic::fence(Ordering::Acquire);
+             if self.ranged_seq.load(Ordering::Relaxed) == s1 {
+-                return best;
++                return found;
+             }
+         }
+     }
+@@ -6437,16 +6513,32 @@ impl Shadow {
+     /// The latest asking after which a range that holds `[from, to)` was
+     /// taken whole (0: none is known). The caller holds `copy_lock`.
+     fn ranged(&self, from: usize, to: usize) -> u64 {
+-        let mut best = 0u64;
+-        for slot in &self.ranged {
++        let (slots, memo) = self.ranged_parts(from, to);
++        slots.max(memo)
++    }
++
++    /// [`Shadow::ranged`]: what the two slots say, and what the memo's slot
++    /// of `[from, to)` says (0 where it holds another range, or none).
++    fn ranged_parts(&self, from: usize, to: usize) -> (u64, u64) {
++        let held = |slot: &(AtomicUsize, AtomicUsize, AtomicU64)| {
+             let a = slot.0.load(Ordering::Relaxed);
+             let b = slot.1.load(Ordering::Relaxed);
+             let t = slot.2.load(Ordering::Relaxed);
+-            if a <= from && to <= b && t > best {
+-                best = t;
+-            }
++            if a <= from && to <= b { t } else { 0 }
++        };
++        let slots = self.ranged.iter().map(held).max().unwrap_or(0);
++        let memo = self.memo.get(memo_slot(from, to, self.memo.len())).map_or(0, held);
++        (slots, memo)
++    }
++
++    /// Counts a look that found `[from, to)` as it was ([`Shadow::nothing_new`])
++    /// only by the memo: with the two slots alone (`slots`) it would have
++    /// been refreshed, and copied ([`MEMO_SAVED`]).
++    fn memo_answered(&self, from: usize, to: usize, slots: u64, memo: u64, same_without: impl FnOnce(u64) -> bool) {
++        if memo > slots && !same_without(slots) {
++            MEMO_SAVED[0].fetch_add(1, Ordering::Relaxed);
++            MEMO_SAVED[1].fetch_add((to - from) as u64, Ordering::Relaxed);
+         }
+-        best
+     }
+     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
+     /// shader writes.
+@@ -6586,7 +6678,15 @@ impl Shadow {
+         // of the heap's buffer views alone two ends for each of 4,400
+         // copies, every frame. A range that was taken whole, and not written
+         // since, is as it was.
+-        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
++        let (ranged, ranged_slots) = if crate::watch::light() {
++            let (slots, memo) = self.ranged_parts(from, to);
++            (slots.max(memo), slots)
++        } else {
++            (0, 0)
++        };
++        // Bytes the memo keeps from being copied in this refresh: of pages
++        // the two slots alone would have had copied ([`MEMO_SAVED`]).
++        let mut memo_kept = 0usize;
+         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
+         // Pages taken before and written since: in the order of their runs.
+         let mut again_at: Vec<(usize, u64)> = Vec::new();
+@@ -6605,6 +6705,12 @@ impl Shadow {
+             };
+             let cur = self.copied[page - base].load(Ordering::Relaxed);
+             let taken = cur.max(ranged);
++            if ranged > ranged_slots && !(taken == 0 || write > taken) {
++                let without = cur.max(ranged_slots);
++                if without == 0 || write > without {
++                    memo_kept += ((page + 1) * PAGE).min(to) - (page * PAGE).max(from);
++                }
++            }
+             if taken == 0 || write > taken {
+                 // A page only partly in the range is copied in part: it
+                 // stays stale for the rest.
+@@ -6652,8 +6758,19 @@ impl Shadow {
+                 self.ranged[1].1.store(to, Ordering::Relaxed);
+                 self.ranged[1].2.store(now, Ordering::Relaxed);
+             }
++            // And in the memo, in the range's own slot: the range the next
++            // submission's draws ask for again is found there whatever
++            // other ranges of the copy were taken since.
++            if let Some(slot) = self.memo.get(memo_slot(from, to, self.memo.len())) {
++                slot.0.store(from, Ordering::Relaxed);
++                slot.1.store(to, Ordering::Relaxed);
++                slot.2.store(now, Ordering::Relaxed);
++            }
+             self.ranged_seq.store(seq + 2, Ordering::Release);
+         }
++        if memo_kept != 0 {
++            MEMO_SAVED[2].fetch_add(memo_kept as u64, Ordering::Relaxed);
++        }
+         bytes
+     }
+ 
+From bdca7c47dc2193aec1652dca828055dfb36c56db Mon Sep 17 00:00:00 2001
+From: Stas Darevskiy <contributor@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:36:36 +0000
+Subject: [PATCH] Range memo: its saved count only in diagnostics builds (the
+ count looked again with the slots alone on nearly every look, taking the
+ watch's locks a second time)
+
+(cherry picked from commit 7ada6b27459f67aee56f07836f84483a5e1b01e4)
+
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index d106a9d4..f42f4ea4 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -6405,6 +6405,8 @@ impl Shadow {
+         }
+         let (slots, memo) = self.ranged_lockfree_parts(from, to);
+         let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, slots.max(memo));
++        // Diagnostics only: the count looks again with the slots alone.
++        #[cfg(feature = "diagnostics")]
+         if same {
+             self.memo_answered(from, to, slots, memo, |slots| {
+                 crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, slots)
+@@ -6472,6 +6474,8 @@ impl Shadow {
+         }
+         let (slots, memo) = self.ranged_lockfree_parts(from, to);
+         let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, slots.max(memo));
++        // Diagnostics only: the count looks again with the slots alone.
++        #[cfg(feature = "diagnostics")]
+         if same {
+             self.memo_answered(from, to, slots, memo, |slots| {
+                 crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, slots)
+@@ -6534,6 +6538,7 @@ impl Shadow {
+     /// Counts a look that found `[from, to)` as it was ([`Shadow::nothing_new`])
+     /// only by the memo: with the two slots alone (`slots`) it would have
+     /// been refreshed, and copied ([`MEMO_SAVED`]).
++    #[cfg(feature = "diagnostics")]
+     fn memo_answered(&self, from: usize, to: usize, slots: u64, memo: u64, same_without: impl FnOnce(u64) -> bool) {
+         if memo > slots && !same_without(slots) {
+             MEMO_SAVED[0].fetch_add(1, Ordering::Relaxed);

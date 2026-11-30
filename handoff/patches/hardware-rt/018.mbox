@@ -1,0 +1,532 @@
+From 47561ec5c0a90b0f9bb95e49f2297003b74cf126 Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:38:28 +0300
+Subject: [PATCH] Reserve paced RTX builds for exact missing models
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index c165278c..724d9e6e 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -129,6 +129,7 @@ enum SceneWork {
+         requested: bool,
+         compaction: bool,
+         paced: bool,
++        preferred: bool,
+         shape: Option<u64>,
+     },
+     Top(Inputs, u64, Extent),
+@@ -315,8 +316,9 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+             let requested = native_scene::wants_rebuild(desc.dest);
+             let compaction = !rehydrate && compaction_intent(&desc, answered);
+             let shape = input_key.filter(|_| prioritize);
+-            let paced = paced && (!prioritize || (counter.load(Relaxed) >= budget
+-                && shape.is_some_and(native_scene::wants_rebuild_shape)));
++            let preferred = counter.load(Relaxed) >= budget
++                && shape.is_some_and(|shape| native_scene::wants_rebuild_model(desc.dest, shape));
++            let paced = paced && (!prioritize || preferred);
+             let limit = if builds >= 24 {
+                 Some(BuildEvidence::RecordingBatchFull)
+             } else if !requested && !compaction && !paced && counter.load(Relaxed) >= budget {
+@@ -327,7 +329,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+             if let Some(reason) = limit {
+                 work.push(SceneWork::Forget(desc.dest, span, reason, shape));
+             } else if let Some(samples) = samples(&geometry) {
+-                work.push(SceneWork::Bottom { samples, address: desc.dest, extent, requested, compaction, paced, shape });
++                work.push(SceneWork::Bottom { samples, address: desc.dest, extent, requested, compaction, paced, preferred, shape });
+                 builds += 1;
+             } else {
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::GeometryRejected, None));
+@@ -348,7 +350,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+         let mut changed = false;
+         for entry in work {
+             match entry {
+-                SceneWork::Bottom { samples, address: at, extent: span, requested, compaction, paced, shape } => {
++                SceneWork::Bottom { samples, address: at, extent: span, requested, compaction, paced, preferred, shape } => {
+                     let targeted = requested && native_scene::take_rebuild(at);
+                     let slot = if targeted { None } else {
+                         counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).ok()
+@@ -370,6 +372,13 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                     if targeted || slot.is_some() || supplemental {
+                         match record(list, state, &samples, Some((at, span, allocation_epoch)), credit) {
+                             Ok(()) => {
++                                if preferred {
++                                    static PREFERRED: AtomicU32 = AtomicU32::new(0);
++                                    let count = PREFERRED.fetch_add(1, Relaxed) + 1;
++                                    if count.is_power_of_two() {
++                                        tracing::info!(count, "bvh exact missing models rebuilt");
++                                    }
++                                }
+                                 if supplemental && compact_credit {
+                                     static COPIES: AtomicU32 = AtomicU32::new(0);
+                                     let count = COPIES.fetch_add(1, Relaxed) + 1;
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 10546df2..1fd1a65e 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -27,7 +27,7 @@ const LIVE_FRAME_SPACING: u64 = 96;
+ const REQUESTS_PER_SCENE: usize = 1024;
+ const REQUEST_LIFETIME: u64 = 240;
+ const REBUILDS_PER_FRAME: u32 = 16;
+-const SHAPE_PRIORITY_LIMIT: usize = 128;
++const MODEL_PRIORITY_LIMIT: usize = 128;
+ const MAX_COPY_DESTINATIONS: usize = 65_536;
+ const MAX_BUILD_ORIGINS: usize = 65_536;
+ pub(crate) const PROFILED_RAY_PASSES: [&str; 6] = [
+@@ -46,7 +46,7 @@ static REBUILDS: LazyLock<Mutex<RebuildQueue>> = LazyLock::new(|| Mutex::new(Reb
+ #[derive(Default)]
+ struct RebuildQueue {
+     requested: HashMap<u64, u64>,
+-    priority_shapes: HashMap<u64, u64>,
++    priority_models: HashMap<(u64, u64), u64>,
+     frame: u64,
+     builds: u32,
+ }
+@@ -65,17 +65,17 @@ impl RebuildQueue {
+         }
+     }
+ 
+-    fn remember_shapes(&mut self, frame: u64, shapes: &BTreeSet<u64>) {
+-        self.priority_shapes.retain(|_, until| *until >= frame);
+-        for &shape in shapes {
+-            if self.priority_shapes.len() < SHAPE_PRIORITY_LIMIT || self.priority_shapes.contains_key(&shape) {
+-                self.priority_shapes.insert(shape, frame.saturating_add(REQUEST_LIFETIME));
++    fn remember_models(&mut self, frame: u64, models: &BTreeSet<(u64, u64)>) {
++        self.priority_models.retain(|_, until| *until >= frame);
++        for &key in models {
++            if self.priority_models.len() < MODEL_PRIORITY_LIMIT || self.priority_models.contains_key(&key) {
++                self.priority_models.insert(key, frame.saturating_add(REQUEST_LIFETIME));
+             }
+         }
+     }
+ 
+-    fn wants_shape(&self, frame: u64, shape: u64) -> bool {
+-        self.priority_shapes.get(&shape).is_some_and(|&until| until >= frame)
++    fn wants_model(&self, frame: u64, address: u64, shape: u64) -> bool {
++        self.priority_models.get(&(address, shape)).is_some_and(|&until| until >= frame)
+     }
+ 
+     fn wants(&self, frame: u64, address: u64) -> bool {
+@@ -101,8 +101,8 @@ pub(super) fn shape_priority_enabled() -> bool {
+     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_BVH_PRIORITIZED_BUILDS").is_some_and(|value| value == "1"))
+ }
+ 
+-pub(super) fn wants_rebuild_shape(shape: u64) -> bool {
+-    REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).wants_shape(crate::frame::current(), shape)
++pub(super) fn wants_rebuild_model(address: u64, shape: u64) -> bool {
++    REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).wants_model(crate::frame::current(), address, shape)
+ }
+ 
+ pub(super) fn wants_rebuild(address: u64) -> bool {
+@@ -1517,6 +1517,7 @@ fn record_scene(
+                     let mut budgeted = 0;
+                     let mut budgeted_replaced = 0;
+                     let mut budgeted_copied = 0;
++                    let mut priority_models = BTreeSet::new();
+                     for &at in missing_hits.keys() {
+                         let Ok(index) = submitted.binary_search_by_key(&at, |entry| entry.0) else { continue };
+                         let origin = submitted[index].1;
+@@ -1527,16 +1528,25 @@ fn record_scene(
+                             budgeted += 1;
+                             budgeted_replaced += usize::from(changed);
+                             budgeted_copied += usize::from(origin.copies != 0);
++                            if !changed && origin.copies == 0 && let Some(shape) = origin.shape {
++                                priority_models.insert((at, shape));
++                            }
+                         }
+                     }
+                     tracing::info!(?scene_tag, stale, distinct_misses = sampled_unique, known, replaced,
+                         budgeted, budgeted_replaced, budgeted_copied, "bvh missing build origins at scene submission");
++                    if !priority_models.is_empty() {
++                        // The next producer must match both fields and decode its
++                        // own geometry. This does not publish the old resource.
++                        REBUILDS.lock().unwrap_or_else(|e| e.into_inner())
++                            .remember_models(crate::frame::current(), &priority_models);
++                        tracing::info!(?scene_tag, count = priority_models.len(), "bvh exact missing models prioritized");
++                    }
+                 }
+                 let mut chains: Vec<_> = missing.iter().filter_map(|at| {
+                     state.copy_origins.get(at).map(|copy| (*at, copy))
+                 }).collect();
+                 chains.sort_unstable_by_key(|(_, copy)| copy.serial);
+-                let mut shapes = BTreeSet::new();
+                 for (at, copy) in chains {
+                     let at_destination = state.build_origins.get(&at);
+                     let current = at_destination.filter(|entry| Some(entry.serial) == copy.source_serial);
+@@ -1548,20 +1558,6 @@ fn record_scene(
+                         generation_lost = ?copy.generation_lost, active_at_destination = current.is_some(),
+                         newer_direct = at_destination.is_some_and(|entry| entry.serial > copy.serial && entry.copies == 0),
+                         "bvh missing copy chain");
+-                    // A shape changes only scheduling. The next model still
+-                    // has to decode its own source correctly and pass its own fence.
+-                    if let Some(producer) = current
+-                        && rebuild_prefix.contains(&at) && !copy.aliased
+-                        && age.is_some_and(|age| age <= 2) && producer.copies == 1
+-                        && matches!(producer.evidence, BuildEvidence::BuildBudgetSpent)
+-                        && let Some(shape) = producer.shape
+-                    {
+-                        shapes.insert(shape);
+-                    }
+-                }
+-                if !shapes.is_empty() {
+-                    REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember_shapes(crate::frame::current(), &shapes);
+-                    tracing::info!(?scene_tag, shapes = shapes.len(), "bvh recurring source shapes prioritized");
+                 }
+             }
+             let budget_age: Vec<_> = origins.iter().filter(|origin| !origin.aliased
+@@ -1694,16 +1690,17 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn build_shape_priority_is_bounded_and_expires() {
++    fn build_priority_requires_the_address_and_input_shape_and_expires() {
+         let mut queue = RebuildQueue::default();
+-        let shapes = (0..200).collect();
+-        queue.remember_shapes(20, &shapes);
+-        assert_eq!(queue.priority_shapes.len(), SHAPE_PRIORITY_LIMIT);
+-        assert!(queue.wants_shape(21, 1));
+-        assert!(!queue.wants_shape(21, 190));
+-        assert!(!queue.wants_shape(21 + REQUEST_LIFETIME, 1));
+-        queue.remember_shapes(21 + REQUEST_LIFETIME, &BTreeSet::from([190]));
+-        assert!(queue.wants_shape(21 + REQUEST_LIFETIME, 190));
++        let models = (0..200).map(|shape| (4096, shape)).collect();
++        queue.remember_models(20, &models);
++        assert_eq!(queue.priority_models.len(), MODEL_PRIORITY_LIMIT);
++        assert!(queue.wants_model(21, 4096, 1));
++        assert!(!queue.wants_model(21, 8192, 1));
++        assert!(!queue.wants_model(21, 4096, 190));
++        assert!(!queue.wants_model(21 + REQUEST_LIFETIME, 4096, 1));
++        queue.remember_models(21 + REQUEST_LIFETIME, &BTreeSet::from([(4096, 190)]));
++        assert!(queue.wants_model(21 + REQUEST_LIFETIME, 4096, 190));
+     }
+ 
+     #[test]
+From b61e1c3d50a89094e6f38f3ab64decb3a85e6496 Mon Sep 17 00:00:00 2001
+From: VIctory Lab <lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:55:46 +0300
+Subject: [PATCH] Stage fenced clone extent verification for targeted
+ diagnostics
+
+
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+index 724d9e6e..c165278c 100644
+--- a/crates/victory-gpu/src/dxr/gpu_probe.rs
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -129,7 +129,6 @@ enum SceneWork {
+         requested: bool,
+         compaction: bool,
+         paced: bool,
+-        preferred: bool,
+         shape: Option<u64>,
+     },
+     Top(Inputs, u64, Extent),
+@@ -316,9 +315,8 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+             let requested = native_scene::wants_rebuild(desc.dest);
+             let compaction = !rehydrate && compaction_intent(&desc, answered);
+             let shape = input_key.filter(|_| prioritize);
+-            let preferred = counter.load(Relaxed) >= budget
+-                && shape.is_some_and(|shape| native_scene::wants_rebuild_model(desc.dest, shape));
+-            let paced = paced && (!prioritize || preferred);
++            let paced = paced && (!prioritize || (counter.load(Relaxed) >= budget
++                && shape.is_some_and(native_scene::wants_rebuild_shape)));
+             let limit = if builds >= 24 {
+                 Some(BuildEvidence::RecordingBatchFull)
+             } else if !requested && !compaction && !paced && counter.load(Relaxed) >= budget {
+@@ -329,7 +327,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+             if let Some(reason) = limit {
+                 work.push(SceneWork::Forget(desc.dest, span, reason, shape));
+             } else if let Some(samples) = samples(&geometry) {
+-                work.push(SceneWork::Bottom { samples, address: desc.dest, extent, requested, compaction, paced, preferred, shape });
++                work.push(SceneWork::Bottom { samples, address: desc.dest, extent, requested, compaction, paced, shape });
+                 builds += 1;
+             } else {
+                 work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::GeometryRejected, None));
+@@ -350,7 +348,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+         let mut changed = false;
+         for entry in work {
+             match entry {
+-                SceneWork::Bottom { samples, address: at, extent: span, requested, compaction, paced, preferred, shape } => {
++                SceneWork::Bottom { samples, address: at, extent: span, requested, compaction, paced, shape } => {
+                     let targeted = requested && native_scene::take_rebuild(at);
+                     let slot = if targeted { None } else {
+                         counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).ok()
+@@ -372,13 +370,6 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
+                     if targeted || slot.is_some() || supplemental {
+                         match record(list, state, &samples, Some((at, span, allocation_epoch)), credit) {
+                             Ok(()) => {
+-                                if preferred {
+-                                    static PREFERRED: AtomicU32 = AtomicU32::new(0);
+-                                    let count = PREFERRED.fetch_add(1, Relaxed) + 1;
+-                                    if count.is_power_of_two() {
+-                                        tracing::info!(count, "bvh exact missing models rebuilt");
+-                                    }
+-                                }
+                                 if supplemental && compact_credit {
+                                     static COPIES: AtomicU32 = AtomicU32::new(0);
+                                     let count = COPIES.fetch_add(1, Relaxed) + 1;
+diff --git a/crates/victory-gpu/src/dxr/native_bindings.rs b/crates/victory-gpu/src/dxr/native_bindings.rs
+index e3b9be8a..72872216 100644
+--- a/crates/victory-gpu/src/dxr/native_bindings.rs
++++ b/crates/victory-gpu/src/dxr/native_bindings.rs
+@@ -185,7 +185,7 @@ impl<Resource: Clone> Bindings<Resource> {
+             .map(|(&guest, entry)| (guest, entry.confirmed_bytes.is_some()))
+     }
+ 
+-    /// The typed compact may use at most the measured source allocation.
++    /// The typed copy may use at most the measured source allocation.
+     /// Hold that conservative range until the GPU gives the exact size.
+     /// If the upper bound overlaps another binding, leave it provisional.
+     pub(super) fn prepare_compact_extent(&mut self, destination: u64, source: u64) -> Option<CompactPending> {
+@@ -507,6 +507,27 @@ mod tests {
+         assert_eq!(table.snapshot_with_proof(), [(source, 10, true)]);
+     }
+ 
++    #[test]
++    fn a_pending_clone_can_prove_its_own_untouched_extent() {
++        let source = 0x1_0000_1000;
++        let copy = source + 4096;
++        let mut table = Bindings::new();
++        let source_build = table.reserve(source, Extent::CopyBound(1024)).unwrap();
++        assert!(table.copy_structure(copy, source, false, 8));
++        let proof = table.prepare_compact_extent(copy, source).unwrap();
++        table.forget_range(copy + 640, 128);
++        assert!(table.ready(copy).is_none());
++        assert!(source_build.publish(1));
++        assert!(table.confirm_compact_extent(copy, &proof, 512));
++        assert_eq!(table.exact_ready(copy), Some(&1));
++
++        assert!(table.copy_structure(copy, source, false, 8));
++        let overtaken = table.prepare_compact_extent(copy, source).unwrap();
++        assert!(table.reserve(copy, Extent::Confirmed(256)).unwrap().publish(2));
++        assert!(!table.confirm_compact_extent(copy, &overtaken, 512));
++        assert_eq!(table.exact_ready(copy), Some(&2));
++    }
++
+     #[test]
+     fn a_whole_answered_copy_waits_for_the_original_submission() {
+         let mut table = Bindings::new();
+diff --git a/crates/victory-gpu/src/dxr/native_scene.rs b/crates/victory-gpu/src/dxr/native_scene.rs
+index 1fd1a65e..93ce500b 100644
+--- a/crates/victory-gpu/src/dxr/native_scene.rs
++++ b/crates/victory-gpu/src/dxr/native_scene.rs
+@@ -27,7 +27,7 @@ const LIVE_FRAME_SPACING: u64 = 96;
+ const REQUESTS_PER_SCENE: usize = 1024;
+ const REQUEST_LIFETIME: u64 = 240;
+ const REBUILDS_PER_FRAME: u32 = 16;
+-const MODEL_PRIORITY_LIMIT: usize = 128;
++const SHAPE_PRIORITY_LIMIT: usize = 128;
+ const MAX_COPY_DESTINATIONS: usize = 65_536;
+ const MAX_BUILD_ORIGINS: usize = 65_536;
+ pub(crate) const PROFILED_RAY_PASSES: [&str; 6] = [
+@@ -46,7 +46,7 @@ static REBUILDS: LazyLock<Mutex<RebuildQueue>> = LazyLock::new(|| Mutex::new(Reb
+ #[derive(Default)]
+ struct RebuildQueue {
+     requested: HashMap<u64, u64>,
+-    priority_models: HashMap<(u64, u64), u64>,
++    priority_shapes: HashMap<u64, u64>,
+     frame: u64,
+     builds: u32,
+ }
+@@ -65,17 +65,17 @@ impl RebuildQueue {
+         }
+     }
+ 
+-    fn remember_models(&mut self, frame: u64, models: &BTreeSet<(u64, u64)>) {
+-        self.priority_models.retain(|_, until| *until >= frame);
+-        for &key in models {
+-            if self.priority_models.len() < MODEL_PRIORITY_LIMIT || self.priority_models.contains_key(&key) {
+-                self.priority_models.insert(key, frame.saturating_add(REQUEST_LIFETIME));
++    fn remember_shapes(&mut self, frame: u64, shapes: &BTreeSet<u64>) {
++        self.priority_shapes.retain(|_, until| *until >= frame);
++        for &shape in shapes {
++            if self.priority_shapes.len() < SHAPE_PRIORITY_LIMIT || self.priority_shapes.contains_key(&shape) {
++                self.priority_shapes.insert(shape, frame.saturating_add(REQUEST_LIFETIME));
+             }
+         }
+     }
+ 
+-    fn wants_model(&self, frame: u64, address: u64, shape: u64) -> bool {
+-        self.priority_models.get(&(address, shape)).is_some_and(|&until| until >= frame)
++    fn wants_shape(&self, frame: u64, shape: u64) -> bool {
++        self.priority_shapes.get(&shape).is_some_and(|&until| until >= frame)
+     }
+ 
+     fn wants(&self, frame: u64, address: u64) -> bool {
+@@ -101,8 +101,8 @@ pub(super) fn shape_priority_enabled() -> bool {
+     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_BVH_PRIORITIZED_BUILDS").is_some_and(|value| value == "1"))
+ }
+ 
+-pub(super) fn wants_rebuild_model(address: u64, shape: u64) -> bool {
+-    REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).wants_model(crate::frame::current(), address, shape)
++pub(super) fn wants_rebuild_shape(shape: u64) -> bool {
++    REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).wants_shape(crate::frame::current(), shape)
+ }
+ 
+ pub(super) fn wants_rebuild(address: u64) -> bool {
+@@ -639,6 +639,7 @@ enum AliasRemoval {
+ struct CopyOrigin {
+     serial: u64,
+     frame: u64,
++    mode: u32,
+     source_serial: Option<u64>,
+     source: u64,
+     aliased: bool,
+@@ -786,6 +787,7 @@ pub(crate) fn copy_addresses(list: Option<&HostList>, to: u64, from: u64, bytes:
+ 
+ pub(crate) struct CompactCheck {
+     destination: u64,
++    mode: u32,
+     flight: Arc<Mutex<Flight<CompactPending>>>,
+     live_credit: std::sync::atomic::AtomicBool,
+ }
+@@ -891,7 +893,7 @@ pub(crate) fn flush_compact_checks(list: &HostList, checks: Vec<CompactCheck>) {
+                     state.generation = state.generation.wrapping_add(1);
+                 }
+             }
+-            tracing::info!(kind, bytes, reason = details as u32, updateable = (details >> 32) != 0,
++            tracing::info!(mode = check.mode, kind, bytes, reason = details as u32, updateable = (details >> 32) != 0,
+                 had_ticket, narrowed, confirmed, "bvh compact destination read after copy");
+         }
+     });
+@@ -907,15 +909,24 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+     let epoch = allocation_epoch();
+     crate::list::external(this, Box::new(move |list, _| {
+         const MAX_CHECKS: u32 = 1024;
++        const MAX_CLONE_CHECKS: u32 = 256;
+         const MAX_LIVE_CHECKS: u32 = 64;
+         static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+-        let initial = mode == 1 && ATTEMPTS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_CHECKS).then_some(n + 1)).is_ok();
+-        let live_credit = mode == 1 && !initial && ledger().bindings.ready(from).is_some()
++        static CLONE_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
++        static VERIFY_CLONE: OnceLock<bool> = OnceLock::new();
++        let clone = mode == 0 && *VERIFY_CLONE.get_or_init(|| crate::switch::on("VICTORY_BVH_VERIFY_CLONE"));
++        let (attempts, limit) = if clone { (&CLONE_ATTEMPTS, MAX_CLONE_CHECKS) } else { (&ATTEMPTS, MAX_CHECKS) };
++        let verify = mode == 1 || clone;
++        let initial = verify && attempts.fetch_update(Relaxed, Relaxed, |n| (n < limit).then_some(n + 1)).is_ok();
++        let live_credit = verify && !initial && {
++            let state = ledger();
++            state.bindings.ready(from).is_some() && (!clone || state.bindings.exact_ready(from).is_none())
++        }
+             && LIVE_COMPACT_CHECKS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_LIVE_CHECKS).then_some(n + 1)).is_ok();
+         let submitted_proof = if initial || live_credit {
+             let flight = Arc::new(Mutex::new(Flight::Unsent));
+             list.check_bvh_compact_at_close(CompactCheck {
+-                destination: to, flight: flight.clone(), live_credit: std::sync::atomic::AtomicBool::new(live_credit),
++                destination: to, mode, flight: flight.clone(), live_credit: std::sync::atomic::AtomicBool::new(live_credit),
+             });
+             Some(flight)
+         } else {
+@@ -956,6 +967,7 @@ pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u6
+                     state.copy_origins.insert(to, CopyOrigin {
+                         serial,
+                         frame: crate::frame::current(),
++                        mode,
+                         source_serial: source_build.map(|entry| entry.serial),
+                         source: from, aliased,
+                         source_build: source_build.map(|entry| entry.evidence),
+@@ -1511,13 +1523,24 @@ fn record_scene(
+             let rebuild_prefix: HashSet<_> = requests.iter().take(REQUESTS_PER_SCENE).copied().collect();
+             let origins: Vec<_> = missing.iter().filter_map(|at| state.copy_origins.get(at)).collect();
+             if shape_priority_enabled() {
++                let mut provisional = [0usize; 3];
++                for (slot, (at, _, exact)) in entries.iter().enumerate() {
++                    if *exact || !used.get(slot / 64).is_some_and(|word| word & (1 << (slot % 64)) != 0) {
++                        continue;
++                    }
++                    let kind = state.copy_origins.get(at).filter(|copy| copy.aliased && copy.removed.is_none()
++                        && state.build_origins.get(at).is_some_and(|origin| origin.copies != 0 && copy.source_serial == Some(origin.serial)))
++                        .map_or(2, |copy| copy.mode as usize);
++                    provisional[kind] += 1;
++                }
++                tracing::info!(?scene_tag, stale, clone = provisional[0], compact = provisional[1], other = provisional[2],
++                    "bvh provisional model origins");
+                 if submitted_once && let Some(submitted) = origins_at_submit.get() {
+                     let mut known = 0;
+                     let mut replaced = 0;
+                     let mut budgeted = 0;
+                     let mut budgeted_replaced = 0;
+                     let mut budgeted_copied = 0;
+-                    let mut priority_models = BTreeSet::new();
+                     for &at in missing_hits.keys() {
+                         let Ok(index) = submitted.binary_search_by_key(&at, |entry| entry.0) else { continue };
+                         let origin = submitted[index].1;
+@@ -1528,36 +1551,41 @@ fn record_scene(
+                             budgeted += 1;
+                             budgeted_replaced += usize::from(changed);
+                             budgeted_copied += usize::from(origin.copies != 0);
+-                            if !changed && origin.copies == 0 && let Some(shape) = origin.shape {
+-                                priority_models.insert((at, shape));
+-                            }
+                         }
+                     }
+                     tracing::info!(?scene_tag, stale, distinct_misses = sampled_unique, known, replaced,
+                         budgeted, budgeted_replaced, budgeted_copied, "bvh missing build origins at scene submission");
+-                    if !priority_models.is_empty() {
+-                        // The next producer must match both fields and decode its
+-                        // own geometry. This does not publish the old resource.
+-                        REBUILDS.lock().unwrap_or_else(|e| e.into_inner())
+-                            .remember_models(crate::frame::current(), &priority_models);
+-                        tracing::info!(?scene_tag, count = priority_models.len(), "bvh exact missing models prioritized");
+-                    }
+                 }
+                 let mut chains: Vec<_> = missing.iter().filter_map(|at| {
+                     state.copy_origins.get(at).map(|copy| (*at, copy))
+                 }).collect();
+                 chains.sort_unstable_by_key(|(_, copy)| copy.serial);
++                let mut shapes = BTreeSet::new();
+                 for (at, copy) in chains {
+                     let at_destination = state.build_origins.get(&at);
+                     let current = at_destination.filter(|entry| Some(entry.serial) == copy.source_serial);
+                     let age = copy.source_build_age;
+                     let reason = copy.source_build;
+-                    tracing::info!(?scene_tag, stale, copy = copy.serial, copy_frame = copy.frame,
++                    tracing::info!(?scene_tag, stale, mode = copy.mode, copy = copy.serial, copy_frame = copy.frame,
+                         producer = ?copy.source_serial, ?age, ?reason,
+                         aliased = copy.aliased, removed = ?copy.removed,
+                         generation_lost = ?copy.generation_lost, active_at_destination = current.is_some(),
+                         newer_direct = at_destination.is_some_and(|entry| entry.serial > copy.serial && entry.copies == 0),
+                         "bvh missing copy chain");
++                    // A shape changes only scheduling. The next model still
++                    // has to decode its own source correctly and pass its own fence.
++                    if let Some(producer) = current
++                        && rebuild_prefix.contains(&at) && !copy.aliased
++                        && age.is_some_and(|age| age <= 2) && producer.copies == 1
++                        && matches!(producer.evidence, BuildEvidence::BuildBudgetSpent)
++                        && let Some(shape) = producer.shape
++                    {
++                        shapes.insert(shape);
++                    }
++                }
++                if !shapes.is_empty() {
++                    REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember_shapes(crate::frame::current(), &shapes);
++                    tracing::info!(?scene_tag, shapes = shapes.len(), "bvh recurring source shapes prioritized");
+                 }
+             }
+             let budget_age: Vec<_> = origins.iter().filter(|origin| !origin.aliased
+@@ -1690,17 +1718,16 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn build_priority_requires_the_address_and_input_shape_and_expires() {
++    fn build_shape_priority_is_bounded_and_expires() {
+         let mut queue = RebuildQueue::default();
+-        let models = (0..200).map(|shape| (4096, shape)).collect();
+-        queue.remember_models(20, &models);
+-        assert_eq!(queue.priority_models.len(), MODEL_PRIORITY_LIMIT);
+-        assert!(queue.wants_model(21, 4096, 1));
+-        assert!(!queue.wants_model(21, 8192, 1));
+-        assert!(!queue.wants_model(21, 4096, 190));
+-        assert!(!queue.wants_model(21 + REQUEST_LIFETIME, 4096, 1));
+-        queue.remember_models(21 + REQUEST_LIFETIME, &BTreeSet::from([(4096, 190)]));
+-        assert!(queue.wants_model(21 + REQUEST_LIFETIME, 4096, 190));
++        let shapes = (0..200).collect();
++        queue.remember_shapes(20, &shapes);
++        assert_eq!(queue.priority_shapes.len(), SHAPE_PRIORITY_LIMIT);
++        assert!(queue.wants_shape(21, 1));
++        assert!(!queue.wants_shape(21, 190));
++        assert!(!queue.wants_shape(21 + REQUEST_LIFETIME, 1));
++        queue.remember_shapes(21 + REQUEST_LIFETIME, &BTreeSet::from([190]));
++        assert!(queue.wants_shape(21 + REQUEST_LIFETIME, 190));
+     }
+ 
+     #[test]

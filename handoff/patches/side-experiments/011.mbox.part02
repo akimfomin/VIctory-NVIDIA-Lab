@@ -1,0 +1,236 @@
++        .chunks(2)
++        .map(|p| {
++            [
++                p[0][0] | p[1][0] << 16,
++                p[0][1] | p[1][1] << 16,
++                p[0][2] | p[1][2] << 16,
++                0,
++            ]
++        })
++        .collect();
++    let halves = |x: u32| [x & 0xFFFF, x >> 16];
++    let pk: [(&str, u8, Model, bool); 3] = [
++        ("v_pk_add_f16", 0x0F, |i| add_model(i[0], i[1], true), false),
++        ("v_pk_mul_f16", 0x10, |i| mul_model(i[0], i[1]), false),
++        (
++            "v_pk_fma_f16",
++            0x0E,
++            |i| fma_model(i[0], i[1], i[2], true),
++            true,
++        ),
++    ];
++    for (name, op, model, is_fused) in pk {
++        let shader = with_native16(true, || {
++            build_valu_cs(&vop3p(op, 0, vgpr(1), vgpr(2), vgpr(3)))
++        });
++        let devices = if is_fused { &hardware } else { &all };
++        if devices.is_empty() {
++            continue;
++        }
++        run_cases_on(&shader, &packed, devices, |backend, _, i, got| {
++            let [a, b, c] = [halves(i[0]), halves(i[1]), halves(i[2])];
++            let want = model([a[0], b[0], c[0], 0]) | model([a[1], b[1], c[1], 0]) << 16;
++            assert_eq!(
++                got, want,
++                "{backend}: {name}({:08x}, {:08x}, {:08x})",
++                i[0], i[1], i[2]
++            );
++        });
++    }
++}
++
++/// Minima, maxima, medians and the clamp natively give what the f32 path
++/// gives (exact either way), NaN for NaN, over zeros of both signs,
++/// denormals, infinities, NaNs and ordinary numbers.
++#[test]
++fn native_f16_min_max_med3_and_clamp_match_the_f32_path() {
++    let devices = native_devices(&[("hardware", false), ("warp", true)]);
++    if devices.is_empty() {
++        return;
++    }
++    let values = [
++        0u32, 0x8000, 0x3C00, 0xBC00, 0x0001, 0x8001, 0x7C00, 0xFC00, 0x7E00, 0x7BFF, 0x3555,
++    ];
++    let mut pairs = Vec::new();
++    for &a in &values {
++        for &b in &values {
++            pairs.push([a, b, 0x4000, 0]);
++        }
++    }
++    let mut triples = Vec::new();
++    for &a in &values[..7] {
++        for &b in &values[..7] {
++            for &c in &[0x8000u32, 0x3C00, 0x7E00, 0x0001] {
++                triples.push([a, b, c, 0]);
++            }
++        }
++    }
++    let cases: [(&str, Vec<u32>, &Vec<[u32; 4]>); 7] = [
++        ("v_max_f16", vec![vop2(0x39, 0, vgpr(1), 2)], &pairs),
++        ("v_min_f16", vec![vop2(0x3A, 0, vgpr(1), 2)], &pairs),
++        (
++            "v_max3_f16",
++            vop3(0x354, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
++            &triples,
++        ),
++        (
++            "v_min3_f16",
++            vop3(0x351, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
++            &triples,
++        ),
++        (
++            "v_med3_f16",
++            vop3(0x357, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
++            &triples,
++        ),
++        (
++            "v_pk_max_f16",
++            vop3p(0x12, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
++            &pairs,
++        ),
++        (
++            "v_pk_min_f16",
++            vop3p(0x11, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
++            &pairs,
++        ),
++    ];
++    let same = |x: u32, y: u32| x == y || is_f16_nan(x as u16) && is_f16_nan(y as u16);
++    for (name, body, inputs) in cases {
++        let packed = name.starts_with("v_pk_");
++        // The packed forms get the same operands in both halves.
++        let inputs: Vec<[u32; 4]> = if packed {
++            inputs.iter().map(|i| i.map(|x| x | x << 16)).collect()
++        } else {
++            inputs.clone()
++        };
++        let mut outs = Vec::new();
++        for native in [false, true] {
++            let shader = with_native16(native, || build_valu_cs(&body));
++            let mut got = Vec::new();
++            run_cases_on(&shader, &inputs, &devices, |_, _, _, r| got.push(r));
++            outs.push(got);
++        }
++        for (k, (&f32_path, &native)) in outs[0].iter().zip(&outs[1]).enumerate() {
++            let i = inputs[k % inputs.len()];
++            for half in 0..if packed { 2 } else { 1 } {
++                let (x, y) = (
++                    f32_path >> (16 * half) & 0xFFFF,
++                    native >> (16 * half) & 0xFFFF,
++                );
++                assert!(
++                    same(x, y),
++                    "{name}({:04x}, {:04x}, {:04x}): f32 path {x:04x}, native {y:04x}",
++                    i[0],
++                    i[1],
++                    i[2]
++                );
++            }
++        }
++    }
++    // The clamp: +0 for NaN and for anything not above zero, 1 for anything
++    // from 1 up (v_add_f16 with clamp, VOP3).
++    let shader = with_native16(true, || {
++        build_valu_cs(&vop3_mod(0x132, 0, vgpr(1), vgpr(2), 128, 0, 0, 0, true))
++    });
++    run_cases_on(&shader, &pairs, &devices, |backend, _, i, got| {
++        let sum = if is_f16_nan(i[0] as u16)
++            || is_f16_nan(i[1] as u16)
++            || (i[0] | i[1]) & 0x7FFF == 0x7C00
++        {
++            None
++        } else {
++            Some(add_model(i[0], i[1], true))
++        };
++        let want = match sum {
++            None => None,
++            Some(r) if r & 0x8000 != 0 || r & 0x7FFF > 0x7C00 => Some(0),
++            Some(r) if r >= 0x3C00 => Some(0x3C00),
++            Some(r) => Some(r),
++        };
++        if let Some(want) = want {
++            assert_eq!(
++                got & 0xFFFF,
++                want,
++                "{backend}: clamp(v_add_f16({:04x}, {:04x}))",
++                i[0],
++                i[1]
++            );
++        } else {
++            // A NaN or infinite sum: within [0, 1] either way.
++            assert!(
++                got & 0xFFFF <= 0x3C00,
++                "{backend}: clamp(v_add_f16({:04x}, {:04x})) = {got:04x}",
++                i[0],
++                i[1]
++            );
++        }
++    });
++}
++
++/// Whether a lowered program declares native 16-bit operations (`SFI0`).
++fn declares_native16(shader: &HostShader) -> bool {
++    let c = crate::dxbc::Container::parse(&shader.dxil).expect("a container");
++    let sfi0 = c.part(crate::dxbc::FourCC::SFI0).expect("SFI0");
++    u64::from_le_bytes(sfi0.data[..8].try_into().expect("8 bytes")) & 0x4_0000 != 0
++}
++
++/// `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), mode`: the f16 round mode.
++const fn set_round16(mode: u32) -> [u32; 2] {
++    [0xBA80_0881, mode]
++}
++
++/// Native 16-bit operations are declared exactly where `half` is used, and
++/// a program that rounds 16-bit results toward zero keeps them in f32
++/// (`half` rounds to nearest), with the result rounded toward zero.
++#[test]
++fn native_16bit_operations_are_declared_where_used_and_toward_zero_stays_in_f32() {
++    let add = vec![vop2(0x32, 0, vgpr(1), 2)];
++    let pk_fma = vop3p(0x0E, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec();
++    let cvt = vec![vop1(0x0A, 0, vgpr(1))];
++    let mut rtz = set_round16(3).to_vec();
++    rtz.extend(&add);
++    for (what, body, native) in [
++        ("add", &add, true),
++        ("pk_fma", &pk_fma, true),
++        ("cvt", &cvt, false),
++        ("toward zero", &rtz, false),
++    ] {
++        assert!(
++            !declares_native16(&with_native16(false, || build_valu_cs(body))),
++            "{what}: f32 path"
++        );
++        assert_eq!(
++            declares_native16(&with_native16(true, || build_valu_cs(body))),
++            native,
++            "{what}"
++        );
++    }
++    let devices = native_devices(&[("hardware", false), ("warp", true)]);
++    if devices.is_empty() {
++        return;
++    }
++    let shader = with_native16(true, || build_valu_cs(&rtz));
++    let (a, b) = (
++        random_halves(96, 0x1234_5678),
++        random_halves(96, 0x8765_4321),
++    );
++    let inputs: Vec<[u32; 4]> = a.iter().zip(&b).map(|(&a, &b)| [a, b, 0, 0]).collect();
++    run_cases_on(&shader, &inputs, &devices, |backend, _, i, got| {
++        // The f32 path: the sum rounded to f32 (to nearest), then that toward
++        // zero, which differs from the exact sum's where a far smaller
++        // operand is lost in f32.
++        let f = (f64::from(f16_to_f32(i[0] as u16)) + f64::from(f16_to_f32(i[1] as u16))) as f32;
++        let want = round16(
++            (f64::from(f) * 2f64.powi(48)) as i128,
++            false,
++            f.is_sign_negative(),
++        );
++        assert_eq!(
++            got & 0xFFFF,
++            want,
++            "{backend}: toward zero v_add_f16({:04x}, {:04x})",
++            i[0],
++            i[1]
++        );
++    });
++}

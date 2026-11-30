@@ -1,0 +1,171 @@
+From 635f74951db0d722977941c4bb7738101d6c766c Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:18:16 +0300
+Subject: [PATCH] Skip the range epoch scan for a verified current page
+
+(cherry picked from commit d07fa7511345c66b5211218c411b6062f8ef0e71)
+
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index fcc81ca3..f008cd28 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -6346,7 +6346,7 @@ impl Shadow {
+         {
+             return false;
+         }
+-        let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
++        let same = crate::watch::nothing_new_single(from, to, start / PAGE, &self.copied, || self.ranged_lockfree(from, to));
+         #[cfg(feature = "diagnostics")]
+         if same {
+             use crate::copystat::{C, add};
+@@ -6407,7 +6407,7 @@ impl Shadow {
+         {
+             return false;
+         }
+-        let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
++        let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, || self.ranged_lockfree(from, to));
+         #[cfg(feature = "diagnostics")]
+         if same {
+             use crate::copystat::{C, add};
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 18b26ed9..de19ad13 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -289,6 +289,20 @@ impl PageEpochs {
+         leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+     }
+ 
++    fn current_with_range(
++        &self,
++        first: usize,
++        last: usize,
++        taken: &[std::sync::atomic::AtomicU64],
++        ranged: impl FnOnce() -> u64,
++    ) -> bool {
++        // A fully copied page is sufficient and needs no SeqLock scan.
++        // When it is insufficient, read the epochs again after the range
++        // proof, so writes concurrent with that scan still invalidate it.
++        (last == first + 1 && self.all_within(first, last, taken, 0))
++            || self.all_within(first, last, taken, ranged())
++    }
++
+     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
+         use std::sync::atomic::Ordering::Acquire;
+         if last > Self::MAX_PAGES {
+@@ -1373,7 +1387,7 @@ pub(crate) fn nothing_new_with(
+     end: usize,
+     base: usize,
+     copied_at: &[std::sync::atomic::AtomicU64],
+-    ranged: u64,
++    ranged: impl FnOnce() -> u64,
+ ) -> bool {
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     let known = published(start, end);
+@@ -1388,7 +1402,7 @@ pub(crate) fn nothing_new_with(
+     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+         return false;
+     };
+-    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
++    WRITTEN_EPOCHS.current_with_range(first, last, taken, ranged)
+ }
+ 
+ /// Zero-allocation single-range lock-free [`nothing_new_with`]: skips [`JOURNAL`]
+@@ -1399,7 +1413,7 @@ pub(crate) fn nothing_new_single(
+     end: usize,
+     base: usize,
+     copied_at: &[std::sync::atomic::AtomicU64],
+-    ranged: u64,
++    ranged: impl FnOnce() -> u64,
+ ) -> bool {
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     let known = published(start, end);
+@@ -1414,7 +1428,7 @@ pub(crate) fn nothing_new_single(
+     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+         return false;
+     };
+-    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
++    WRITTEN_EPOCHS.current_with_range(first, last, taken, ranged)
+ }
+ 
+ /// [`nothing_new_all`]'s test of one range past the bits, `taken` cut to pages `first..last`.
+@@ -4337,6 +4351,21 @@ mod parts_tests {
+         assert_eq!(j.parts_since(9, 5), 0b100);
+     }
+ 
++    #[test]
++    fn copied_page_skips_the_range_proof_and_rereads_after_fallback() {
++        use std::sync::atomic::AtomicU64;
++        let table = PageEpochs::new();
++        let taken = [AtomicU64::new(5)];
++        table.set(102, 5);
++        assert!(table.current_with_range(102, 103, &taken, || panic!("page alone is current")));
++        table.set(102, 6);
++        assert!(table.current_with_range(102, 103, &taken, || 6));
++        assert!(!table.current_with_range(102, 103, &taken, || {
++            table.set(102, 7);
++            6
++        }));
++    }
++
+     #[test]
+     fn page_epochs_checks_single_and_multi_page_ranges() {
+         use std::sync::atomic::AtomicU64;
+@@ -5614,7 +5643,7 @@ mod tests {
+         assert!(asked(start + PAGE, start + 2 * PAGE).is_some());
+         // A copy that took its pages at `first` holds all of it.
+         let at_first = [first; 4].map(std::sync::atomic::AtomicU64::new);
+-        assert!(nothing_new_single(start, start + len, start / PAGE, &at_first, 0));
++        assert!(nothing_new_single(start, start + len, start / PAGE, &at_first, || 0));
+ 
+         // Bytes 0x1100..0x2100 of the second page: its parts 1 and 2.
+         owner_wrote(start + PAGE + 0x1100, 0x1000);
+@@ -5624,9 +5653,9 @@ mod tests {
+         assert_eq!(page, start / PAGE + 1);
+         assert!(first < write && write < second);
+         assert_eq!(parts_written(&[(page, first)]), [0b110]);
+-        assert!(!nothing_new_single(start, start + len, start / PAGE, &at_first, 0));
++        assert!(!nothing_new_single(start, start + len, start / PAGE, &at_first, || 0));
+         let at_second = [second; 4].map(std::sync::atomic::AtomicU64::new);
+-        assert!(nothing_new_single(start, start + len, start / PAGE, &at_second, 0));
++        assert!(nothing_new_single(start, start + len, start / PAGE, &at_second, || 0));
+ 
+         // A write across two pages is told of both; a range that is only
+         // partly owned is not owned.
+From 710d7d982505068bc3ea777207a9c98301d4e91d Mon Sep 17 00:00:00 2001
+From: andrewpozdnakov7-jpg <andrewpozdnakov7-jpg@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:39:23 +0200
+Subject: [PATCH] Skip unused raw twins for cached list views
+
+(cherry picked from commit 6cf5ea7d59f76430a6e1c6ec91d262198cca8ff4)
+(cherry picked from commit 5d9476af60afb2b835d95b6413439d27ab87275a)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 405b15da..11d2f5df 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -5001,8 +5001,11 @@ impl HostHeap {
+             if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                 return None;
+             }
+-            let twin = twinned(&view);
+-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
++            // List views can be reused across heaps. Only make a twin when
++            // the shader translator can address the host's twin region.
++            let twin_slot = (victory_shader::emit::raw_views() != 0).then(|| views.slot(at + 1));
++            let twin = twin_slot.is_some() && twinned(&view);
++            let kept = make_twinned(&view, views.slot(at), twin_slot)?;
+             let stride_word = view_stride_word(&view);
+             let listed = Listed {
+                 kind: crate::draw::view_kind(&view),
+@@ -9870,6 +9873,11 @@ void main() {
+         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
+         assert!(heap.make_listed(0x1234, rec, s0).is_some());
+         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
++        LIST_VIEWS.with(|views| {
++            let views = views.borrow();
++            let entry = &views.as_ref().unwrap().made[&rec];
++            assert_eq!(entry.twin, victory_shader::emit::raw_views() != 0);
++        });
+         heap.make_null(s0 + 3);
+         assert_eq!(read_stride(s0 + 3), 0);
+         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());

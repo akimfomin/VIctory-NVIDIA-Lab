@@ -1,0 +1,36 @@
+name: Synthetic RT ledger tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/check-native-bindings.py
+      - .github/workflows/rt-ledger-test.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ledger:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Run games-free native ledger tests
+        shell: bash
+        env:
+          RUNNER_REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init runner
+          git -C runner fetch --depth=1 https://github.com/akimfomin/VIctory-NVIDIA-Lab.git "$RUNNER_REVISION"
+          git -C runner checkout --detach FETCH_HEAD
+          git init rt
+          git -C rt fetch --depth=1 https://github.com/akimfomin/VIctory-NVIDIA-Lab.git 906e562444149fc92aab16498467929c35c6dd8d
+          git -C rt checkout --detach FETCH_HEAD
+          rustc --version
+          python runner/tools/check-native-bindings.py rt

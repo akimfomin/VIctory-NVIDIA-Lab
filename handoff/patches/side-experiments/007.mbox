@@ -1,0 +1,104 @@
+From beb3b869c2068cb39d1c9627f42f70b0c05d5d49 Mon Sep 17 00:00:00 2001
+From: FIocker <4461558+FIocker@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:24:58 +0100
+Subject: [PATCH] Keep folded EXEC branches converged across scalar mask
+ restores
+
+Detect scalar writes that can reactivate lanes, including saved masks and whole-quad expansion. Cover the production folded path with a synthetic skip-and-restore shader.
+
+Co-Authored-By: Codex <contributor@users.noreply.github.com>
+(cherry picked from commit e89a50085b71e1c60da3397e0a4fe9ceea05f938)
+(cherry picked from commit 723050235ccea31e92ba4b42687ea777b417abd9)
+(cherry picked from commit d0856370ae021b35069e2899583a970d9bf9f941)
+
+diff --git a/crates/victory-shader/src/emit/folded_tests.rs b/crates/victory-shader/src/emit/folded_tests.rs
+index dc63d212..9bb2735c 100644
+--- a/crates/victory-shader/src/emit/folded_tests.rs
++++ b/crates/victory-shader/src/emit/folded_tests.rs
+@@ -1144,3 +1144,41 @@ fn emit_strict_prefers_exact_wave32_over_fold_and_defers_over_255_vgpr_fold() {
+         "program whose folded form exceeds 255 host regs should not eagerly fold ahead of local waves"
+     );
+ }
++
++/// An EXEC skip is taken by the console wave. A nonempty mask must reach
++/// its body, which restores EXEC before writing to all 64 lanes.
++fn restore_saved_exec_shader() -> HostShader {
++    let mut c = Code::default();
++    c.a.vop1("v_mov_b32", 2, int(100));
++    c.a.sop1("s_mov_b64", 12, sgpr(EXEC));
++    c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
++    c.branch("s_cbranch_execz", "skip");
++    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
++    c.a.vop1("v_mov_b32", 2, int(200));
++    c.label("skip");
++    c.a.sop1("s_mov_b64", EXEC, sgpr(12));
++    c.vop2("v_lshlrev_b32", 5, int(2), 0);
++    c.store(2, 5, 0);
++
++    let program = native(&c.words(), 64, 0);
++    assert!(super::widens_exec(&program));
++    let container = crate::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
++    super::folded(&container, &program, false).expect("production folded lowering")
++}
++
++#[test]
++fn restore_saved_exec_lowers_with_wave_wide_control() {
++    let mut shader = restore_saved_exec_shader();
++    if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        validator.validate(&mut shader.dxil).expect("valid folded DXIL");
++    }
++}
++
++#[test]
++fn restore_saved_exec_reactivates_skipped_lanes() {
++    let shader = restore_saved_exec_shader();
++    for (active, expected) in [(0, 100), (1, 200), (33, 200), (64, 200)] {
++        let Some(out) = run(&shader, &[active], 64) else { return };
++        assert_eq!(out, vec![expected; 64], "guest EXEC had {active} active lanes");
++    }
++}
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 2370e0c6..9abf43dc 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -1364,18 +1364,22 @@ pub(crate) fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) ->
+     (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
+ }
+ 
+-/// Whether the console code sets EXEC to every lane (`s_or_saveexec_b64 s[0:1], -1`,
+-/// `s_mov_b64 exec, -1`): lanes that left come back.
++/// A scalar write to EXEC can reactivate lanes that took an EXEC branch.
++/// The two save forms below only intersect the current mask.
+ fn widens_exec(native: &NativeProgram) -> bool {
+-    use crate::gfx10::{Fields, Operand};
++    use crate::gfx10::Fields;
++    use crate::ir::Reg;
++
+     let code = native.patched_code();
+     let Ok(list) = crate::gfx10::decode(&code) else { return false };
+-    list.iter().any(|i| {
+-        let Some(name) = i.name() else { return false };
+-        let Fields::Sop { dst, src, .. } = i.fields(true) else { return false };
+-        // (-1 is the inline constant 193)
+-        src.iter().any(|s| matches!(s, Operand::Const(193)))
+-            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
++    list.iter().any(|inst| {
++        if !matches!(inst.fields(true), Fields::Sop { .. })
++            || matches!(inst.name(), Some("s_and_saveexec_b64" | "s_andn1_saveexec_b64"))
++        {
++            return false;
++        }
++        ir::machine_effects(inst, true, native.vgprs)
++            .is_some_and(|(_, writes)| writes.contains(&Reg::S(126)) || writes.contains(&Reg::S(127)))
+     })
+ }
+ 
+@@ -1469,7 +1473,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
+     // branches wave-wide. So does one whose lanes would decide them on conditions over both
+     // halves' compares too large to follow.
+     let st = if widens_exec(native) {
+-        wide_exec("EXEC set to every lane again")
++        wide_exec("scalar instructions can reactivate EXEC lanes")
+     } else {
+         match structure::structure(&p) {
+             Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_exec("lane conditions too large"),

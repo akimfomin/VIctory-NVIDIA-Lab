@@ -1,0 +1,839 @@
+From 906e562444149fc92aab16498467929c35c6dd8d Mon Sep 17 00:00:00 2001
+From: PortBridge <201861029+akimfomin@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 03:35:22 +0000
+Subject: [PATCH] Import experimental hardware RT source at 98b744ef
+
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 0ecb97c6..0ac7266b 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -2773,7 +2773,7 @@ mod safety_tests {
+         if crate::memory::ready(
+             &list,
+             host_heap,
+-            &[],
++            crate::memory::Sources::Addresses(&[]),
+             &[],
+             &[],
+             crate::memory::Use::Reads,
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 405b15da..8f75aa02 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -2969,6 +2969,12 @@ impl HostHeap {
+         Self::new_with(sampler, count, None, dynamic_slots_override())
+     }
+ 
++    /// The decoder can run on a title list before it has set a view heap.
++    pub(crate) fn for_dxr_probe() -> Option<Self> {
++        let slots = crate::memory::COPIES + 1;
++        Self::new_with(false, 1, Some(slots + 1), Some(slots))
++    }
++
+     fn new_with(
+         sampler: bool,
+         count: u32,
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 9bf48809..bcfd2180 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2397,10 +2397,7 @@ impl State {
+         compute: bool,
+         use_: crate::memory::Use,
+     ) -> Option<crate::memory::Ready> {
+-        let heap = match self.heaps[0] {
+-            0 => None,
+-            h => crate::descriptor::heap(h as This).host(),
+-        }?;
++        let heap = self.view_heap()?;
+         let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+         // (What it may write: its root views of unordered access.)
+         let written: Vec<u64> = t
+@@ -2426,7 +2423,16 @@ impl State {
+                 addresses.push(self.view_address(compute, u.slot, u.dword));
+             }
+         }
+-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
++        crate::memory::ready(
++            list, heap, crate::memory::Sources::Addresses(&addresses), &written, &constants, use_, t.threads,
++        )
++    }
++
++    pub(crate) fn view_heap(&self) -> Option<&crate::descriptor::host::HostHeap> {
++        match self.heaps[0] {
++            0 => None,
++            h => crate::descriptor::heap(h as This).host(),
++        }
+     }
+ 
+     /// The bound heap holding `handle`.
+diff --git a/crates/victory-gpu/src/dxr.rs b/crates/victory-gpu/src/dxr.rs
+index 2f8ca5d6..d14bf9cf 100644
+--- a/crates/victory-gpu/src/dxr.rs
++++ b/crates/victory-gpu/src/dxr.rs
+@@ -24,6 +24,23 @@ use std::ffi::c_void;
+ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+ 
++mod native_input;
++mod packed_mesh;
++#[cfg(windows)]
++mod gpu_commands;
++#[cfg(windows)]
++mod gpu_probe;
++#[cfg(windows)]
++mod native_blas;
++#[cfg(windows)]
++mod native_bindings;
++#[cfg(windows)]
++mod instance_commands;
++#[cfg(windows)]
++mod native_tlas;
++#[cfg(windows)]
++pub(crate) mod native_scene;
++
+ /// `VICTORY_BVH_SIZE_ANSWER`'s meaning: on unless `0`.
+ pub fn parse_answers(value: Option<&str>) -> bool {
+     value.is_none_or(|v| v.trim() != "0")
+@@ -387,8 +404,15 @@ fn put_answer(slot: u64, size: u64) {
+     crate::host::write_mapped(slot as *mut u8, bytes.as_ptr(), bytes.len());
+ }
+ 
++struct SizeAnswer {
++    index: usize,
++    dest: u64,
++    slot: u64,
++    bytes: u64,
++}
++
+ /// Writes the answer into each compacted-size slot of a batched build.
+-fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
++fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<SizeAnswer> {
+     let mut answered = Vec::new();
+     let Some(bytes) = title_bytes(descs, ELEMENT_BYTES * (n as usize).min(4096)) else {
+         return answered;
+@@ -416,7 +440,7 @@ fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
+                 continue;
+             }
+             put_answer(slot, size);
+-            answered.push((slot, size));
++            answered.push(SizeAnswer { index: k, dest: element.desc.dest, slot, bytes: size });
+         }
+     }
+     answered
+@@ -424,6 +448,9 @@ fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
+ 
+ /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`.
+ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void) {
++    if native_input::enabled() {
++        native_input::observe(n, descs as u64, ELEMENT_BYTES as u64, false);
++    }
+     let answered = if answers() {
+         answer_sizes(this, n, descs as u64)
+     } else {
+@@ -437,10 +464,14 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs:
+         // SAFETY: the method the title imported, with the title's arguments.
+         let real: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void) = unsafe { std::mem::transmute(real) };
+         real(this, list, n, descs);
++        #[cfg(windows)]
++        if gpu_probe::scene_enabled() {
++            gpu_probe::queue_scene(list.cast(), n, descs as u64, None, &answered);
++        }
+     }
+     // The builder may have recorded a size while it ran; the title needs
+     // ours when it reads the slot.
+-    for (slot, size) in answered {
++    for SizeAnswer { slot, bytes: size, .. } in answered {
+         if title_bytes(slot, 8).is_some_and(|b| qword(&b, 0) != size) {
+             put_answer(slot, size);
+         }
+@@ -454,7 +485,10 @@ const REHYDRATE_SYMBOL: &str = "?RehydrateRaytracingAccelerationStructureBatched
+ 
+ /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X`,
+ /// wrapped to name its geometry ([`geometry_ready`]).
+-extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void, sizes: *const u64) -> i32 {
++extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void, addresses: *const u64) -> i32 {
++    if native_input::enabled() {
++        native_input::observe(n, descs as u64, BUILD_DESC_BYTES as u64, true);
++    }
+     if geometry_ready() {
+         crate::memory::name_geometry(geometry_ranges(n, descs as u64, BUILD_DESC_BYTES as u64));
+     }
+@@ -464,7 +498,15 @@ extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs
+     }
+     // SAFETY: the method the title imported, with the title's arguments.
+     let real: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void, *const u64) -> i32 = unsafe { std::mem::transmute(real) };
+-    real(this, list, n, descs, sizes)
++    let result = real(this, list, n, descs, addresses);
++    #[cfg(windows)]
++    if result >= 0 && geometry_ready() {
++        if gpu_probe::scene_enabled() {
++            gpu_probe::queue_scene(list.cast(), n, descs as u64, Some(addresses as u64), &[]);
++        }
++        gpu_probe::queue(list.cast(), n, descs as u64);
++    }
++    result
+ }
+ 
+ /// `VICTORY_BVH_GEOMETRY_READY` (on unless `0`, with `VICTORY_BVH_BUILDER=1`):
+@@ -520,11 +562,11 @@ fn wrapper_of(symbol: &str) -> Option<(usize, usize)> {
+ /// sizes are answered and this is one of the two methods involved, or when
+ /// the geometry of unpacked and built structures is named ([`geometry_ready`]).
+ pub fn hook(symbol: &str, real: usize) -> Option<usize> {
+-    if symbol == REHYDRATE_SYMBOL && geometry_ready() {
++    if symbol == REHYDRATE_SYMBOL && (geometry_ready() || native_input::enabled()) {
+         REAL[REHYDRATE].store(real, Ordering::Relaxed);
+         return Some(rehydrate as *const () as usize);
+     }
+-    if symbol == BATCHED_SYMBOL && !answers() && geometry_ready() {
++    if symbol == BATCHED_SYMBOL && !answers() && (geometry_ready() || native_input::enabled()) {
+         REAL[BATCHED].store(real, Ordering::Relaxed);
+         return Some(batched as *const () as usize);
+     }
+@@ -758,7 +800,12 @@ mod tests {
+         // kind of information is the builder's again.
+         assert!(hold_slot(slot(3)));
+         let answered = answer_sizes(std::ptr::null_mut(), 3, elements.as_ptr() as u64);
+-        assert_eq!(answered, [(slot(0), 0x2000), (slot(1), 0x3000), (slot(2), 0x1000)]);
++        let seen: Vec<_> = answered.iter().map(|a| (a.index, a.dest, a.slot, a.bytes)).collect();
++        assert_eq!(seen, [
++            (0, 0xd_6000_0100, slot(0), 0x2000),
++            (1, 0xd_6000_4100, slot(1), 0x3000),
++            (2, 0xd_6000_8100, slot(2), 0x1000),
++        ]);
+         assert_eq!(*slots, [0x2000, 0x3000, 0x1000, 0xAAAA]);
+         // The builder's stores land late: off the answered slots only.
+         let title: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
+diff --git a/crates/victory-gpu/src/dxr/decode_meshlet.hlsl b/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
+new file mode 100644
+index 00000000..86182028
+--- /dev/null
++++ b/crates/victory-gpu/src/dxr/decode_meshlet.hlsl
+@@ -0,0 +1,250 @@
++// SPDX-License-Identifier: Apache-2.0
++// GPU form of the TuxBox meshlet and position decoder. See third_party/tuxbox-bvh.
++
++cbuffer Layout : register(b0) {
++    uint index_bytes;
++    uint position_bytes;
++    uint index_count;
++    uint vertex_count;
++    uint encoded_stride;
++    uint position_format;
++#if DXR_PAGED_SOURCE
++    uint2 index_address;
++    uint2 position_address;
++    uint copy_base;
++    uint copy_count;
++    uint directory_pages;
++    uint2 transform_address;
++    uint transform_offset;
++    uint index_format;
++    uint2 original_blas;
++#endif
++};
++#if DXR_PAGED_SOURCE
++ByteAddressBuffer directory : register(t0);
++#else
++ByteAddressBuffer source_indices : register(t0);
++ByteAddressBuffer source_positions : register(t1);
++#endif
++RWByteAddressBuffer indices : register(u0);
++RWByteAddressBuffer positions : register(u1);
++RWByteAddressBuffer status : register(u2);
++
++static const uint PackedXYZ = 16;
++static const uint FloatXYZ = 6;
++static const uint IndexHeader = 12;
++static const uint MeshletRecord = 16;
++static const uint PositionHeader = 32;
++static const uint InvalidIndex = 1;
++static const uint InvalidPosition = 2;
++static const uint InvalidTransform = 4;
++
++bool fits(uint offset, uint length, uint capacity)
++{
++    return offset <= capacity && length <= capacity - offset;
++}
++
++#if DXR_PAGED_SOURCE
++bool guest_word(uint2 base, uint offset, out uint word)
++{
++    word = 0;
++    uint low = base.x + offset;
++    uint high = base.y + uint(low < base.x);
++    if (base.y > 255 || high > 255 || (low & 3) != 0)
++        return false;
++    uint guest_page = (high << 16) | (low >> 16);
++    if (guest_page >= directory_pages)
++        return false;
++    uint2 entry = directory.Load2(guest_page * 8);
++    uint copy = entry.x & 0x7fffffffu;
++    if (copy == 0 || copy > copy_count || copy_base > 0xffffffffu - copy)
++        return false;
++    uint in_page = low & 0xffffu;
++    if (entry.y > 0xffffffffu - in_page || (entry.y & 3) != 0)
++        return false;
++    RWByteAddressBuffer bytes = ResourceDescriptorHeap[NonUniformResourceIndex(copy_base + copy)];
++    word = bytes.Load(entry.y + in_page);
++    return true;
++}
++#endif
++
++bool source_word(bool position, uint offset, out uint word)
++{
++#if DXR_PAGED_SOURCE
++    return guest_word(position ? position_address : index_address, offset, word);
++#else
++    word = position ? source_positions.Load(offset) : source_indices.Load(offset);
++    return true;
++#endif
++}
++
++bool source_xyz(uint offset, out float3 xyz)
++{
++    uint x, y, z;
++    bool ok_x = source_word(true, offset, x);
++    bool ok_y = source_word(true, offset + 4, y);
++    bool ok_z = source_word(true, offset + 8, z);
++    xyz = asfloat(uint3(x,y,z));
++    return ok_x && ok_y && ok_z;
++}
++
++uint decode_index(uint index)
++{
++#if DXR_PAGED_SOURCE
++    if (index_format != 53) {
++        uint vertex = index;
++        if (index_format != 0) {
++            uint width = index_format == 57 ? 2 : 4;
++            if (index_format != 57 && index_format != 42)
++                return InvalidIndex;
++            uint prefix = index_address.x & 3u;
++            uint offset = prefix + index * width;
++            if ((prefix & (width - 1)) != 0 || !fits(offset, width, index_bytes))
++                return InvalidIndex;
++            uint raw;
++            uint2 first = uint2(index_address.x & ~3u, index_address.y);
++            if (!guest_word(first, offset & ~3u, raw))
++                return InvalidIndex;
++            vertex = width == 2 ? ((raw >> (8 * (offset & 3))) & 65535u) : raw;
++        }
++        if (vertex >= vertex_count)
++            return InvalidIndex;
++        indices.Store(index * 4, vertex);
++        return 0;
++    }
++#endif
++    if (index_bytes < IndexHeader || index_count == 0 || index_count > (64u << 18)
++            || index_count % 3 != 0 || vertex_count == 0 || vertex_count > 65536)
++        return InvalidIndex;
++    uint header, encoded_triangles;
++    if (!source_word(false, 0, header) || !source_word(false, 4, encoded_triangles))
++        return InvalidIndex;
++    uint meshlets = header & 0x1ffffu;
++    uint triangles = index_count / 3;
++    if ((header & 0x80000000u) == 0 || encoded_triangles != triangles)
++        return InvalidIndex;
++
++    uint table = IndexHeader + meshlets * MeshletRecord;
++    uint lists = table + triangles * 4;
++    if (lists > index_bytes)
++        return InvalidIndex;
++    uint code;
++    if (!source_word(false, table + 4 * (index / 3), code))
++        return InvalidIndex;
++    uint meshlet = code >> 21;
++    if (meshlet >= meshlets)
++        return InvalidIndex;
++    uint record_offset = IndexHeader + meshlet * MeshletRecord;
++    uint record_low, record_high;
++    if (!source_word(false, record_offset, record_low) || !source_word(false, record_offset + 4, record_high))
++        return InvalidIndex;
++    uint base = ((record_low << 2) & 0x10000u) | (record_high & 0xffffu);
++    uint offset = lists + 2 * (base + ((code >> (7 * (index % 3))) & 0x7fu));
++    if (!fits(offset, 2, index_bytes))
++        return InvalidIndex;
++
++    // The physical source buffer is padded to four bytes. The logical
++    // limit above still excludes any index that would need that padding.
++    uint packed;
++    if (!source_word(false, offset & ~3u, packed))
++        return InvalidIndex;
++    uint vertex = (packed >> (8 * (offset & 3))) & 0xffffu;
++    if (vertex >= vertex_count)
++        return InvalidIndex;
++    indices.Store(index * 4, vertex);
++    return 0;
++}
++
++uint decode_position(uint vertex)
++{
++    uint stride = position_format == PackedXYZ ? encoded_stride & 0x3fffu : encoded_stride;
++    uint width = position_format == PackedXYZ ? 8 : 12;
++    uint header = position_format == PackedXYZ ? PositionHeader : 0;
++    if ((position_format != FloatXYZ && position_format != PackedXYZ)
++            || vertex_count == 0 || vertex_count > 65536 || stride < width
++            || stride > 0x3fffu || (stride & 3) != 0)
++        return InvalidPosition;
++    uint offset = header + vertex * stride;
++    if (!fits(offset, width, position_bytes))
++        return InvalidPosition;
++    float3 xyz;
++    if (position_format == PackedXYZ) {
++        uint low, high, order;
++        float3 origin, scale;
++        if (!source_word(true, offset, low) || !source_word(true, offset + 4, high)
++                || !source_word(true, 12, order) || !source_xyz(0, origin) || !source_xyz(16, scale))
++            return InvalidPosition;
++        uint3 q = uint3(low >> 8, ((high & 0xffffu) << 8) | (low & 0xffu), high >> 16);
++        if (!all(isfinite(origin)) || !all(isfinite(scale)))
++            return InvalidPosition;
++        precise float3 unpacked = float3(q) * scale + origin;
++        xyz = order == 0 ? unpacked.zyx : (order == 1 ? unpacked.yzx : unpacked);
++    } else if (!source_xyz(offset, xyz)) {
++        return InvalidPosition;
++    }
++    if (!all(isfinite(xyz)))
++        return InvalidPosition;
++    positions.Store3(vertex * 12, asuint(xyz));
++    return 0;
++}
++
++#if DXR_PAGED_SOURCE
++[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=19,b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)")]
++#else
++[RootSignature("RootConstants(num32BitConstants=6,b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)")]
++#endif
++[numthreads(64, 1, 1)]
++void main(uint3 thread : SV_DispatchThreadID)
++{
++    uint errors = 0;
++    if (thread.x < index_count) {
++        indices.Store(thread.x * 4, 0);
++        errors |= decode_index(thread.x);
++    }
++    if (thread.x < vertex_count) {
++        positions.Store3(thread.x * 12, uint3(0,0,0));
++        errors |= decode_position(thread.x);
++    }
++#if DXR_PAGED_SOURCE
++    if (thread.x == 0 && any(original_blas != 0)) {
++        // Both forms of a version 6 bottom-level structure keep the size
++        // word. Rehydration clears the packed flag. The expanded layout
++        // checks use the header documented by TuxBox #536.
++        uint header, nodes;
++        if (guest_word(original_blas, 0, header) && guest_word(original_blas, 4, nodes)
++                && (header & 0xffffu) == 6 && (header & 0x80000000u) != 0
++                && nodes > 0 && nodes < (1u << 20)) {
++            uint bytes = (nodes + 1) * 64;
++            bool valid = (header & 0x01000000u) != 0;
++            if (!valid && (header & 0x00f50000u) == 0) {
++                uint leaves, boxes, root, leaves_at, remap;
++                if (guest_word(original_blas, 12, leaves) && guest_word(original_blas, 40, boxes)
++                        && guest_word(original_blas, 44, remap) && guest_word(original_blas, 48, root)
++                        && guest_word(original_blas, 52, leaves_at)) {
++                    uint root_kind = root & 7;
++                    uint root_unit = root >> 3;
++                    valid = remap == 0 && leaves_at >= 64 && (leaves_at & 63) == 0
++                        && leaves_at <= bytes && leaves > 0 && leaves <= (bytes - leaves_at) / 64
++                        && boxes >= leaves_at && boxes <= bytes && root_unit >= leaves_at / 64 && root_unit <= nodes
++                        && (root_kind == 0 || root_kind == 4 || root_kind == 5);
++                }
++            }
++            if (valid)
++                status.Store(4, bytes);
++        }
++    }
++    if (thread.x < 12 && any(transform_address != 0)) {
++        uint word;
++        uint offset = thread.x * 4;
++        if (!guest_word(transform_address, offset, word) || !isfinite(asfloat(word))) {
++            word = asuint(thread.x % 5 == 0 ? 1.0 : 0.0);
++            errors |= InvalidTransform;
++        }
++        positions.Store(transform_offset + offset, word);
++    }
++#endif
++    if (errors != 0) {
++        uint previous;
++        status.InterlockedOr(0, errors, previous);
++    }
++}
+diff --git a/crates/victory-gpu/src/dxr/gpu_commands.rs b/crates/victory-gpu/src/dxr/gpu_commands.rs
+new file mode 100644
+index 00000000..b459b738
+--- /dev/null
++++ b/crates/victory-gpu/src/dxr/gpu_commands.rs
+@@ -0,0 +1,53 @@
++//! Bind the paged geometry decoder with the active D3D12 view heap.
++
++use windows::Win32::Graphics::Direct3D12::*;
++
++pub(super) struct PagedDecoder {
++    pub(super) root: ID3D12RootSignature,
++    pub(super) pipeline: ID3D12PipelineState,
++}
++
++impl PagedDecoder {
++    pub(super) fn new(device: &ID3D12Device, shader: &[u8]) -> windows::core::Result<Self> {
++        // SAFETY: the DXIL contains the compute root signature. The PSO
++        // descriptor borrows it and the shader bytes for creation only.
++        unsafe {
++            let root: ID3D12RootSignature = device.CreateRootSignature(0, shader)?;
++            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                CS: D3D12_SHADER_BYTECODE {
++                    pShaderBytecode: shader.as_ptr().cast(),
++                    BytecodeLength: shader.len(),
++                },
++                ..Default::default()
++            };
++            let pipeline = device.CreateComputePipelineState(&desc)?;
++            Ok(Self { root, pipeline })
++        }
++    }
++
++    /// The caller keeps the heap, pipelines and GPU addresses alive until
++    /// the list finishes. The directory is bound as a root SRV, the three
++    /// output addresses as root UAVs. The heap is bound before the root
++    /// signature, as required for directly indexed resources.
++    pub(super) unsafe fn record(
++        &self,
++        list: &ID3D12GraphicsCommandList,
++        heap: &ID3D12DescriptorHeap,
++        layout: &[u32; 19],
++        directory: u64,
++        [indices, positions, status]: [u64; 3],
++    ) {
++        unsafe {
++            list.SetDescriptorHeaps(&[Some(heap.clone())]);
++            list.SetComputeRootSignature(&self.root);
++            list.SetPipelineState(&self.pipeline);
++            list.SetComputeRoot32BitConstants(0, layout.len() as u32, layout.as_ptr().cast(), 0);
++            list.SetComputeRootShaderResourceView(1, directory);
++            list.SetComputeRootUnorderedAccessView(2, indices);
++            list.SetComputeRootUnorderedAccessView(3, positions);
++            list.SetComputeRootUnorderedAccessView(4, status);
++            list.Dispatch(layout[2].max(layout[3]).div_ceil(64), 1, 1);
++        }
++    }
++}
+diff --git a/crates/victory-gpu/src/dxr/gpu_probe.rs b/crates/victory-gpu/src/dxr/gpu_probe.rs
+new file mode 100644
+index 00000000..4dba0d30
+--- /dev/null
++++ b/crates/victory-gpu/src/dxr/gpu_probe.rs
+@@ -0,0 +1,524 @@
++//! Bounded decoder check on geometry the title's rehydration call uses.
++//! The decoded output is private and the title's builder still renders.
++
++use super::gpu_commands::PagedDecoder;
++use super::native_blas::{BottomLevel, triangles};
++use super::native_bindings::Extent;
++use super::packed_mesh::{MESHLET_INDEX_FORMAT, PACKED_POSITION_FORMAT};
++use super::{BUILD_DESC_BYTES, ELEMENT_BYTES, BuildDesc, Geometry, Inputs, SizeAnswer, TOLD_SIZES, dword, geometries, qword, title_bytes};
++use crate::host::{Host, HostList, host, transition};
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::Interface;
++
++const MAX_BYTES: u64 = 4 << 20;
++const MAX_ELEMENTS: u32 = 64 << 10;
++const MAX_ATTEMPTS: u32 = 8;
++static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
++
++#[derive(Clone, Copy)]
++struct Sample {
++    indices: u32,
++    vertices: u32,
++    index: u64,
++    position: u64,
++    position_bytes: u32,
++    stride: u32,
++    format: u32,
++    flags: u32,
++    transform: u64,
++    index_format: u32,
++}
++
++impl Sample {
++    fn new(geom: Geometry) -> Option<Self> {
++        let Geometry::Triangles {
++            index_format, vertex_format: format, indices, vertices,
++            index_buffer: index, vertex_buffer, vertex_stride, flags, transform,
++        } = geom else { return None };
++        let align = match index_format {
++            0 if indices == 0 && index == 0 => 1,
++            57 => 2,
++            MESHLET_INDEX_FORMAT | 42 => 4,
++            _ => return None,
++        };
++        let indices = if index_format == 0 { vertices } else { indices };
++        let (width, header, stride) = match format {
++            6 => (12, 0, u32::try_from(vertex_stride).ok()?),
++            PACKED_POSITION_FORMAT => (8, 32, u32::try_from(vertex_stride).ok()?),
++            _ => return None,
++        };
++        let step = if header != 0 { stride & 0x3fff } else { stride };
++        let position = vertex_buffer.checked_sub(header)?;
++        if indices == 0 || !indices.is_multiple_of(3) || indices > MAX_ELEMENTS
++            || vertices == 0 || vertices > MAX_ELEMENTS || step < width || step > 0x3fff || !step.is_multiple_of(4)
++            || (index_format != 0 && (!(1 << 32..1 << 40).contains(&index) || !index.is_multiple_of(align)))
++            || !(1 << 32..1 << 40).contains(&position)
++            || position & 3 != 0 || flags & !3 != 0
++            || (transform != 0 && (!(1 << 32..=(1 << 40) - 48).contains(&transform) || !transform.is_multiple_of(16)))
++        {
++            return None;
++        }
++        let position_bytes = u64::from(vertices - 1) * u64::from(step) + u64::from(width) + header;
++        if position_bytes > MAX_BYTES || position + position_bytes > 1 << 40 {
++            return None;
++        }
++        if matches!(index_format, 42 | 57) && index + u64::from(indices) * align > 1 << 40 {
++            return None;
++        }
++        Some(Self { indices, vertices, index, position, position_bytes: position_bytes as u32, stride, format, flags, transform, index_format })
++    }
++
++    fn index_bytes(self) -> u32 {
++        match self.index_format {
++            0 => return 0,
++            42 => return self.indices * 4,
++            57 => return (self.index as u32 & 3) + self.indices * 2,
++            _ => {}
++        }
++        // Header, largest meshlet-record table, triangle codes, and the
++        // farthest legal lookup in the 16-bit index lists. The GPU checks
++        // each page it actually reads, including GPU-written sources.
++        let encoding_limit = 12 + 16 * 0x1_ffff + 4 * u64::from(self.indices / 3) + 2 * (0x1_ffff + 128);
++        let available = crate::shadow::in_buffer(self.index, 12)
++            .and_then(|(base, len)| base.checked_add(len)?.checked_sub(self.index))
++            .unwrap_or(encoding_limit);
++        (available.min(encoding_limit).min((1 << 40) - self.index) & !3) as u32
++    }
++}
++
++pub(super) fn queue(list: crate::object::This, count: u32, descs: u64) {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_BVH_GPU_PROBE").is_some_and(|v| v == "1"))
++        || ATTEMPTS.load(Relaxed) >= MAX_ATTEMPTS
++    {
++        return;
++    }
++    // Copy only descriptor values. Resolve the backing buffers in list
++    // order, since the thin path records this work later.
++    let sample = (0..u64::from(count.min(256)))
++        .filter_map(|i| title_bytes(descs.checked_add(i * BUILD_DESC_BYTES as u64)?, BUILD_DESC_BYTES))
++        .filter_map(|raw| Inputs::parse(&raw[8..]))
++        .filter(|input| !input.top && input.count == 1)
++        .find_map(|input| geometries(&input)?.into_iter().next().and_then(Sample::new));
++    let Some(sample) = sample else { return };
++    crate::list::external(list, Box::new(move |list, state| {
++        if ATTEMPTS.fetch_update(Relaxed, Relaxed, |n| (n < MAX_ATTEMPTS).then_some(n + 1)).is_err() {
++            return false;
++        }
++        match record(list, state, &[sample], None) {
++            Ok(()) => true,
++            Err(stage) => {
++                tracing::info!(stage, "bvh GPU decoder probe skipped");
++                false
++            }
++        }
++    }));
++}
++
++pub(super) fn scene_enabled() -> bool {
++    super::native_scene::enabled() && super::geometry_ready()
++}
++
++enum SceneWork {
++    Bottom(Vec<Sample>, u64, Extent, bool),
++    Top(Inputs, u64, u64),
++    Forget(u64, u64),
++}
++
++// The rehydration call names an alternate CPU view of the packed model.
++// Its header covers the storage for the expanded version as well.
++fn packed_source_extent(header: &[u8; 16]) -> Option<u64> {
++    let flags = dword(header, 0);
++    let nodes = u64::from(dword(header, 4));
++    let leaves = u64::from(dword(header, 12));
++    (flags & 0xffff == 6 && flags & 0x8100_0000 == 0x8100_0000
++        && flags & 0x00f5_0000 == 0 && leaves > 0 && leaves <= nodes && nodes < 1 << 18)
++        .then_some((nodes + 1) * 64)
++}
++
++fn packed_source_at(address: u64) -> Option<u64> {
++    if address == 0 || !crate::texture::committed(address as *const u8, 16) {
++        return None;
++    }
++    let mut header = [0; 16];
++    // SAFETY: the destination is a private 16-byte buffer and the source
++    // was readable when checked. A concurrent unmap is handled by safecopy.
++    unsafe { crate::safecopy::copy(header.as_mut_ptr(), address as *const u8, header.len()) }
++        .then(|| packed_source_extent(&header)).flatten()
++}
++
++pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, addresses: Option<u64>, answers: &[SizeAnswer]) {
++    use super::native_scene;
++    static STATIC_BUILDS: AtomicU32 = AtomicU32::new(0);
++    static DYNAMIC_BUILDS: AtomicU32 = AtomicU32::new(0);
++    let rehydrate = addresses.is_some();
++    let (stride, budget, counter) = if rehydrate { (BUILD_DESC_BYTES, 3072, &STATIC_BUILDS) }
++        else { (ELEMENT_BYTES, 768, &DYNAMIC_BUILDS) };
++    let count = count.min(4096) as usize;
++    let mut work = Vec::new();
++    let mut builds = 0;
++    let mut parsed = 0;
++    let mut have_extent = 0;
++    let mut answered_extents = 0;
++    let mut alias_addresses = 0;
++    let mut alias_extents = 0;
++    let mut tops = 0;
++    for i in 0..count {
++        let Some(raw) = descs.checked_add((i * stride) as u64).and_then(|at| title_bytes(at, stride)) else { continue };
++        let Some(desc) = BuildDesc::parse(&raw) else { continue };
++        if !(1 << 32..1 << 40).contains(&desc.dest) || !desc.dest.is_multiple_of(256) {
++            continue;
++        }
++        parsed += 1;
++        let geometry = geometries(&desc.inputs).unwrap_or_default();
++        let reported = if !rehydrate {
++            TOLD_SIZES.lock().unwrap_or_else(|e| e.into_inner()).sizes.get(&desc.inputs.key(&geometry)).copied()
++        } else {
++            None
++        };
++        let valid_extent = |&len: &u64| len >= 256 && len <= 16 << 20 && desc.dest + len <= 1 << 40;
++        let alias = addresses.and_then(|at| at.checked_add((8 * i) as u64))
++            .and_then(|at| title_bytes(at, 8)).map(|raw| qword(&raw, 0)).filter(|&at| at != 0);
++        alias_addresses += usize::from(alias.is_some());
++        let packed_bytes = if rehydrate && !desc.inputs.top {
++            let at_dest = packed_source_at(desc.dest);
++            let at_alias = alias.filter(|&at| at != desc.dest).and_then(packed_source_at);
++            alias_extents += usize::from(at_alias.is_some());
++            match (at_dest, at_alias) {
++                (Some(first), Some(second)) if first != second => None,
++                (dest, alias) => dest.or(alias),
++            }
++        } else {
++            None
++        };
++        let begin = answers.partition_point(|a| a.index < i);
++        let candidates = answers[begin..].iter().take_while(|a| a.index == i);
++        let answered = answers.get(begin)
++            .filter(|a| a.index == i && a.dest == desc.dest && valid_extent(&a.bytes))
++            .filter(|first| candidates.clone().all(|a| a.dest == first.dest && a.bytes == first.bytes))
++            .map(|a| a.bytes);
++        let extent = if let Some(bytes) = packed_bytes.filter(valid_extent) {
++            Extent::CopyBound(bytes)
++        } else if let Some(bytes) = answered {
++            answered_extents += 1;
++            Extent::CopyBound(bytes)
++        } else if let Some(bytes) = reported.filter(valid_extent) {
++            Extent::Confirmed(bytes)
++        } else {
++            Extent::AddressOnly
++        };
++        have_extent += usize::from(!matches!(extent, Extent::AddressOnly));
++        let span = extent.bytes();
++        if desc.inputs.top {
++            tops += 1;
++            work.push(SceneWork::Top(desc.inputs, desc.dest, span));
++        } else {
++            let requested = !rehydrate && native_scene::wants_rebuild(desc.dest);
++            let samples = (builds < 24 && (requested || counter.load(Relaxed) < budget))
++                .then(|| samples(&geometry)).flatten();
++            if let Some(samples) = samples {
++                work.push(SceneWork::Bottom(samples, desc.dest, extent, requested));
++                builds += 1;
++            } else {
++                work.push(SceneWork::Forget(desc.dest, span));
++            }
++        }
++    }
++    static STATIC_LOG: AtomicU32 = AtomicU32::new(0);
++    static DYNAMIC_LOG: AtomicU32 = AtomicU32::new(0);
++    let log = if rehydrate { &STATIC_LOG } else { &DYNAMIC_LOG };
++    if log.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_ok() {
++        tracing::info!(rehydrate, count, parsed, have_extent, answered_extents, alias_addresses, alias_extents, tops, builds, "bvh native scene input batches");
++    }
++    if work.is_empty() {
++        return;
++    }
++    crate::list::external(list, Box::new(move |list, state| {
++        let mut changed = false;
++        for entry in work {
++            match entry {
++                SceneWork::Bottom(samples, at, span, requested) => {
++                    let targeted = requested && native_scene::take_rebuild(at);
++                    let slot = if targeted { None } else {
++                        counter.fetch_update(Relaxed, Relaxed, |n| (n < budget).then_some(n + 1)).ok()
++                    };
++                    if slot == Some(budget - 1) {
++                        tracing::info!(rehydrate, budget, "bvh scene build budget reached");
++                    }
++                    if targeted || slot.is_some() {
++                        match record(list, state, &samples, Some((at, span))) {
++                            Ok(()) => {
++                                if targeted {
++                                    static TARGETED: AtomicU32 = AtomicU32::new(0);
++                                    let count = TARGETED.fetch_add(1, Relaxed) + 1;
++                                    if count == 1 || count.is_multiple_of(64) {
++                                        tracing::info!(count, "bvh scene requested models rebuilt");
++                                    }
++                                }
++                                changed = true;
++                                continue;
++                            }
++                            Err(stage) => {
++                                static FAILED: AtomicU32 = AtomicU32::new(0);
++                                if FAILED.fetch_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1)).is_ok() {
++                                    tracing::info!(stage, "bvh native model could not record");
++                                }
++                            }
++                        }
++                    }
++                    native_scene::forget(list, at, span.bytes());
++                }
++                SceneWork::Top(input, at, span) => {
++                    native_scene::forget(list, at, span);
++                    changed |= native_scene::record(list, state, input);
++                }
++                SceneWork::Forget(at, span) => native_scene::forget(list, at, span),
++            }
++        }
++        changed
++    }));
++}
++
++fn samples(geometries: &[Geometry]) -> Option<Vec<Sample>> {
++    if !(1..=16).contains(&geometries.len()) {
++        return None;
++    }
++    let samples: Vec<_> = geometries.iter().copied().map(Sample::new).collect::<Option<_>>()?;
++    let bytes: u64 = samples.iter().map(|sample| {
++        4 * u64::from(sample.indices) + 12 * u64::from(sample.vertices) + 64
++    }).sum();
++    (bytes <= 8 << 20).then_some(samples)
++}
++
++fn compile(host: &Host) -> windows::core::Result<PagedDecoder> {
++    let source = concat!("#define DXR_PAGED_SOURCE 1\n", include_str!("decode_meshlet.hlsl"));
++    let shader = crate::hlsl::dxc_compile_for("bvh paged meshlet decoder", source, "main", "cs_6_6")?;
++    PagedDecoder::new(&host.device, &shader)
++}
++
++struct PreparedGeometry {
++    source: Sample,
++    index: ID3D12Resource,
++    position: ID3D12Resource,
++    index_bytes: u32,
++    transform_offset: u64,
++}
++
++impl PreparedGeometry {
++    fn new(host: &Host, source: Sample, diagnostic_scene: bool) -> Result<Self, &'static str> {
++        let index_bytes = if diagnostic_scene && source.index_format == MESHLET_INDEX_FORMAT {

@@ -1,0 +1,742 @@
++    let lists = read_exact(read, lists_address, extent)?;
++    let mut output = Vec::with_capacity(count as usize);
++    for k in 0..triangles {
++        let code = word(&tables, records + 4 * k);
++        let base = meshlet_base(&tables, meshlets, code)?;
++        for shift in [0, 7, 14] {
++            let at = base + 2 * ((code >> shift) & 0x7f) as usize;
++            output.push(u32::from(u16::from_le_bytes(lists[at..at + 2].try_into().ok()?)));
++        }
++    }
++    Some(output)
++}
++
++fn float(bytes: &[u8], offset: usize) -> f32 {
++    f32::from_bits(word(bytes, offset))
++}
++
++fn positions(
++    input: PackedInput,
++    vertices: usize,
++    read: &mut impl FnMut(u64, usize) -> Option<Vec<u8>>,
++) -> Option<Vec<[f32; 3]>> {
++    let (stride, width) = match input.vertex_format {
++        FLOAT3 => (usize::try_from(input.vertex_stride).ok()?, 12),
++        PACKED_POSITION_FORMAT => ((input.vertex_stride & 0x3fff) as usize, 8),
++        _ => return None,
++    };
++    if stride < width {
++        return None;
++    }
++    let size = vertices.checked_sub(1)?.checked_mul(stride)?.checked_add(width)?;
++    let bytes = read_exact(read, input.vertex_buffer, size)?;
++    if input.vertex_format == FLOAT3 {
++        return (0..vertices)
++            .map(|k| {
++                let base = k * stride;
++                let xyz = [float(&bytes, base), float(&bytes, base + 4), float(&bytes, base + 8)];
++                xyz.into_iter().all(f32::is_finite).then_some(xyz)
++            })
++            .collect();
++    }
++    let start = input.vertex_buffer.checked_sub(POSITION_HEADER as u64)?;
++    let header = read_exact(read, start, POSITION_HEADER)?;
++    let origin = [float(&header, 0), float(&header, 4), float(&header, 8)];
++    let scale = [float(&header, 16), float(&header, 20), float(&header, 24)];
++    if !origin.iter().chain(&scale).all(|x| x.is_finite()) {
++        return None;
++    }
++    let order = word(&header, 12);
++    (0..vertices)
++        .map(|k| {
++            let at = k * stride;
++            let (low, high) = (word(&bytes, at), word(&bytes, at + 4));
++            let q = [low >> 8, (high & 0xffff) << 8 | (low & 0xff), high >> 16];
++            let [a, b, c] = std::array::from_fn(|i| q[i] as f32 * scale[i] + origin[i]);
++            let xyz = match order {
++                0 => [c, b, a],
++                1 => [b, c, a],
++                _ => [a, b, c],
++            };
++            xyz.into_iter().all(f32::is_finite).then_some(xyz)
++        })
++        .collect()
++}
++
++/// Decode a complete meshlet-indexed triangle input from a caller's
++/// consistent memory snapshot. The index list determines the vertex extent.
++pub(super) fn decode(
++    input: PackedInput,
++    mut read: impl FnMut(u64, usize) -> Option<Vec<u8>>,
++) -> Option<Mesh> {
++    let indices = indices(input.index_buffer, input.index_count, &mut read)?;
++    let vertex_count = *indices.iter().max()? as usize + 1;
++    let vertices = positions(input, vertex_count, &mut read)?;
++    Some(Mesh { vertices, indices })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    pub(super) fn index_bytes() -> Vec<u8> {
++        let words = [0x8000_0002u32, 2, 0, 0, 0, 0, 0, 0, 3, 0, 0, (2 << 14) | (1 << 7),
++            (1 << 21) | (1 << 14) | (2 << 7)];
++        let mut result: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
++        result.extend([1u16, 2, 3, 3, 0, 1].into_iter().flat_map(u16::to_le_bytes));
++        result
++    }
++
++    fn reader(bytes: &[u8]) -> impl FnMut(u64, usize) -> Option<Vec<u8>> + '_ {
++        |address, count| {
++            let offset = usize::try_from(address.checked_sub(4096)?).ok()?;
++            bytes.get(offset..offset.checked_add(count)?).map(<[u8]>::to_vec)
++        }
++    }
++
++    #[test]
++    fn packed_mesh_indices_keep_triangle_order_across_two_meshlets() {
++        assert_eq!(indices(4096, 6, &mut reader(&index_bytes())), Some(vec![1, 2, 3, 3, 1, 0]));
++    }
++
++    #[test]
++    fn packed_mesh_rejects_short_lists_and_wrong_counts() {
++        let bytes = index_bytes();
++        assert!(indices(4096, 6, &mut reader(&bytes[..bytes.len() - 1])).is_none());
++        assert!(indices(4096, 3, &mut reader(&bytes)).is_none());
++        assert!(indices(4096, 0, &mut reader(&bytes)).is_none());
++        assert!(indices(4096, 6, &mut |_, count| Some(vec![0; count - 1])).is_none());
++    }
++
++    #[test]
++    fn packed_mesh_rejects_nonfinite_positions() {
++        let data = [f32::INFINITY.to_bits(), 0, 0]
++            .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
++        let input = PackedInput {
++            vertex_format: FLOAT3, vertex_stride: 12, index_buffer: 0,
++            index_count: 0, vertex_buffer: 4096,
++        };
++        assert!(positions(input, 1, &mut reader(&data)).is_none());
++    }
++}
+diff --git a/crates/victory-gpu/src/dxr/rebind_instances.hlsl b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+new file mode 100644
+index 00000000..c5e179e2
+--- /dev/null
++++ b/crates/victory-gpu/src/dxr/rebind_instances.hlsl
+@@ -0,0 +1,143 @@
++// Convert guest BLAS references while preserving DXR instance order and
++// metadata. The address table is sorted by unsigned guest GPU address.
++
++cbuffer Layout : register(b0) {
++    uint instance_count;
++    uint mapping_count;
++#if DXR_INSTANCE_PAGED
++    uint2 guest_instances;
++    uint copy_base;
++    uint copy_count;
++    uint directory_pages;
++    uint request_capacity;
++#endif
++};
++
++ByteAddressBuffer source_instances : register(t0);
++ByteAddressBuffer mapping : register(t1);
++RWByteAddressBuffer native_instances : register(u0);
++RWByteAddressBuffer status : register(u1);
++#if DXR_INSTANCE_PAGED
++RWByteAddressBuffer requests : register(u2);
++#endif
++
++#if DXR_INSTANCE_PAGED
++bool load_guest(uint offset, out uint4 value)
++{
++    value = 0;
++    uint low = guest_instances.x + offset;
++    uint high = guest_instances.y + uint(low < guest_instances.x);
++    uint page = (high << 16) | (low >> 16);
++    if (high > 255 || page >= directory_pages || (low & 15u) != 0)
++        return false;
++    uint2 entry = source_instances.Load2(8 * page);
++    uint copy = entry.x & 0x7fffffffu;
++    uint within = low & 0xffffu;
++    if (copy == 0 || copy > copy_count || copy_base > 0xffffffffu - copy
++            || entry.y > 0xffffffffu - within || (entry.y & 3u) != 0)
++        return false;
++    RWByteAddressBuffer data = ResourceDescriptorHeap[NonUniformResourceIndex(copy_base + copy)];
++    uint bytes;
++    data.GetDimensions(bytes);
++    uint at = entry.y + within;
++    if (at > bytes || bytes - at < 16)
++        return false;
++    value = data.Load4(at);
++    return true;
++}
++#endif
++
++bool less_address(uint2 a, uint2 b)
++{
++    return a.y < b.y || (a.y == b.y && a.x < b.x);
++}
++
++bool rebind(uint2 guest, out uint2 host, out bool unverified)
++{
++    host = uint2(0, 0);
++    unverified = false;
++    if (all(guest == 0))
++        return true;
++    uint first = 0;
++    uint end = mapping_count;
++    while (first < end) {
++        uint row = first + (end - first) / 2;
++        uint4 entry = mapping.Load4(16 * row);
++        if (all(entry.xy == guest)) {
++#if DXR_INSTANCE_PAGED
++            unverified = (entry.z & 1) != 0;
++            entry.z &= ~1u;
++#endif
++            if (all(entry.zw == 0) || (entry.z & 255) != 0)
++                return false;
++            host = entry.zw;
++            return true;
++        }
++        if (less_address(entry.xy, guest))
++            first = row + 1;
++        else
++            end = row;
++    }
++    return false;
++}
++
++#if DXR_INSTANCE_PAGED
++[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=8,b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)")]
++#else
++[RootSignature("RootConstants(num32BitConstants=2,b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)")]
++#endif
++[numthreads(64, 1, 1)]
++void main(uint3 thread : SV_DispatchThreadID)
++{
++    if (thread.x >= instance_count)
++        return;
++    uint start = 64 * thread.x;
++    uint4 x,y,z,tail;
++    bool valid = true;
++#if DXR_INSTANCE_PAGED
++    bool a = load_guest(start, x);
++    bool b = load_guest(start + 16, y);
++    bool c = load_guest(start + 32, z);
++    bool d = load_guest(start + 48, tail);
++    uint flags = tail.y >> 24;
++    valid = a && b && c && d && all(isfinite(asfloat(x))) && all(isfinite(asfloat(y)))
++        && all(isfinite(asfloat(z))) && (flags & ~15u) == 0 && (flags & 12u) != 12u;
++#else
++    x = source_instances.Load4(start);
++    y = source_instances.Load4(start + 16);
++    z = source_instances.Load4(start + 32);
++    tail = source_instances.Load4(start + 48);
++#endif
++    uint2 native_address;
++    bool unverified;
++    bool matched = rebind(tail.zw, native_address, unverified);
++    if (!valid) {
++        x = uint4(0x3f800000,0,0,0);
++        y = uint4(0,0x3f800000,0,0);
++        z = uint4(0,0,0x3f800000,0);
++        tail = 0;
++        native_address = 0;
++    }
++    if (!valid || !matched) {
++        uint previous;
++        status.InterlockedAdd(0, 1, previous);
++#if DXR_INSTANCE_PAGED
++        if (previous < request_capacity) {
++            bool guest_key = valid && tail.w <= 255 && (tail.z & 255u) == 0;
++            requests.Store2(previous * 8, guest_key ? tail.zw : uint2(0,0));
++        }
++#endif
++    }
++#if DXR_INSTANCE_PAGED
++    else if (any(native_address != 0)) {
++        uint previous;
++        // With at most 65,535 instances the two counters fit without carry.
++        status.InterlockedAdd(4, 1 + (uint(unverified) << 16), previous);
++    }
++#endif
++    native_instances.Store4(start, x);
++    native_instances.Store4(start + 16, y);
++    native_instances.Store4(start + 32, z);
++    native_instances.Store2(start + 48, tail.xy);
++    native_instances.Store2(start + 56, native_address);
++}
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 615c152f..81962b12 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -3817,6 +3817,7 @@ struct Deferred {
+     /// memory they go to, the bytes of a row, the rows, the title's row
+     /// pitch.
+     backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
++    bvh_status: Vec<(crate::texback::ReadBack, usize, Box<dyn Fn(u32, u32, u64, &[u64]) + Send + Sync>)>,
+     /// Title textures of the kinds copied back ([`crate::texback`]) that
+     /// the list's shaders write, copied when the list closes.
+     back_wanted: Vec<crate::texback::Target>,
+@@ -3886,6 +3887,7 @@ impl Deferred {
+         self.textures.clear();
+         self.writes.clear();
+         self.backs.clear();
++        self.bvh_status.clear();
+         self.back_wanted.clear();
+         self.texture_backs.clear();
+         self.budget_zeroed = false;
+@@ -6724,6 +6726,16 @@ pub(crate) fn walls_trace() -> bool {
+ /// without it, so the title read a buffer nobody wrote, as before read-backs
+ /// were made (the exposure metering's two small float targets, every frame).
+ fn read_backs(list: &HostList) {
++    for (buffer, maximum_requests, completed) in &list.deferred().bvh_status {
++        // SAFETY: the probe owns the sixteen-byte header through this
++        // flight. Every request below the reported limit was written.
++        let status = unsafe { buffer.data().cast::<u32>().read_unaligned() };
++        let matched = unsafe { buffer.data().add(4).cast::<u32>().read_unaligned() };
++        let native_bytes = unsafe { buffer.data().add(8).cast::<u64>().read_unaligned() };
++        let count = (status as usize).min(*maximum_requests).min(buffer.capacity().saturating_sub(16) as usize / 8);
++        let requests = unsafe { std::slice::from_raw_parts(buffer.data().add(16).cast::<u64>(), count) };
++        completed(status, matched, native_bytes, requests);
++    }
+     // Textures shaders wrote that the title reads on the CPU
+     // ([`crate::texback`]).
+     for back in &list.deferred().texture_backs {
+@@ -10876,6 +10888,7 @@ impl HostList {
+                 && deferred.textures.is_empty()
+                 && deferred.writes.is_empty()
+                 && deferred.backs.is_empty()
++                && deferred.bvh_status.is_empty()
+                 && deferred.texture_backs.is_empty())
+             {
+                 return false;
+@@ -11122,6 +11135,19 @@ impl HostList {
+         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+     }
+ 
++    pub(crate) fn defer_bvh_status(
++        &self, buffer: crate::texback::ReadBack, completed: impl Fn(u32, u32, u64) + Send + Sync + 'static,
++    ) {
++        self.defer_bvh_requests(buffer, 0, move |status, matched, bytes, _| completed(status, matched, bytes));
++    }
++
++    pub(crate) fn defer_bvh_requests(
++        &self, buffer: crate::texback::ReadBack, max_requests: usize,
++        completed: impl Fn(u32, u32, u64, &[u64]) + Send + Sync + 'static,
++    ) {
++        self.deferred().bvh_status.push((buffer, max_requests, Box::new(completed)));
++    }
++
+     #[cfg(test)]
+     pub(crate) fn defer_texture_back(&self, back: crate::texback::Back) {
+         self.deferred().texture_backs.push(back);
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index 22b742e7..1a5cfa78 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -658,7 +658,7 @@ pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12R
+     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+ }
+ 
+-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
++pub(super) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+     D3D12_RESOURCE_BARRIER {
+         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 25790e32..211235b5 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -207,7 +207,7 @@ fn with_state_on(
+ /// there and says whether it recorded into it; if it did, what the title set
+ /// is set again before the title's next draw or dispatch.
+ #[cfg(windows)]
+-pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
++pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList, &crate::draw::State) -> bool + Send>;
+ 
+ /// Runs `work` at this place of title list `this`: now, or, with
+ /// `VICTORY_THIN=1`, when the list's calls are translated (in their order).
+@@ -232,7 +232,7 @@ pub(crate) fn external(this: This, work: External) -> bool {
+ #[cfg(windows)]
+ fn run_external(this: This, work: External) {
+     with_state(this, |host, state| {
+-        if work(host) {
++        if work(host, state) {
+             state.replay(host);
+         }
+     });
+@@ -1231,6 +1231,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
+     if len == 0 {
+         return;
+     }
++    crate::dxr::native_scene::copy(list, to as u64, from as u64, len as u64);
+     let placed = list.place_copy(to as usize, from as usize, len);
+     let late = !placed && crate::host::place::late_size_copy(to as usize, from as usize, len);
+     if placed {
+@@ -2073,7 +2074,7 @@ fn clear_uav(
+         };
+         external(
+             this,
+-            Box::new(move |list| clear_uav_on_host(list, resource as This, desc, values, &rects)),
++            Box::new(move |list, _| clear_uav_on_host(list, resource as This, desc, values, &rects)),
+         );
+     }
+     #[cfg(not(windows))]
+@@ -2215,6 +2216,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
+     {
+         let len = len as usize;
+         if list.place_copy(dst as usize, src as usize, len) {
++            crate::dxr::native_scene::copy_addresses(Some(list), dst, src, len as u64);
+             with_state(this, |_, state| state.copied());
+             return;
+         }
+@@ -2224,6 +2226,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
+             {
+                 // SAFETY: both ranges are committed title memory.
+                 unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
++                crate::dxr::native_scene::copy_addresses(None, dst, src, len as u64);
+             }
+         });
+     }
+diff --git a/crates/victory-gpu/src/list/thin.rs b/crates/victory-gpu/src/list/thin.rs
+index 4bcb08f7..26dc9ec6 100644
+--- a/crates/victory-gpu/src/list/thin.rs
++++ b/crates/victory-gpu/src/list/thin.rs
+@@ -1499,7 +1499,7 @@ mod tests {
+         let make = || -> super::super::External {
+             let guard = Counted(dropped.clone());
+             let ran = ran.clone();
+-            Box::new(move |_| {
++            Box::new(move |_, _| {
+                 let _kept = &guard;
+                 ran.fetch_add(1, Relaxed);
+                 true
+diff --git a/crates/victory-gpu/src/memory.rs b/crates/victory-gpu/src/memory.rs
+index 5bfd780d..8c66ed6e 100644
+--- a/crates/victory-gpu/src/memory.rs
++++ b/crates/victory-gpu/src/memory.rs
+@@ -83,7 +83,7 @@ use crate::host::{HostList, host};
+ use crate::shadow::Shadow;
+ 
+ /// Copies that can be numbered (the run of heap slots is one longer).
+-const COPIES: u32 = (1 << 12) - 1;
++pub(crate) const COPIES: u32 = (1 << 12) - 1;
+ /// A directory page.
+ const PAGE: u64 = 1 << 16;
+ /// An arena's bytes.
+@@ -390,6 +390,12 @@ pub(crate) struct Ready {
+     pub(crate) faults: u64,
+     /// The view heap slot of the null view; copy `n`'s view is `n` further.
+     pub(crate) base: u32,
++    pub(crate) copy_count: u32,
++}
++
++pub(crate) enum Sources<'a> {
++    Addresses(&'a [u64]),
++    Ranges(&'a [(u64, u64)]),
+ }
+ 
+ impl Memory {
+@@ -1273,7 +1279,7 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
+ pub(crate) fn ready(
+     list: &HostList,
+     heap: &HostHeap,
+-    addresses: &[u64],
++    sources: Sources<'_>,
+     written: &[u64],
+     constants: &[u32],
+     use_: Use,
+@@ -1285,6 +1291,10 @@ pub(crate) fn ready(
+         *guard = Memory::new();
+     }
+     let m = guard.as_mut()?;
++    let (addresses, ranges): (&[u64], &[(u64, u64)]) = match sources {
++        Sources::Addresses(addresses) => (addresses, &[]),
++        Sources::Ranges(ranges) => (&[], ranges),
++    };
+     let frame = crate::frame::current();
+     if m.frame != frame {
+         m.frame = frame;
+@@ -1318,6 +1328,12 @@ pub(crate) fn ready(
+     // memory is refused.
+     let held = |m: &Memory| m.pages.len() as u64;
+     let before = held(m);
++    for &(at, len) in ranges {
++        m.ready(at, len);
++    }
++    if !ranges.is_empty() {
++        m.bring_up(list);
++    }
+     for (i, &c) in constants.iter().enumerate() {
+         if let Some(&high) = constants.get(i + 1)
+             && (1..=0x1F).contains(&high)
+@@ -1457,6 +1473,7 @@ pub(crate) fn ready(
+         directory: directory.gpu(directory.span().0),
+         faults: m.faults.2,
+         base,
++        copy_count: m.copies.len() as u32,
+     })
+ }
+ 
+diff --git a/crates/victory-gpu/src/streamline.rs b/crates/victory-gpu/src/streamline.rs
+index d24e040f..808c3807 100644
+--- a/crates/victory-gpu/src/streamline.rs
++++ b/crates/victory-gpu/src/streamline.rs
+@@ -1484,7 +1484,7 @@ pub fn upscale(up: &Upscale) -> Taken {
+     let up = *up;
+     let asked = crate::list::external(
+         up.list,
+-        Box::new(move |host| {
++        Box::new(move |host, _| {
+             if framegen {
+                 note(host, &up, id);
+             }
+@@ -1521,7 +1521,7 @@ pub fn record_host_upscale(
+         return false;
+     }
+     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+-    crate::list::external(up.list, Box::new(move |host| {
++    crate::list::external(up.list, Box::new(move |host, _| {
+         let mut textures = std::array::from_fn(|_| None);
+         for (i, (resource, state)) in up.resources.into_iter().enumerate() {
+             if resource.is_null() {
+diff --git a/crates/victory-gpu/src/upscale_fallback.rs b/crates/victory-gpu/src/upscale_fallback.rs
+index 67a7097e..435c4850 100644
+--- a/crates/victory-gpu/src/upscale_fallback.rs
++++ b/crates/victory-gpu/src/upscale_fallback.rs
+@@ -215,7 +215,7 @@ pub fn upscale(up: &Upscale) -> bool {
+     let (colour_at, output_at) = (colour as usize, output as usize);
+     crate::list::external(
+         up.list,
+-        Box::new(move |host_list| {
++        Box::new(move |host_list, _| {
+             let (colour, output) = (colour_at as *const crate::object::Object, output_at as *const crate::object::Object);
+             let Some(host) = crate::host::host() else { return false };
+             const SHADER_READ: u32 = 0x40; // non-pixel shader resource
+diff --git a/third_party/tuxbox-bvh/LICENSE b/third_party/tuxbox-bvh/LICENSE
+new file mode 100644
+index 00000000..d6456956
+--- /dev/null
++++ b/third_party/tuxbox-bvh/LICENSE
+@@ -0,0 +1,202 @@
++
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/third_party/tuxbox-bvh/README.md b/third_party/tuxbox-bvh/README.md
+new file mode 100644
+index 00000000..2db2cb0e
+--- /dev/null
++++ b/third_party/tuxbox-bvh/README.md
+@@ -0,0 +1,10 @@
++# TuxBox meshlet and position decoding
++
++Adapted from the TuxBox contributors' Apache-2.0 implementation at
++a359de66fb72eb7d02d3fceb82b6d9fb1aa9644f.
++
++- Original code: https://github.com/brcly/TuxBox/tree/a359de66fb72eb7d02d3fceb82b6d9fb1aa9644f/runtime/d3d12/src/commands/build_raytracing
++- Original files: meshlet_indices.rs and packed_positions.rs
++- Adaptation: common bounded input reader, checked allocation and offsets,
++  output limited to the vertices addressed by the decoded index list.
++- The original license is included in this directory.

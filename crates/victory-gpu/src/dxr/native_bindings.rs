@@ -97,6 +97,23 @@ impl<Resource: Clone> Bindings<Resource> {
         false
     }
 
+    /// A typed clone keeps the original size. Compaction preserves geometry
+    /// but has its own size, so its destination is provisional until checked.
+    /// A pending source is shared as the generation at this submission.
+    pub(super) fn copy_structure(&mut self, destination: u64, source: u64, compact: bool, capacity: usize) -> bool {
+        let producer = self.entries.get(&source).map(|entry| {
+            (Arc::clone(&entry.native), entry.confirmed_bytes.filter(|_| !compact))
+        });
+        let bytes = producer.as_ref().and_then(|(_, bytes)| *bytes).unwrap_or(Extent::AddressOnly.bytes());
+        let Some(end) = destination.checked_add(bytes).filter(|&end| end <= 1 << 40) else { return false };
+        self.forget_range(destination, bytes);
+        if self.entries.len() < capacity && let Some((native, confirmed_bytes)) = producer {
+            self.entries.insert(destination, Entry { end, confirmed_bytes, copy_bound: None, native });
+            return true;
+        }
+        false
+    }
+
     pub(super) fn forget_range(&mut self, start: u64, bytes: u64) {
         if bytes == 0 {
             return;
@@ -144,6 +161,10 @@ impl<Resource: Clone> Bindings<Resource> {
 
     pub(super) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub(super) fn contains(&self, address: u64) -> bool {
+        self.entries.contains_key(&address)
     }
 
     pub(super) fn exact_len(&self) -> usize {
@@ -244,6 +265,34 @@ mod tests {
         assert!(table.confirm_extent(address, &pending, 512));
         assert!(!table.copy(address + 0x1000, address, 256));
         assert!(table.copy(address + 0x1000, address, 512));
+    }
+
+    #[test]
+    fn typed_compaction_pins_the_source_generation_without_proving_the_extent() {
+        let source = 0x1_0000_1000;
+        let copy = 0x1_0000_2000;
+        let mut table = Bindings::new();
+        let pending = table.reserve(source, Extent::Confirmed(512)).unwrap();
+        assert!(table.copy_structure(copy, source, true, 4));
+        let newer = table.reserve(source, Extent::Confirmed(512)).unwrap();
+        assert!(pending.publish(10));
+        assert!(newer.publish(20));
+        assert_eq!(table.snapshot_with_proof(), [(source, 20, true), (copy, 10, false)]);
+        assert!(!table.copy_structure(copy, source + 4096 * 7, true, 4));
+        assert_eq!(table.snapshot_with_proof(), [(source, 20, true)]);
+    }
+
+    #[test]
+    fn a_typed_clone_keeps_the_confirmed_extent_and_invalidates_overlaps() {
+        let source = 0x1_0000_1000;
+        let copy = 0x1_0000_2000;
+        let mut table = Bindings::new();
+        assert!(table.reserve(source, Extent::Confirmed(512)).unwrap().publish(10));
+        assert!(table.reserve(copy + 256, Extent::Confirmed(256)).unwrap().publish(11));
+        assert!(table.copy_structure(copy, source, false, 2));
+        assert_eq!(table.snapshot_with_proof(), [(source, 10, true), (copy, 10, true)]);
+        table.forget_range(copy + 511, 1);
+        assert_eq!(table.snapshot_with_proof(), [(source, 10, true)]);
     }
 
     #[test]

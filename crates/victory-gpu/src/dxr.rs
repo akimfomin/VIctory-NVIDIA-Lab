@@ -291,10 +291,12 @@ static STREAMS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 type Prebuild = extern "system" fn(*mut c_void, *const c_void, *const c_void, *mut u64);
 
 /// The real builder methods, where the title's imports pointed.
-static REAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static REAL: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 const BATCHED: usize = 0;
 const PREBUILD: usize = 1;
 const REHYDRATE: usize = 2;
+#[cfg(windows)]
+const COPY: usize = 3;
 
 /// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`: the
 /// sizes the builder says a structure and its scratch memory need.
@@ -482,6 +484,20 @@ const BATCHED_SYMBOL: &str = "?BuildRaytracingAccelerationStructureBatched2X@Xbo
 const PREBUILD_SYMBOL: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z";
 
 const REHYDRATE_SYMBOL: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z";
+#[cfg(windows)]
+const COPY_SYMBOL: &str = "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z";
+
+#[cfg(windows)]
+extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, to: u64, from: u64, mode: u32) {
+    let real = REAL[COPY].load(Ordering::Relaxed);
+    if real == 0 {
+        return;
+    }
+    // SAFETY: This exact imported method was bound with its native ABI.
+    let real: extern "system" fn(*mut c_void, *mut c_void, u64, u64, u32) = unsafe { std::mem::transmute(real) };
+    real(this, list, to, from, mode);
+    native_scene::record_structure_copy(list.cast(), to, from, mode);
+}
 
 /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X`,
 /// wrapped to name its geometry ([`geometry_ready`]).
@@ -562,6 +578,11 @@ fn wrapper_of(symbol: &str) -> Option<(usize, usize)> {
 /// sizes are answered and this is one of the two methods involved, or when
 /// the geometry of unpacked and built structures is named ([`geometry_ready`]).
 pub fn hook(symbol: &str, real: usize) -> Option<usize> {
+    #[cfg(windows)]
+    if symbol == COPY_SYMBOL && gpu_probe::scene_enabled() {
+        REAL[COPY].store(real, Ordering::Relaxed);
+        return Some(copy_structure as *const () as usize);
+    }
     if symbol == REHYDRATE_SYMBOL && (geometry_ready() || native_input::enabled()) {
         REAL[REHYDRATE].store(real, Ordering::Relaxed);
         return Some(rehydrate as *const () as usize);

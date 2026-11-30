@@ -7,7 +7,7 @@ use super::native_bindings::{Bindings, Extent, Pending};
 use super::native_tlas::TopLevel;
 use super::Inputs;
 use crate::host::{HostList, host, transition};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Release, AcqRel, Relaxed}};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -23,6 +23,7 @@ const LIVE_FRAME_SPACING: u64 = 96;
 const REQUESTS_PER_SCENE: usize = 1024;
 const REQUEST_LIFETIME: u64 = 240;
 const REBUILDS_PER_FRAME: u32 = 16;
+const MAX_COPY_DESTINATIONS: usize = 65_536;
 static PUBLISHED: AtomicU32 = AtomicU32::new(0);
 static LAST_PUBLISHED: AtomicU64 = AtomicU64::new(0);
 static CADENCE: Mutex<SceneCadence> = Mutex::new(SceneCadence { checks: 0, last_count: 0, next_frame: 0 });
@@ -103,10 +104,13 @@ impl SceneCadence {
 struct Ledger {
     generation: u64,
     bindings: Bindings<ID3D12Resource>,
+    copy_destinations: HashSet<u64>,
 }
 
 static LEDGER: LazyLock<Mutex<Ledger>> =
-    LazyLock::new(|| Mutex::new(Ledger { generation: 0, bindings: Bindings::new() }));
+    LazyLock::new(|| Mutex::new(Ledger {
+        generation: 0, bindings: Bindings::new(), copy_destinations: HashSet::new(),
+    }));
 
 fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
     LEDGER.lock().unwrap_or_else(|error| error.into_inner())
@@ -158,6 +162,40 @@ pub(crate) fn copy_addresses(list: Option<&HostList>, to: u64, from: u64, bytes:
     } else {
         update();
     }
+}
+
+/// Track clone and compaction only in the private native scene. An unknown
+/// compacted extent remains provisional and blocks full-scene acceptance.
+pub(super) fn record_structure_copy(this: crate::object::This, to: u64, from: u64, mode: u32) {
+    let valid = |at: u64| (1 << 32..1 << 40).contains(&at) && at.is_multiple_of(256);
+    if mode > 1 || to == from || !valid(to) || !valid(from) {
+        return;
+    }
+    crate::list::external(this, Box::new(move |list, _| {
+        list.defer_host(move || {
+            static COPIES: AtomicU32 = AtomicU32::new(0);
+            static MAPPED_SOURCES: AtomicU32 = AtomicU32::new(0);
+            let (aliased, unique) = {
+                let mut state = ledger();
+                if state.copy_destinations.len() < MAX_COPY_DESTINATIONS {
+                    state.copy_destinations.insert(to);
+                }
+                let before = state.bindings.len();
+                let aliased = state.bindings.copy_structure(to, from, mode == 1, MAX_BINDINGS);
+                if aliased || before != state.bindings.len() {
+                    state.generation = state.generation.wrapping_add(1);
+                }
+                (aliased, state.copy_destinations.len())
+            };
+            let copies = COPIES.fetch_add(1, Relaxed) + 1;
+            let mapped_sources = if aliased { MAPPED_SOURCES.fetch_add(1, Relaxed) + 1 }
+                else { MAPPED_SOURCES.load(Relaxed) };
+            if copies.is_power_of_two() || (aliased && mapped_sources.is_power_of_two()) {
+                tracing::info!(copies, mapped_sources, unique, "bvh builder structure copies");
+            }
+        });
+        false
+    }));
 }
 
 pub(super) fn forget(list: &HostList, at: u64, bytes: u64) {
@@ -365,13 +403,21 @@ fn record_scene(
         let matched = counters & 0xffff;
         let unverified = counters >> 16;
         let complete = !stale && missing == 0 && matched > 0 && native_bytes != 0 && unverified == 0;
-        let sampled = ledger().bindings.classify_missing(requests);
+        let (sampled, sampled_copy_destination) = {
+            let state = ledger();
+            let sampled = state.bindings.classify_missing(requests);
+            let sampled_copy_destination = requests.iter().copied()
+                .filter(|at| state.copy_destinations.contains(at) && !state.bindings.contains(*at))
+                .collect::<HashSet<_>>().len();
+            (sampled, sampled_copy_destination)
+        };
         if matched > 0 && !requests.is_empty() {
             REBUILDS.lock().unwrap_or_else(|e| e.into_inner()).remember(crate::frame::current(), requests);
         }
         tracing::info!(instances, matched, missing, unverified, stale, native_bytes, complete, mapped_models, exact_ranges,
             sampled_ready = sampled.ready, sampled_pending = sampled.pending,
-            sampled_interior = sampled.interior, sampled_absent = sampled.absent, "bvh native scene checked");
+            sampled_interior = sampled.interior, sampled_absent = sampled.absent, sampled_copy_destination,
+            "bvh native scene checked");
     });
     Some(())
 }

@@ -18,11 +18,30 @@ struct Answer {
     uint front;
 };
 
-RaytracingAccelerationStructure scene : register(t0);
-StructuredBuffer<Probe> probes : register(t1);
+#if defined(PROBE_SELECTION) || defined(PROBE_FALLBACK)
+#define PROBE_ROOT "SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+RWStructuredBuffer<uint> visits : register(u1);
+#else
+#define PROBE_ROOT "SRV(t0), SRV(t1), UAV(u0)"
+#endif
+
 RWStructuredBuffer<Answer> answers : register(u0);
 
-[RootSignature("SRV(t0), SRV(t1), UAV(u0)")]
+#ifdef PROBE_FALLBACK
+StructuredBuffer<Answer> referenceAnswers : register(t1);
+
+[RootSignature(PROBE_ROOT)]
+[numthreads(1, 1, 1)]
+void main(uint3 thread : SV_DispatchThreadID)
+{
+    answers[thread.x] = referenceAnswers[thread.x];
+    InterlockedAdd(visits[thread.x], 2);
+}
+#else
+RaytracingAccelerationStructure scene : register(t0);
+StructuredBuffer<Probe> probes : register(t1);
+
+[RootSignature(PROBE_ROOT)]
 [numthreads(1, 1, 1)]
 void main(uint3 thread : SV_DispatchThreadID)
 {
@@ -58,4 +77,8 @@ void main(uint3 thread : SV_DispatchThreadID)
         answer.front = query.CommittedTriangleFrontFace() ? 1 : 0;
     }
     answers[thread.x] = answer;
+#ifdef PROBE_SELECTION
+    InterlockedAdd(visits[thread.x], 1);
+#endif
 }
+#endif

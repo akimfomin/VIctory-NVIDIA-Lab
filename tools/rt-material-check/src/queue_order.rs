@@ -73,6 +73,8 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
     // SAFETY: the serialized signature bytes remain live through creation.
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &root_blob)? };
     let pipeline = compute_pipeline(&device, &root, &std::fs::read(shader_path)?)?;
+    let fallback = std::env::var_os("VICTORY_RT_CHECK_FALLBACK_SHADER")
+        .map(|path| compute_pipeline(&device, &root, &std::fs::read(path)?)).transpose()?;
     let signature = indirect.then(|| ray_arguments(&device, &root)).transpose()?;
     let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
     let compute = D3D12_COMMAND_LIST_TYPE_COMPUTE;
@@ -90,6 +92,19 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
     let setup = Recording::new(&device, direct)?;
     let bottoms = refit_triangle(&device, &setup.list, [triangles(&vertices)?, triangles(&shifted)?])?;
     uav_barrier(&setup.list);
+    let select = fallback.is_some();
+    let predicates = if select {
+        let status = upload(&device, &[1u64, u64::from(stale_generation), 1u64])?;
+        let predicate = buffer(&device, 24, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        // SAFETY: both 24-byte buffers survive the producer and consumer fences.
+        unsafe {
+            setup.list.CopyBufferRegion(&predicate, 0, &status, 0, 24);
+            transition(&setup.list, &predicate, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
+        }
+        Some((predicate, status))
+    } else {
+        None
+    };
     let setup_list = setup.close()?;
 
     let inputs = probes();
@@ -98,6 +113,11 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
     let offsets = [0.0, 2.0, 0.0];
     let total_bytes = answer_bytes * offsets.len() as u64;
     let readback = buffer(&device, total_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+    let visit_bytes = (inputs.len() * size_of::<u32>()) as u64;
+    let route_zero = select.then(|| upload(&device, &vec![0u32; inputs.len()])).transpose()?;
+    let route_readback = select.then(|| buffer(
+        &device, visit_bytes * offsets.len() as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+    )).transpose()?;
     let mut generations = Vec::with_capacity(offsets.len());
     let mut dispatches = Vec::with_capacity(offsets.len());
     for near_blas in [&bottoms.original, &bottoms.updated, &bottoms.original] {
@@ -114,13 +134,18 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
     }
 
     for i in 0..generations.len() {
-        let generation = if stale_generation && i == 1 { 0 } else { i };
+        let generation = if (stale_generation || select) && i == 1 { 0 } else { i };
         let scene = &generations[generation].2;
         let trace = Recording::new(&device, compute)?;
         let list = &trace.list;
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let result = buffer(&device, answer_bytes, D3D12_HEAP_TYPE_DEFAULT, uav)?;
         let args = indirect.then(|| upload(&device, &[0u32; ARGUMENT_WORDS])).transpose()?;
+        let visits = select.then(|| buffer(&device, visit_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST)).transpose()?;
+        let fallback_input = select.then(|| {
+            let expected: Vec<_> = inputs.iter().map(|&input| software(input, offsets[i])).collect();
+            upload(&device, &expected)
+        }).transpose()?;
         // SAFETY: the queue wait orders the selected scene's build. Root
         // views remain live and each copy writes a separate readback slice.
         unsafe {
@@ -128,19 +153,40 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
             list.SetComputeRootSignature(&root);
             list.SetComputeRootShaderResourceView(1, address(&probes));
             list.SetComputeRootUnorderedAccessView(2, address(&result));
+            let predicate = predicates.as_ref().map(|(buffer, _)| buffer);
+            if let Some((predicate, visits)) = predicate.zip(visits.as_ref()) {
+                let zero = route_zero.as_ref().ok_or("No route initialization buffer")?;
+                list.CopyBufferRegion(visits, 0, zero, 0, visit_bytes);
+                transition(list, visits, D3D12_RESOURCE_STATE_COPY_DEST, uav);
+                list.SetComputeRootUnorderedAccessView(3, address(visits));
+                list.SetPredication(predicate, i as u64 * 8, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            }
             if let Some((signature, args)) = signature.as_ref().zip(args.as_ref()) {
                 list.ExecuteIndirect(signature, 1, args, 0, None, 0);
             } else {
                 list.SetComputeRootShaderResourceView(0, address(&scene.structure));
                 list.Dispatch(inputs.len() as u32, 1, 1);
             }
+            if let Some((predicate, fallback)) = predicate.zip(fallback.as_ref()) {
+                let visits = visits.as_ref().ok_or("No route output")?;
+                let input = fallback_input.as_ref().ok_or("No reference results")?;
+                let route_readback = route_readback.as_ref().ok_or("No route readback")?;
+                uav_barrier(list);
+                list.SetPredication(predicate, i as u64 * 8, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+                list.SetPipelineState(fallback);
+                list.SetComputeRootShaderResourceView(1, address(input));
+                list.Dispatch(inputs.len() as u32, 1, 1);
+                list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                transition(list, visits, uav, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list.CopyBufferRegion(route_readback, i as u64 * visit_bytes, visits, 0, visit_bytes);
+            }
             transition(list, &result, uav, D3D12_RESOURCE_STATE_COPY_SOURCE);
             list.CopyBufferRegion(&readback, i as u64 * answer_bytes, &result, 0, answer_bytes);
         }
         let commands = trace.close()?;
-        dispatches.push((result, trace, commands, args, generation));
+        dispatches.push((result, trace, commands, args, generation, visits, fallback_input));
     }
-    for (_, _, _, args, generation) in &dispatches {
+    for (_, _, _, args, generation, _, _) in &dispatches {
         if let Some(args) = args {
             write_arguments(args, &generations[*generation].2.structure, inputs.len() as u32)?;
         }
@@ -179,6 +225,23 @@ pub(super) fn run(root_path: &Path, shader_path: &Path, stale_generation: bool, 
     let mismatches = answers.iter().zip(expected).filter(|(actual, expected)| **actual != *expected).count();
     if mismatches != 0 {
         return Err(format!("{mismatches} GPU results differed in queue order").into());
+    }
+    if let Some(visits) = &route_readback {
+        let bytes = visit_bytes as usize * offsets.len();
+        let range = D3D12_RANGE { Begin: 0, End: bytes };
+        // SAFETY: we have waited for all copies into this readback buffer.
+        let expected_counts = unsafe {
+            visits.Map(0, Some(&range), Some(&mut mapped))?;
+            let counts = std::slice::from_raw_parts(mapped.cast::<u32>(), inputs.len() * offsets.len());
+            let expected = counts.chunks_exact(inputs.len()).zip([1, 2, 1])
+                .all(|(batch, expected)| batch.iter().all(|&actual| actual == expected));
+            visits.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            expected
+        };
+        if !expected_counts {
+            return Err("Expected exactly one GPU path per ray, native then fallback then native".into());
+        }
+        println!("GPU path markers: native / fallback / native");
     }
     let path = if indirect { "late-bound indirect" } else { "direct" };
     println!("{} exact GPU results across three fenced scene generations on two queues ({path})", answers.len());

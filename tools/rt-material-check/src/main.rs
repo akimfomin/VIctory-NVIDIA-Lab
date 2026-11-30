@@ -1,0 +1,314 @@
+use std::error::Error;
+use std::ffi::c_void;
+use std::mem::{ManuallyDrop, size_of, size_of_val};
+use std::path::Path;
+use std::ptr::{copy_nonoverlapping, null_mut};
+
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::core::Interface;
+
+#[allow(dead_code)]
+#[path = "../../../crates/victory-shader/src/bvh.rs"]
+mod bvh;
+
+#[path = "../../../crates/victory-gpu/src/dxr/native_blas.rs"]
+mod native_blas;
+
+#[path = "../../../crates/victory-gpu/src/dxr/native_tlas.rs"]
+mod native_tlas;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const VERTICES: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
+const REAR: u32 = 0x10;
+const FRONT: u32 = 0x20;
+type Answer = [u32; 8];
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Probe {
+    origin: [f32; 3],
+    tmin: f32,
+    direction_z: f32,
+    extent: f32,
+    mask: u32,
+    flags: u32,
+}
+
+fn probe(x: f32, mask: u32) -> Probe {
+    Probe {
+        origin: [x, 0.25, 0.0], tmin: 0.0, direction_z: 1.0, extent: 8.0, mask, flags: 0,
+    }
+}
+
+fn probes() -> [Probe; 13] {
+    let center = probe(0.25, 3);
+    [
+        center,
+        probe(0.25, 2),
+        probe(0.25, 4),
+        probe(2.25, 3),
+        Probe { extent: 3.0, ..center },
+        Probe { tmin: 3.5, ..center },
+        Probe { flags: REAR, ..center },
+        Probe { flags: FRONT, ..center },
+        Probe { origin: [0.25, 0.25, 6.0], direction_z: -1.0, flags: FRONT, ..center },
+        Probe { origin: [0.375, 0.125, 0.0], ..center },
+        probe(0.625, 3),
+        probe(0.375, 1),
+        probe(2.625, 3),
+    ]
+}
+
+fn software(input: Probe, near_x: f32) -> Answer {
+    let ray = bvh::Ray::new(input.origin, [0.0, 0.0, input.direction_z], input.extent);
+    let front = input.direction_z > 0.0;
+    if (front && input.flags == FRONT) || (!front && input.flags == REAR) {
+        return [0; 8];
+    }
+    let mut best = ray.extent;
+    let mut answer = [0; 8];
+    for (id, mask, x, z) in [(11, 1, near_x, 2.0), (22, 2, 0.0, 4.0)] {
+        if input.mask & mask == 0 {
+            continue;
+        }
+        let vertices = VERTICES.map(|[vx, vy, vz]| [vx + x, vy, vz + z]);
+        let [numerator, denominator, u, v] = bvh::triangle(&vertices, &ray);
+        let distance = numerator / denominator;
+        if id == 11 && v / denominator < 0.5 {
+            continue;
+        }
+        if distance >= input.tmin && distance < best {
+            best = distance;
+            answer = [1, id, 0, 0, distance.to_bits(), (u / denominator).to_bits(),
+                      (v / denominator).to_bits(), u32::from(front)];
+        }
+    }
+    answer
+}
+
+fn buffer(device: &ID3D12Device5, bytes: u64, heap: D3D12_HEAP_TYPE,
+          state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
+    let props = D3D12_HEAP_PROPERTIES {
+        Type: heap, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default()
+    };
+    let mut flags = D3D12_RESOURCE_FLAG_NONE;
+    if heap == D3D12_HEAP_TYPE_DEFAULT {
+        flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1,
+        DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags, ..Default::default()
+    };
+    let mut resource = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource,
+        )?;
+    }
+    resource.ok_or_else(|| "CreateCommittedResource produced no resource".into())
+}
+
+fn upload<T>(device: &ID3D12Device5, data: &[T]) -> Result<ID3D12Resource> {
+    let bytes = size_of_val(data);
+    let resource = buffer(device, bytes as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    let mut mapped: *mut c_void = null_mut();
+    let empty = D3D12_RANGE { Begin: 0, End: 0 };
+    let written = D3D12_RANGE { Begin: 0, End: bytes };
+    unsafe {
+        resource.Map(0, Some(&empty), Some(&mut mapped))?;
+        copy_nonoverlapping(data.as_ptr().cast::<u8>(), mapped.cast::<u8>(), bytes);
+        resource.Unmap(0, Some(&written));
+    }
+    Ok(resource)
+}
+
+fn address(buffer: &ID3D12Resource) -> u64 {
+    unsafe { buffer.GetGPUVirtualAddress() }
+}
+
+fn instance(blas: &ID3D12Resource, id: u32, mask: u32, x: f32, z: f32)
+    -> D3D12_RAYTRACING_INSTANCE_DESC {
+    D3D12_RAYTRACING_INSTANCE_DESC {
+        Transform: [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, z],
+        _bitfield1: id | (mask << 24),
+        _bitfield2: 0,
+        AccelerationStructure: address(blas),
+    }
+}
+
+fn uav_barrier(list: &ID3D12GraphicsCommandList4) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+            pResource: ManuallyDrop::new(None),
+        }) },
+        ..Default::default()
+    };
+    unsafe { list.ResourceBarrier(&[barrier]); }
+}
+
+fn compute_pipeline(device: &ID3D12Device5, root: &ID3D12RootSignature, shader: &[u8]) -> Result<ID3D12PipelineState> {
+    let mut pipeline = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len(),
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let result = device.CreateComputePipelineState(&pipeline);
+        ManuallyDrop::drop(&mut pipeline.pRootSignature);
+        Ok(result?)
+    }
+}
+
+fn transition(list: &ID3D12GraphicsCommandList4, resource: &ID3D12Resource,
+              from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) {
+        let mut barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: ManuallyDrop::new(Some(resource.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: from, StateAfter: to,
+                }),
+            },
+            ..Default::default()
+        };
+        unsafe {
+            list.ResourceBarrier(std::slice::from_ref(&barrier));
+            ManuallyDrop::drop(&mut (&mut *barrier.Anonymous.Transition).pResource);
+        }
+}
+
+fn finish(list: &ID3D12GraphicsCommandList4, queue: &ID3D12CommandQueue, fence: &ID3D12Fence) -> Result<()> {
+    unsafe {
+        list.Close()?;
+        queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+        queue.Signal(fence, 1)?;
+        let event = CreateEventW(None, false, false, None)?;
+        let waiting = fence.SetEventOnCompletion(1, event);
+        let ended = if waiting.is_ok() { WaitForSingleObject(event, 20_000) } else { WAIT_OBJECT_0 };
+        CloseHandle(event)?;
+        waiting?;
+        if ended != WAIT_OBJECT_0 || fence.GetCompletedValue() != 1 {
+            return Err("The GPU fence did not complete".into());
+        }
+    }
+    Ok(())
+}
+
+fn run(root_path: &Path, shader_path: &Path) -> Result<()> {
+    let root_blob = std::fs::read(root_path)?;
+    let shader = std::fs::read(shader_path)?;
+    let inputs = probes();
+    let output_bytes = (size_of::<Answer>() * inputs.len()) as u64;
+    let mut device: Option<ID3D12Device5> = None;
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device)?; }
+    let device = device.ok_or("No D3D12 device")?;
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &root_blob)? };
+    let pipeline = compute_pipeline(&device, &root, &shader)?;
+    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
+    })? };
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)? };
+    let list: ID3D12GraphicsCommandList4 = unsafe {
+        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pipeline)?
+    };
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+
+
+    let vertices = upload(&device, &VERTICES)?;
+    let probes = upload(&device, &inputs)?;
+    let geometry = native_blas::triangles(
+        address(&vertices), VERTICES.len() as u32, None, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+    ).ok_or("Invalid triangle buffers")?;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let postbuild = buffer(&device, 8, D3D12_HEAP_TYPE_DEFAULT, uav)?;
+    let bottom = unsafe { native_blas::BottomLevel::record(&device, &list, &[geometry], Some(address(&postbuild)))? };
+    assert_ne!(address(&bottom.scratch), 0);
+    uav_barrier(&list);
+
+
+    let descs = |near_x| {
+        let mut near = instance(&bottom.structure, 11, 1, near_x, 2.0);
+        near._bitfield2 = (D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE.0 as u32) << 24;
+        [near, instance(&bottom.structure, 22, 2, 0.0, 4.0)]
+    };
+    let initial = upload(&device, &descs(0.0))?;
+    let moved = upload(&device, &descs(2.0))?;
+    let tlas = unsafe { native_tlas::TopLevel::record(&device, &list, address(&initial), 2, 0)? };
+    let result = buffer(&device, output_bytes, D3D12_HEAP_TYPE_DEFAULT, uav)?;
+    let total_bytes = 2 * output_bytes + 8;
+    let readback = buffer(&device, total_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+    let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    unsafe {
+        list.SetPipelineState(&pipeline);
+        list.SetComputeRootSignature(&root);
+        list.SetComputeRootShaderResourceView(0, address(&tlas.structure));
+        list.SetComputeRootShaderResourceView(1, address(&probes));
+        list.SetComputeRootUnorderedAccessView(2, address(&result));
+        for pass in 0..2 {
+            if pass > 0 {
+                assert!(tlas.update(&list, address(&moved), 1).is_err());
+                tlas.update(&list, address(&moved), 2)?;
+            }
+            uav_barrier(&list);
+            list.Dispatch(inputs.len() as u32, 1, 1);
+            transition(&list, &result, uav, copy_source);
+            list.CopyBufferRegion(&readback, pass * output_bytes, &result, 0, output_bytes);
+            if pass == 0 {
+                transition(&list, &result, copy_source, uav);
+                uav_barrier(&list);
+            }
+        }
+        transition(&list, &postbuild, uav, copy_source);
+        list.CopyBufferRegion(&readback, 2 * output_bytes, &postbuild, 0, 8);
+        finish(&list, &queue, &fence)?;
+        let mut mapped: *mut c_void = null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: total_bytes as usize };
+        readback.Map(0, Some(&range), Some(&mut mapped))?;
+        let answers = std::slice::from_raw_parts(mapped.cast::<Answer>(), 2 * inputs.len()).to_vec();
+        let built = mapped.cast::<u8>().add((2 * output_bytes) as usize).cast::<u64>().read_unaligned();
+        readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        assert!(built > 0 && built <= bottom.structure.GetDesc().Width);
+        let mut failures = 0;
+        for (pass, near_x) in [0.0, 2.0].into_iter().enumerate() {
+            for (i, input) in inputs.iter().enumerate() {
+                let observed = answers[pass * inputs.len() + i];
+                let expected = software(*input, near_x);
+                if observed != expected {
+                    eprintln!("pass={pass} case={i} expected={expected:08x?} observed={observed:08x?}");
+                    failures += 1;
+                }
+            }
+        }
+        if failures != 0 {
+            return Err(format!("{failures} GPU results differed").into());
+        }
+        let changed = answers[..inputs.len()].iter().zip(&answers[inputs.len()..])
+            .filter(|(before, after)| before != after).count();
+        assert!(changed > 0);
+        assert_eq!(answers[0][1], 22, "transparent near hit must reveal the opaque rear hit");
+        assert_eq!(answers[10][1], 11, "accepted near material must be the nearest hit");
+        assert_eq!(answers[11][0], 0, "a transparent hit without a rear candidate must miss");
+        assert_eq!(answers[inputs.len() + 12][1], 11, "the moved non-opaque instance must accept the same material");
+        println!("{} exact GPU results; {} rays changed after the in-place TLAS update", answers.len(), changed);
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.len() != 3 {
+        return Err("usage: bvh64-native-check ROOT_SIGNATURE SHADER".into());
+    }
+    run(Path::new(&args[1]), Path::new(&args[2]))
+}

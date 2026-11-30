@@ -8,6 +8,7 @@ The control measured 14.61 median rendered FPS at the stationary checkpoint and 
 
 ## Source and contributor entry points
 
+- [Latest development handoff](https://github.com/akimfomin/VIctory-NVIDIA-Lab/blob/codex/development-handoff/docs/HANDOFF.md) and [source archive with replay instructions](https://github.com/akimfomin/VIctory-NVIDIA-Lab/tree/codex/development-handoff/handoff)
 - [Pinned upstream and patch stacks](docs/SOURCE.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Contributing and review](CONTRIBUTING.md)

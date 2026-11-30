@@ -1,0 +1,190 @@
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 39eb67c10b06ac4fc55aa96561ff0cecd639eae8..b5354198ce0a306ce898515273a13db24abcfcdc 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -76,6 +76,10 @@ pub(crate) struct Pending {
+     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
+     /// memory is not tried again.
+     retry_at: AtomicU64,
++    /// How many times this pipeline was put off because the host refused it
++    /// for want of memory ([`OUT_OF_MEMORY_RETRIES`]): after that many, the
++    /// refusal is recorded for the run as any other is.
++    oom_retries: AtomicU32,
+     /// The first frame whose draw of this pass over the screen was dropped
+     /// after the whole wait (`u64::MAX`: none, or already drawn since).
+     screen_dropped: AtomicU64,
+@@ -375,6 +379,7 @@ impl Pending {
+             waiters: AtomicU32::new(0),
+             building: Mutex::new(()),
+             retry_at: AtomicU64::new(0),
++            oom_retries: AtomicU32::new(0),
+         }
+     }
+ 
+@@ -402,17 +407,32 @@ impl Pending {
+             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+             if self.made.get().is_none() {
+                 crate::memguard::take_deferred();
++                super::refused::take_out_of_memory();
+                 // A failed translation must complete this queue entry and wake its waiters:
+                 // a panic left `made` empty for ever and the worker thread gone with it.
+-                let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
+-                    Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
++                let (built, deferred, out_of_memory) = match catch_unwind(AssertUnwindSafe(build)) {
++                    Ok(pipeline) => (
++                        pipeline,
++                        crate::memguard::take_deferred(),
++                        super::refused::take_out_of_memory(),
++                    ),
+                     Err(_) => {
+                         tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+                         crate::memguard::take_deferred();
+-                        (None, false)
++                        super::refused::take_out_of_memory();
++                        (None, false, false)
+                     }
+                 };
+-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
++                // The host refused it only for want of memory: the pipeline is not
++                // refused for the run, it is asked for again after the same wait the
++                // memory guard's own deferrals use. A handful of tries, then it is
++                // recorded as any other refusal, so a card that is really full does
++                // not retry for ever.
++                let tries = self.oom_retries.load(Ordering::Relaxed);
++                if retry_after_refusal(built.is_none(), deferred, out_of_memory, tries) {
++                    self.oom_retries.store(tries + 1, Ordering::Relaxed);
++                    self.defer_after_out_of_memory();
++                } else if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                     self.defer();
+                 }
+             }
+@@ -427,6 +447,21 @@ impl Pending {
+ /// is tried again.
+ const RETRY_AFTER_MS: u64 = 1000;
+ 
++/// How many times a pipeline the host refused for want of memory is asked for
++/// again before the refusal is recorded for the run. Three covers a streaming
++/// burst of a few seconds without turning a card that is really full into a
++/// compile loop.
++const OUT_OF_MEMORY_RETRIES: u32 = 3;
++
++/// Whether a build that gave nothing is asked for again rather than recorded as
++/// refused for the run: the host refused it for want of memory (`out_of_memory`),
++/// the memory guard did not itself put the compile off (`deferred`, which
++/// [`settle`] already leaves unrecorded), and this pipeline has not used up its
++/// tries.
++fn retry_after_refusal(built_nothing: bool, deferred: bool, out_of_memory: bool, tries: u32) -> bool {
++    built_nothing && !deferred && out_of_memory && tries < OUT_OF_MEMORY_RETRIES
++}
++
+ /// Records what a build gave in `slot`, once: true if it was recorded. A build
+ /// that gave nothing because the memory guard put off its compile (`deferred`)
+ /// is not recorded: the pipeline is not refused, only not made yet, and the
+@@ -461,6 +496,24 @@ impl Pending {
+         self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
+         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+     }
++
++    /// The host refused the compile for want of memory: queued again by the next
++    /// ask after [`RETRY_AFTER_MS`], and not recorded as refused unless that many
++    /// tries have been made ([`OUT_OF_MEMORY_RETRIES`]).
++    fn defer_after_out_of_memory(&self) {
++        static SAID: AtomicU64 = AtomicU64::new(0);
++        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
++        if n == 1 || n.is_power_of_two() {
++            tracing::warn!(
++                shaders = ?self.shaders,
++                so_far = n,
++                tries = self.oom_retries.load(Ordering::Relaxed),
++                "host pipeline refused for want of memory: it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
++            );
++        }
++        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
++        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
++    }
+ }
+ 
+ /// Why a pipeline has no host pipeline (diagnostics): left out on purpose
+@@ -2511,4 +2564,27 @@ mod tests {
+         );
+         assert_eq!(rt_skin_default.left_out, None);
+     }
++    #[test]
++    fn a_refusal_for_want_of_memory_is_asked_for_again_three_times() {
++        // The host refused it and the device is still there: not recorded, asked again.
++        assert!(retry_after_refusal(true, false, true, 0));
++        assert!(retry_after_refusal(true, false, true, 2));
++        // The third try is the last: after it the refusal stands for the run.
++        assert!(!retry_after_refusal(true, false, true, 3));
++        assert!(!retry_after_refusal(true, false, true, 99));
++    }
++
++    #[test]
++    fn a_refusal_of_any_other_kind_is_recorded_at_once() {
++        // A shader the device cannot make, or a refusal whose memory came from the
++        // guard's own deferral (which `settle` already leaves unrecorded): no retry.
++        assert!(!retry_after_refusal(true, false, false, 0));
++        assert!(!retry_after_refusal(true, true, true, 0));
++    }
++
++    #[test]
++    fn a_pipeline_that_was_built_is_never_retried() {
++        assert!(!retry_after_refusal(false, false, true, 0));
++        assert!(!retry_after_refusal(false, false, false, 0));
++    }
+ }
+diff --git a/crates/victory-gpu/src/pipeline/refused.rs b/crates/victory-gpu/src/pipeline/refused.rs
+index 55e74a09fbb94c7c94c5936d8203fb7ebd2eaa71..3b3520282529e5cfd7b3e9df5cdafdfb34154129 100644
+--- a/crates/victory-gpu/src/pipeline/refused.rs
++++ b/crates/victory-gpu/src/pipeline/refused.rs
+@@ -194,6 +194,23 @@ struct Seen {
+ 
+ static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+ 
++thread_local! {
++    /// This worker's compile was refused for memory while the device was still live.
++    /// A temporary streaming spike can leave one pipeline refused for the run (#2520).
++    static OUT_OF_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Whether a refusal on this worker since the last call was the host running out of memory:
++/// the caller asks this after a build came back empty, and makes the pipeline
++/// again later rather than recording it as refused for the run.
++pub(crate) fn take_out_of_memory() -> bool {
++    OUT_OF_MEMORY.replace(false)
++}
++
++/// The one code that means "no memory right now" rather than "this cannot be
++/// made": `E_OUTOFMEMORY`, as `0x8007000E`.
++const E_OUTOFMEMORY: u32 = 0x8007_000E;
++
+ fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
+     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+     f(seen.get_or_insert_with(|| Seen {
+@@ -236,6 +253,11 @@ pub(crate) fn failed(
+         // SAFETY: a plain query of the device.
+         .and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err())
+         .map(|e| e.code().0 as u32);
++    // Out of memory, with the device still there: the pipeline is not refused
++    // for the run, only not made yet, and `make` asks again after its wait.
++    if hr == E_OUTOFMEMORY && removed.is_none() {
++        OUT_OF_MEMORY.set(true);
++    }
+     let messages = host.and_then(|h| h.log_messages());
+     let lacks = lacks(code);
+     let reason = if !lacks.is_empty() {
+@@ -331,6 +353,14 @@ pub(crate) fn summary(always: bool) {
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn workers_cannot_take_each_others_memory_failures() {
++        super::OUT_OF_MEMORY.set(true);
++        assert!(!std::thread::spawn(super::take_out_of_memory).join().unwrap());
++        assert!(super::take_out_of_memory());
++        assert!(!super::take_out_of_memory());
++    }
++
+     #[test]
+     fn a_guard_deferral_is_counted_only_if_the_driver_later_refuses() {
+         use crate::memguard::{self, Verdict};

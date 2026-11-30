@@ -24,6 +24,23 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+mod native_input;
+mod packed_mesh;
+#[cfg(windows)]
+mod gpu_commands;
+#[cfg(windows)]
+mod gpu_probe;
+#[cfg(windows)]
+mod native_blas;
+#[cfg(windows)]
+mod native_bindings;
+#[cfg(windows)]
+mod instance_commands;
+#[cfg(windows)]
+mod native_tlas;
+#[cfg(windows)]
+pub(crate) mod native_scene;
+
 /// `VICTORY_BVH_SIZE_ANSWER`'s meaning: on unless `0`.
 pub fn parse_answers(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim() != "0")
@@ -387,8 +404,15 @@ fn put_answer(slot: u64, size: u64) {
     crate::host::write_mapped(slot as *mut u8, bytes.as_ptr(), bytes.len());
 }
 
+struct SizeAnswer {
+    index: usize,
+    dest: u64,
+    slot: u64,
+    bytes: u64,
+}
+
 /// Writes the answer into each compacted-size slot of a batched build.
-fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
+fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<SizeAnswer> {
     let mut answered = Vec::new();
     let Some(bytes) = title_bytes(descs, ELEMENT_BYTES * (n as usize).min(4096)) else {
         return answered;
@@ -416,7 +440,7 @@ fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
                 continue;
             }
             put_answer(slot, size);
-            answered.push((slot, size));
+            answered.push(SizeAnswer { index: k, dest: element.desc.dest, slot, bytes: size });
         }
     }
     answered
@@ -424,6 +448,9 @@ fn answer_sizes(this: *mut c_void, n: u32, descs: u64) -> Vec<(u64, u64)> {
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`.
 extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void) {
+    if native_input::enabled() {
+        native_input::observe(n, descs as u64, ELEMENT_BYTES as u64, false);
+    }
     let answered = if answers() {
         answer_sizes(this, n, descs as u64)
     } else {
@@ -437,10 +464,14 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: 
         // SAFETY: the method the title imported, with the title's arguments.
         let real: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void) = unsafe { std::mem::transmute(real) };
         real(this, list, n, descs);
+        #[cfg(windows)]
+        if gpu_probe::scene_enabled() {
+            gpu_probe::queue_scene(list.cast(), n, descs as u64, None, &answered);
+        }
     }
     // The builder may have recorded a size while it ran; the title needs
     // ours when it reads the slot.
-    for (slot, size) in answered {
+    for SizeAnswer { slot, bytes: size, .. } in answered {
         if title_bytes(slot, 8).is_some_and(|b| qword(&b, 0) != size) {
             put_answer(slot, size);
         }
@@ -454,7 +485,10 @@ const REHYDRATE_SYMBOL: &str = "?RehydrateRaytracingAccelerationStructureBatched
 
 /// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X`,
 /// wrapped to name its geometry ([`geometry_ready`]).
-extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void, sizes: *const u64) -> i32 {
+extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs: *const c_void, addresses: *const u64) -> i32 {
+    if native_input::enabled() {
+        native_input::observe(n, descs as u64, BUILD_DESC_BYTES as u64, true);
+    }
     if geometry_ready() {
         crate::memory::name_geometry(geometry_ranges(n, descs as u64, BUILD_DESC_BYTES as u64));
     }
@@ -464,7 +498,15 @@ extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs
     }
     // SAFETY: the method the title imported, with the title's arguments.
     let real: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void, *const u64) -> i32 = unsafe { std::mem::transmute(real) };
-    real(this, list, n, descs, sizes)
+    let result = real(this, list, n, descs, addresses);
+    #[cfg(windows)]
+    if result >= 0 && geometry_ready() {
+        if gpu_probe::scene_enabled() {
+            gpu_probe::queue_scene(list.cast(), n, descs as u64, Some(addresses as u64), &[]);
+        }
+        gpu_probe::queue(list.cast(), n, descs as u64);
+    }
+    result
 }
 
 /// `VICTORY_BVH_GEOMETRY_READY` (on unless `0`, with `VICTORY_BVH_BUILDER=1`):
@@ -520,11 +562,11 @@ fn wrapper_of(symbol: &str) -> Option<(usize, usize)> {
 /// sizes are answered and this is one of the two methods involved, or when
 /// the geometry of unpacked and built structures is named ([`geometry_ready`]).
 pub fn hook(symbol: &str, real: usize) -> Option<usize> {
-    if symbol == REHYDRATE_SYMBOL && geometry_ready() {
+    if symbol == REHYDRATE_SYMBOL && (geometry_ready() || native_input::enabled()) {
         REAL[REHYDRATE].store(real, Ordering::Relaxed);
         return Some(rehydrate as *const () as usize);
     }
-    if symbol == BATCHED_SYMBOL && !answers() && geometry_ready() {
+    if symbol == BATCHED_SYMBOL && !answers() && (geometry_ready() || native_input::enabled()) {
         REAL[BATCHED].store(real, Ordering::Relaxed);
         return Some(batched as *const () as usize);
     }
@@ -758,7 +800,12 @@ mod tests {
         // kind of information is the builder's again.
         assert!(hold_slot(slot(3)));
         let answered = answer_sizes(std::ptr::null_mut(), 3, elements.as_ptr() as u64);
-        assert_eq!(answered, [(slot(0), 0x2000), (slot(1), 0x3000), (slot(2), 0x1000)]);
+        let seen: Vec<_> = answered.iter().map(|a| (a.index, a.dest, a.slot, a.bytes)).collect();
+        assert_eq!(seen, [
+            (0, 0xd_6000_0100, slot(0), 0x2000),
+            (1, 0xd_6000_4100, slot(1), 0x3000),
+            (2, 0xd_6000_8100, slot(2), 0x1000),
+        ]);
         assert_eq!(*slots, [0x2000, 0x3000, 0x1000, 0xAAAA]);
         // The builder's stores land late: off the answered slots only.
         let title: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();

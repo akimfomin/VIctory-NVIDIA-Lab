@@ -3817,6 +3817,7 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
+    bvh_status: Vec<(crate::texback::ReadBack, usize, Box<dyn Fn(u32, u32, u64, &[u64]) + Send + Sync>)>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3886,6 +3887,7 @@ impl Deferred {
         self.textures.clear();
         self.writes.clear();
         self.backs.clear();
+        self.bvh_status.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
@@ -6724,6 +6726,16 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    for (buffer, maximum_requests, completed) in &list.deferred().bvh_status {
+        // SAFETY: the probe owns the sixteen-byte header through this
+        // flight. Every request below the reported limit was written.
+        let status = unsafe { buffer.data().cast::<u32>().read_unaligned() };
+        let matched = unsafe { buffer.data().add(4).cast::<u32>().read_unaligned() };
+        let native_bytes = unsafe { buffer.data().add(8).cast::<u64>().read_unaligned() };
+        let count = (status as usize).min(*maximum_requests).min(buffer.capacity().saturating_sub(16) as usize / 8);
+        let requests = unsafe { std::slice::from_raw_parts(buffer.data().add(16).cast::<u64>(), count) };
+        completed(status, matched, native_bytes, requests);
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -10876,6 +10888,7 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
+                && deferred.bvh_status.is_empty()
                 && deferred.texture_backs.is_empty())
             {
                 return false;
@@ -11120,6 +11133,19 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: crate::texback::ReadBack, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    pub(crate) fn defer_bvh_status(
+        &self, buffer: crate::texback::ReadBack, completed: impl Fn(u32, u32, u64) + Send + Sync + 'static,
+    ) {
+        self.defer_bvh_requests(buffer, 0, move |status, matched, bytes, _| completed(status, matched, bytes));
+    }
+
+    pub(crate) fn defer_bvh_requests(
+        &self, buffer: crate::texback::ReadBack, max_requests: usize,
+        completed: impl Fn(u32, u32, u64, &[u64]) + Send + Sync + 'static,
+    ) {
+        self.deferred().bvh_status.push((buffer, max_requests, Box::new(completed)));
     }
 
     #[cfg(test)]

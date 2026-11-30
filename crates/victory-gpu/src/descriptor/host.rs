@@ -2969,6 +2969,12 @@ impl HostHeap {
         Self::new_with(sampler, count, None, dynamic_slots_override())
     }
 
+    /// The decoder can run on a title list before it has set a view heap.
+    pub(crate) fn for_dxr_probe() -> Option<Self> {
+        let slots = crate::memory::COPIES + 1;
+        Self::new_with(false, 1, Some(slots + 1), Some(slots))
+    }
+
     fn new_with(
         sampler: bool,
         count: u32,

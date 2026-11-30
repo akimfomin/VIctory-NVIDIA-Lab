@@ -2397,10 +2397,7 @@ impl State {
         compute: bool,
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => crate::descriptor::heap(h as This).host(),
-        }?;
+        let heap = self.view_heap()?;
         let (mut addresses, mut constants) = (Vec::new(), Vec::new());
         // (What it may write: its root views of unordered access.)
         let written: Vec<u64> = t
@@ -2426,7 +2423,16 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+        crate::memory::ready(
+            list, heap, crate::memory::Sources::Addresses(&addresses), &written, &constants, use_, t.threads,
+        )
+    }
+
+    pub(crate) fn view_heap(&self) -> Option<&crate::descriptor::host::HostHeap> {
+        match self.heaps[0] {
+            0 => None,
+            h => crate::descriptor::heap(h as This).host(),
+        }
     }
 
     /// The bound heap holding `handle`.

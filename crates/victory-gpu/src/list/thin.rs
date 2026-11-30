@@ -1499,7 +1499,7 @@ mod tests {
         let make = || -> super::super::External {
             let guard = Counted(dropped.clone());
             let ran = ran.clone();
-            Box::new(move |_| {
+            Box::new(move |_, _| {
                 let _kept = &guard;
                 ran.fetch_add(1, Relaxed);
                 true

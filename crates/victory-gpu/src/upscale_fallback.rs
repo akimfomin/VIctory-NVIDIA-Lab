@@ -215,7 +215,7 @@ pub fn upscale(up: &Upscale) -> bool {
     let (colour_at, output_at) = (colour as usize, output as usize);
     crate::list::external(
         up.list,
-        Box::new(move |host_list| {
+        Box::new(move |host_list, _| {
             let (colour, output) = (colour_at as *const crate::object::Object, output_at as *const crate::object::Object);
             let Some(host) = crate::host::host() else { return false };
             const SHADER_READ: u32 = 0x40; // non-pixel shader resource

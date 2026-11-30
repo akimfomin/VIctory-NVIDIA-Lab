@@ -207,7 +207,7 @@ fn with_state_on(
 /// there and says whether it recorded into it; if it did, what the title set
 /// is set again before the title's next draw or dispatch.
 #[cfg(windows)]
-pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList, &crate::draw::State) -> bool + Send>;
 
 /// Runs `work` at this place of title list `this`: now, or, with
 /// `VICTORY_THIN=1`, when the list's calls are translated (in their order).
@@ -232,7 +232,7 @@ pub(crate) fn external(this: This, work: External) -> bool {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
-        if work(host) {
+        if work(host, state) {
             state.replay(host);
         }
     });
@@ -1231,6 +1231,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
+    crate::dxr::native_scene::copy(list, to as u64, from as u64, len as u64);
     let placed = list.place_copy(to as usize, from as usize, len);
     let late = !placed && crate::host::place::late_size_copy(to as usize, from as usize, len);
     if placed {
@@ -2073,7 +2074,7 @@ fn clear_uav(
         };
         external(
             this,
-            Box::new(move |list| clear_uav_on_host(list, resource as This, desc, values, &rects)),
+            Box::new(move |list, _| clear_uav_on_host(list, resource as This, desc, values, &rects)),
         );
     }
     #[cfg(not(windows))]
@@ -2215,6 +2216,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     {
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
+            crate::dxr::native_scene::copy_addresses(Some(list), dst, src, len as u64);
             with_state(this, |_, state| state.copied());
             return;
         }
@@ -2224,6 +2226,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             {
                 // SAFETY: both ranges are committed title memory.
                 unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                crate::dxr::native_scene::copy_addresses(None, dst, src, len as u64);
             }
         });
     }

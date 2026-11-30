@@ -1484,7 +1484,7 @@ pub fn upscale(up: &Upscale) -> Taken {
     let up = *up;
     let asked = crate::list::external(
         up.list,
-        Box::new(move |host| {
+        Box::new(move |host, _| {
             if framegen {
                 note(host, &up, id);
             }
@@ -1521,7 +1521,7 @@ pub fn record_host_upscale(
         return false;
     }
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
-    crate::list::external(up.list, Box::new(move |host| {
+    crate::list::external(up.list, Box::new(move |host, _| {
         let mut textures = std::array::from_fn(|_| None);
         for (i, (resource, state)) in up.resources.into_iter().enumerate() {
             if resource.is_null() {

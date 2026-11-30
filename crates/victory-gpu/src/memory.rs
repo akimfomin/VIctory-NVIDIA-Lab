@@ -83,7 +83,7 @@ use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer).
-const COPIES: u32 = (1 << 12) - 1;
+pub(crate) const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
@@ -390,6 +390,12 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+    pub(crate) copy_count: u32,
+}
+
+pub(crate) enum Sources<'a> {
+    Addresses(&'a [u64]),
+    Ranges(&'a [(u64, u64)]),
 }
 
 impl Memory {
@@ -1273,7 +1279,7 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
-    addresses: &[u64],
+    sources: Sources<'_>,
     written: &[u64],
     constants: &[u32],
     use_: Use,
@@ -1285,6 +1291,10 @@ pub(crate) fn ready(
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    let (addresses, ranges): (&[u64], &[(u64, u64)]) = match sources {
+        Sources::Addresses(addresses) => (addresses, &[]),
+        Sources::Ranges(ranges) => (&[], ranges),
+    };
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
@@ -1318,6 +1328,12 @@ pub(crate) fn ready(
     // memory is refused.
     let held = |m: &Memory| m.pages.len() as u64;
     let before = held(m);
+    for &(at, len) in ranges {
+        m.ready(at, len);
+    }
+    if !ranges.is_empty() {
+        m.bring_up(list);
+    }
     for (i, &c) in constants.iter().enumerate() {
         if let Some(&high) = constants.get(i + 1)
             && (1..=0x1F).contains(&high)
@@ -1457,6 +1473,7 @@ pub(crate) fn ready(
         directory: directory.gpu(directory.span().0),
         faults: m.faults.2,
         base,
+        copy_count: m.copies.len() as u32,
     })
 }
 

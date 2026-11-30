@@ -1,10 +1,12 @@
 param(
     [string]$Dxc = 'dxc.exe',
     [string]$Dxv = 'dxv.exe',
-    [switch]$Refit
+    [switch]$Refit,
+    [switch]$QueueOrder
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Refit -and $QueueOrder) { throw 'Choose only one scenario' }
 $PSNativeCommandUseErrorActionPreference = $false
 $root = $PSScriptRoot
 $target = Join-Path $root '../../target/rt-material-check'
@@ -34,6 +36,10 @@ if ($Refit) {
     $scenario = @('refit')
     $expectedMismatches = 3
 }
+if ($QueueOrder) {
+    $scenario = @('queue')
+    $expectedMismatches = 3
+}
 & $probe $signature (Join-Path $shaderDirectory 'material.dxil') @scenario
 if ($LASTEXITCODE) { throw 'Material parity failed' }
 
@@ -43,4 +49,12 @@ if ($LASTEXITCODE -eq 0 -or ($negative -join [Environment]::NewLine) -notmatch "
     throw "The negative control did not report $expectedMismatches material mismatches"
 }
 Write-Output "Negative control detected $expectedMismatches missing material acceptances."
+if ($QueueOrder) {
+    $stale = & $probe $signature (Join-Path $shaderDirectory 'material.dxil') 'queue-stale' 2>&1
+    if ($LASTEXITCODE -eq 0 -or ($stale -join [Environment]::NewLine) -notmatch '\b2 GPU results differed in queue order\b') {
+        $stale
+        throw 'The stale scene control did not find two mismatches'
+    }
+    Write-Output 'Negative control detected two hits affected by using a stale scene.'
+}
 exit 0

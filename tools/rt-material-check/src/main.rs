@@ -21,6 +21,8 @@ mod native_blas;
 #[path = "../../../crates/victory-gpu/src/dxr/native_tlas.rs"]
 mod native_tlas;
 
+mod queue_order;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const VERTICES: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
@@ -208,12 +210,19 @@ fn finish(list: &ID3D12GraphicsCommandList4, queue: &ID3D12CommandQueue, fence: 
         list.Close()?;
         queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
         queue.Signal(fence, 1)?;
+    }
+    wait_fence(fence, 1)
+}
+
+fn wait_fence(fence: &ID3D12Fence, value: u64) -> Result<()> {
+    // SAFETY: the event belongs to this wait and is closed once.
+    unsafe {
         let event = CreateEventW(None, false, false, None)?;
-        let waiting = fence.SetEventOnCompletion(1, event);
+        let waiting = fence.SetEventOnCompletion(value, event);
         let ended = if waiting.is_ok() { WaitForSingleObject(event, 20_000) } else { WAIT_OBJECT_0 };
         CloseHandle(event)?;
         waiting?;
-        if ended != WAIT_OBJECT_0 || fence.GetCompletedValue() != 1 {
+        if ended != WAIT_OBJECT_0 || fence.GetCompletedValue() != value {
             return Err("The GPU fence did not complete".into());
         }
     }
@@ -414,10 +423,12 @@ fn run(root_path: &Path, shader_path: &Path, refit: bool) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
-    let refit = args.get(3).is_some_and(|arg| arg == "refit");
-    let expected_args = if refit { 4 } else { 3 };
-    if args.len() != expected_args {
-        return Err("usage: bvh64-native-check ROOT_SIGNATURE SHADER [refit]".into());
+    match args.as_slice() {
+        [_, root, shader] => run(Path::new(root), Path::new(shader), false),
+        [_, root, shader, mode] if mode == "refit" => run(Path::new(root), Path::new(shader), true),
+        [_, root, shader, mode] if mode == "queue" || mode == "queue-stale" => {
+            queue_order::run(Path::new(root), Path::new(shader), mode == "queue-stale")
+        }
+        _ => Err("usage: bvh64-native-check ROOT_SIGNATURE SHADER [refit|queue]".into()),
     }
-    run(Path::new(&args[1]), Path::new(&args[2]), refit)
 }

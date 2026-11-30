@@ -6,11 +6,33 @@ The initial scene is a stationary outdoor checkpoint with the stock camera. Capt
 
 ## RTX 4070 Ti SUPER, i5-13600KF, 32 GB, Windows 11
 
-| Revision | Role | Average rendered FPS | Median FPS | 1% low FPS | p95 frame time |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `e660311e` | Control | 14.60 | 14.61 | 7.70 | 100.97 ms |
-| `dbd4ca6a` | Command preparation candidate | 13.06 | 13.88 | 5.58 | 122.40 ms |
+Both control runs used NVIDIA driver 617.14 and the same authorized outdoor checkpoint. The source release corresponds to local revision `e660311e`. [Control source release](https://github.com/akimfomin/VIctory-NVIDIA-Lab/releases/tag/v2026.11.30-control)
 
-One run per row, 15 seconds in the static scene. The candidate was slower across the five comparable command-count bands and remains separate. Command counts approximate workload volume. Similar counts can still contain different work. The faster control recorded resource-memory warnings. These measurements have yet to establish visual parity or moving-scene performance.
+| Revision | Scene | Frames | Average FPS | Median FPS | 1% low FPS | p95 | p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `e660311e` | Stationary control | 218 | 14.60 | 14.61 | 7.70 | 100.97 ms | 124.24 ms |
+| `e660311e` | Scripted house walk | 165 | 11.05 | 11.61 | 3.68 | 161.00 ms | 253.46 ms |
+| `dbd4ca6a` | Stationary command preparation candidate | — | 13.06 | 13.88 | 5.58 | 122.40 ms | — |
 
-Hardware RT diagnostic `98b744ef` matched 3,396 of 4,891 instance references in its final current scene snapshot. It completed zero of nine full-scene checks. The original renderer remained active. This is a coverage measurement.
+Each row has one accepted 15-second run. These are rendered frame counts from the layer. An independent displayed-frame count was unavailable. The stationary candidate was slower across five comparable command-count bands and remains separate. Scene objects and camera load can vary between runs.
+
+### Scripted house walk
+
+Start from the stationary porch checkpoint with the normal camera and controls, then schedule these keys at the given delays after the measurement starts. Use an isolated checkpoint copy and leave the mouse still. Confirm the player moves and the normal camera remains in use.
+
+| Key | Hold (s) | Delay (s) |
+| --- | ---: | ---: |
+| S | 1.5 | 0.5 |
+| D | 1.2 | 2.2 |
+| W | 1.5 | 3.6 |
+| A | 1.2 | 5.3 |
+| S | 1.5 | 7.0 |
+| D | 1.2 | 8.7 |
+| W | 1.5 | 10.1 |
+| A | 1.2 | 11.8 |
+
+During this run, submission-thread timing had a 60.0 ms median over 14 samples. Keep it alongside frame time as a separate overlapping interval. The control has one accepted motion run so far. Record further runs with the same initial view, cache conditions and key sequence.
+
+### Hardware RT experiment
+
+A current private scene linked 4,456 of 4,870 instance references, including 1,050 provisional aliases. The source branch tracks backing-allocation retirement and checks extent observations. The renderer still uses its original path. [Scene work](https://github.com/akimfomin/VIctory-NVIDIA-Lab/pull/7) · [Generated material test](https://github.com/akimfomin/VIctory-NVIDIA-Lab/pull/15)

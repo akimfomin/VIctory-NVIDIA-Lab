@@ -1,0 +1,13 @@
++    let (_, all) = agree("rcp(max(x, 0.0)) (zero sign observed)", &body, 1, 0);
++    assert_eq!(count(&all, "select"), 1);
++
++    let mut body = Vec::new();
++    body.extend(vop3(V_MAX_F32, 5, v(1), v(2), 0));
++    body.extend(vop3(V_ADD_F32, 0, v(5), v(3), 0));
++    let (_, all) = agree("max(x, y) + z (z may be -0)", &body, 3, 0);
++    assert_eq!(count(&all, "select"), 1);
++}
++
+ /// What the rewrites are worth on single instructions and short runs, in
+ /// instructions written (`cargo test -p victory-shader cost_report --
+ /// --ignored --nocapture`).

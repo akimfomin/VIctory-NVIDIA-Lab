@@ -133,7 +133,10 @@ enum SceneWork {
     Forget(u64, u64, super::native_scene::BuildEvidence),
 }
 
-const COMPACTION_IN_FLIGHT: u32 = 256;
+// The native scene census saw compactable sources refused at 256 active
+// builds. Keep the ordinary build budget separate and leave room for
+// a larger burst of compactable sources before readback frees credits.
+const COMPACTION_IN_FLIGHT: u32 = 384;
 static COMPACTION_PENDING: AtomicU32 = AtomicU32::new(0);
 
 struct CopyBuildCredit {
@@ -254,8 +257,15 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
         } else {
             let requested = !rehydrate && native_scene::wants_rebuild(desc.dest);
             let compaction = !rehydrate && compaction_intent(&desc, answered);
-            if builds >= 24 || (!requested && !compaction && counter.load(Relaxed) >= budget) {
-                work.push(SceneWork::Forget(desc.dest, span, BuildEvidence::Limited));
+            let limit = if builds >= 24 {
+                Some(BuildEvidence::RecordingBatchFull)
+            } else if !requested && !compaction && counter.load(Relaxed) >= budget {
+                Some(BuildEvidence::BuildBudgetSpent)
+            } else {
+                None
+            };
+            if let Some(reason) = limit {
+                work.push(SceneWork::Forget(desc.dest, span, reason));
             } else if let Some(samples) = samples(&geometry) {
                 work.push(SceneWork::Bottom { samples, address: desc.dest, extent, requested, compaction });
                 builds += 1;
@@ -289,7 +299,7 @@ pub(super) fn queue_scene(list: crate::object::This, count: u32, descs: u64, add
                         CopyBuildCredit::acquire()
                     } else { None };
                     let supplemental = credit.is_some();
-                    let mut evidence = BuildEvidence::Limited;
+                    let mut evidence = if compaction { BuildEvidence::CompactionBusy } else { BuildEvidence::BuildBudgetSpent };
                     if targeted || slot.is_some() || supplemental {
                         match record(list, state, &samples, Some((at, span, allocation_epoch)), credit) {
                             Ok(()) => {

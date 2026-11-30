@@ -3817,7 +3817,8 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(crate::texback::ReadBack, usize, [usize; 3])>,
-    bvh_status: Vec<(crate::texback::ReadBack, usize, Box<dyn Fn(u32, u32, u64, &[u64]) + Send + Sync>)>,
+    bvh_status: Vec<(crate::texback::ReadBack, usize, usize, Box<dyn Fn(u32, u32, u64, &[u64], &[u64]) + Send + Sync>)>,
+    bvh_compacts: Vec<crate::dxr::native_scene::CompactCheck>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3888,6 +3889,7 @@ impl Deferred {
         self.writes.clear();
         self.backs.clear();
         self.bvh_status.clear();
+        self.bvh_compacts.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
@@ -6726,15 +6728,24 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
-    for (buffer, maximum_requests, completed) in &list.deferred().bvh_status {
-        // SAFETY: the probe owns the sixteen-byte header through this
-        // flight. Every request below the reported limit was written.
-        let status = unsafe { buffer.data().cast::<u32>().read_unaligned() };
-        let matched = unsafe { buffer.data().add(4).cast::<u32>().read_unaligned() };
-        let native_bytes = unsafe { buffer.data().add(8).cast::<u64>().read_unaligned() };
-        let count = (status as usize).min(*maximum_requests).min(buffer.capacity().saturating_sub(16) as usize / 8);
-        let requests = unsafe { std::slice::from_raw_parts(buffer.data().add(16).cast::<u64>(), count) };
-        completed(status, matched, native_bytes, requests);
+    for (buffer, maximum_requests, usage_words, completed) in &list.deferred().bvh_status {
+        let available_words = buffer.capacity().saturating_sub(16) as usize / 8;
+        if buffer.capacity() < 16 || maximum_requests.saturating_add(*usage_words) > available_words {
+            continue;
+        }
+        // SAFETY: this flight completed and owns the aligned readback
+        // for the header, requested addresses and optional slot bitset.
+        // The producer cleared the bitset and wrote the counted requests.
+        unsafe {
+            let data = buffer.data();
+            let status = data.cast::<u32>().read_unaligned();
+            let matched = data.add(4).cast::<u32>().read_unaligned();
+            let native_bytes = data.add(8).cast::<u64>().read_unaligned();
+            let payload = data.add(16).cast::<u64>();
+            let requests = std::slice::from_raw_parts(payload, (status as usize).min(*maximum_requests));
+            let usage = std::slice::from_raw_parts(payload.add(*maximum_requests), *usage_words);
+            completed(status, matched, native_bytes, requests, usage);
+        }
     }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
@@ -9980,6 +9991,10 @@ impl HostList {
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
+        let checks = std::mem::take(&mut self.deferred().bvh_compacts);
+        if !checks.is_empty() {
+            crate::dxr::native_scene::flush_compact_checks(self, checks);
+        }
         self.twins_to_depth(false);
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -11138,14 +11153,18 @@ impl HostList {
     pub(crate) fn defer_bvh_status(
         &self, buffer: crate::texback::ReadBack, completed: impl Fn(u32, u32, u64) + Send + Sync + 'static,
     ) {
-        self.defer_bvh_requests(buffer, 0, move |status, matched, bytes, _| completed(status, matched, bytes));
+        self.defer_bvh_requests(buffer, 0, 0, move |status, matched, bytes, _, _| completed(status, matched, bytes));
+    }
+
+    pub(crate) fn check_bvh_compact_at_close(&self, check: crate::dxr::native_scene::CompactCheck) {
+        self.deferred().bvh_compacts.push(check);
     }
 
     pub(crate) fn defer_bvh_requests(
-        &self, buffer: crate::texback::ReadBack, max_requests: usize,
-        completed: impl Fn(u32, u32, u64, &[u64]) + Send + Sync + 'static,
+        &self, buffer: crate::texback::ReadBack, max_requests: usize, usage_words: usize,
+        completed: impl Fn(u32, u32, u64, &[u64], &[u64]) + Send + Sync + 'static,
     ) {
-        self.deferred().bvh_status.push((buffer, max_requests, Box::new(completed)));
+        self.deferred().bvh_status.push((buffer, max_requests, usage_words, Box::new(completed)));
     }
 
     #[cfg(test)]

@@ -41,6 +41,7 @@ impl AllocationEpochs {
 }
 
 pub(super) struct Pending<Resource>(Weak<OnceLock<Resource>>);
+pub(super) struct CompactPending(Weak<()>);
 
 impl<Resource> Pending<Resource> {
     pub(super) fn publish(&self, native: Resource) -> bool {
@@ -53,6 +54,7 @@ struct Entry<Resource> {
     confirmed_bytes: Option<u64>,
     copy_bound: Option<u64>,
     native: Arc<OnceLock<Resource>>,
+    compact: Option<Arc<()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -102,7 +104,7 @@ impl<Resource: Clone> Bindings<Resource> {
         let pending = Pending(Arc::downgrade(&native));
         let confirmed_bytes = if let Extent::Confirmed(bytes) = extent { Some(bytes) } else { None };
         let copy_bound = if let Extent::CopyBound(bytes) = extent { Some(bytes) } else { None };
-        self.entries.insert(guest, Entry { end, confirmed_bytes, copy_bound, native });
+        self.entries.insert(guest, Entry { end, confirmed_bytes, copy_bound, native, compact: None });
         Some(pending)
     }
 
@@ -126,7 +128,7 @@ impl<Resource: Clone> Bindings<Resource> {
             && let Some(end) = destination.checked_add(bytes).filter(|&end| end <= 1 << 40)
         {
             self.entries.insert(destination, Entry {
-                end, confirmed_bytes: Some(bytes), copy_bound: None, native,
+                end, confirmed_bytes: Some(bytes), copy_bound: None, native, compact: None,
             });
             return true;
         }
@@ -144,10 +146,47 @@ impl<Resource: Clone> Bindings<Resource> {
         let Some(end) = destination.checked_add(bytes).filter(|&end| end <= 1 << 40) else { return false };
         self.forget_range(destination, bytes);
         if self.entries.len() < capacity && let Some((native, confirmed_bytes)) = producer {
-            self.entries.insert(destination, Entry { end, confirmed_bytes, copy_bound: None, native });
+            self.entries.insert(destination, Entry { end, confirmed_bytes, copy_bound: None, native, compact: None });
             return true;
         }
         false
+    }
+
+    /// The typed compact may use at most the measured source allocation.
+    /// Hold that conservative range until the GPU gives the exact size.
+    /// If the upper bound overlaps another binding, leave it provisional.
+    pub(super) fn prepare_compact_extent(&mut self, destination: u64, source: u64) -> Option<CompactPending> {
+        let producer = self.entries.get(&source)?;
+        let bound = producer.copy_bound.or(producer.confirmed_bytes)?;
+        let end = destination.checked_add(bound).filter(|&end| end <= 1 << 40)?;
+        let alias = self.entries.get(&destination)?;
+        if alias.confirmed_bytes.is_some() || !Arc::ptr_eq(&producer.native, &alias.native)
+            || self.entries.range(..destination).next_back().is_some_and(|(_, before)| before.end > destination)
+            || self.entries.range((std::ops::Bound::Excluded(destination), std::ops::Bound::Excluded(end))).next().is_some()
+        {
+            return None;
+        }
+        let token = Arc::new(());
+        let pending = CompactPending(Arc::downgrade(&token));
+        let alias = self.entries.get_mut(&destination)?;
+        alias.end = end;
+        alias.compact = Some(token);
+        Some(pending)
+    }
+
+    /// A later write invalidates the reservation across its full bound.
+    /// An older copy sharing the same native resource cannot finish it.
+    pub(super) fn confirm_compact_extent(&mut self, destination: u64, pending: &CompactPending, bytes: u64) -> bool {
+        let Some(entry) = self.entries.get_mut(&destination) else { return false };
+        if bytes < 128 || !bytes.is_multiple_of(64) || bytes > entry.end - destination
+            || !entry.compact.as_ref().is_some_and(|token| pending.0.ptr_eq(&Arc::downgrade(token)))
+        {
+            return false;
+        }
+        entry.end = destination + bytes;
+        entry.confirmed_bytes = Some(bytes);
+        entry.compact = None;
+        true
     }
 
     pub(super) fn forget_range(&mut self, start: u64, bytes: u64) {
@@ -256,6 +295,25 @@ impl<Resource: Clone> Bindings<Resource> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn compact_proofs_expire_on_overlap_or_destination_reuse() {
+        let source = 0x1_0000_1000;
+        let copy = source + 4096;
+        let mut table = Bindings::new();
+        assert!(table.reserve(source, Extent::Confirmed(1024)).unwrap().publish(1));
+        assert!(table.copy_structure(copy, source, true, 8));
+        let first = table.prepare_compact_extent(copy, source).unwrap();
+        assert!(!table.confirm_compact_extent(copy, &first, 1088));
+        table.forget_range(copy + 640, 64);
+        assert!(!table.confirm_compact_extent(copy, &first, 512));
+        assert!(table.copy_structure(copy, source, true, 8));
+        let latest = table.prepare_compact_extent(copy, source).unwrap();
+        assert!(!table.confirm_compact_extent(copy, &first, 512));
+        assert!(table.confirm_compact_extent(copy, &latest, 512));
+        assert_eq!(table.span(copy), Some(512));
+        assert_eq!(table.exact_len(), 2);
+    }
 
     #[test]
     fn retirement_rejects_old_recordings_only_for_affected_ranges() {

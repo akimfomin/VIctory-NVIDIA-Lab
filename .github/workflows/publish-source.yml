@@ -68,4 +68,4 @@ jobs:
           set -euo pipefail
           authorization="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::$authorization"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $authorization" push --atomic +            https://github.com/akimfomin/VIctory-NVIDIA-Lab.git +            refs/heads/stable/control refs/heads/experiment/hardware-rt
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $authorization" push --atomic https://github.com/akimfomin/VIctory-NVIDIA-Lab.git refs/heads/stable/control refs/heads/experiment/hardware-rt

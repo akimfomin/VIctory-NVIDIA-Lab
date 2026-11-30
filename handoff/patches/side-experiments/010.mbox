@@ -1,0 +1,92 @@
+From 32d22c79dc2eea5445a2b9f31d50267a435117aa Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sun, 29 Nov 2026 22:21:38 +0300
+Subject: [PATCH] Allow dedicated shared allocations for growing buffer windows
+
+Adapt the allocation part of VIctory-NVIDIA PR #2910 by Remorc-e (f20a38d2). Keep the existing default and choose dedicated allocations only in the local experiment profile.
+
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 616d28ce..0696d174 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -192,10 +192,22 @@ impl Drop for CardCpu {
+ 
+ /// Allocate the GPU side first only for the private-mirror experiment. The
+ /// stock path keeps its allocation order and neither path allocates an unused mirror.
+-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
++fn buffer_sides(
++    size: u64,
++    make_card: fn(u64) -> Option<ID3D12Resource>,
++    counted: &AtomicU64,
++    dedicated: bool,
++)
+     -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
+ {
+     let host = host()?;
++    let cpu_side = || {
++        if dedicated {
++            host.shared_buffer_own(size)
++        } else {
++            host.shared_buffer(size)
++        }
++    };
+     if CardCpu::private_enabled() {
+         if let Some(gpu) = make_card(size) {
+             if let Some((cpu, data)) = CardCpu::allocate(size) {
+@@ -204,10 +216,10 @@ fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted
+             counted.fetch_sub(size, Ordering::Relaxed);
+             return None;
+         }
+-        let (buffer, data) = host.shared_buffer(size)?;
++        let (buffer, data) = cpu_side()?;
+         return Some((buffer, data, None));
+     }
+-    let (buffer, data) = host.shared_buffer(size)?;
++    let (buffer, data) = cpu_side()?;
+     Some(match make_card(size) {
+         Some(gpu) => (gpu, data, Some(CardCpu::Shared(buffer))),
+         None => (buffer, data, None),
+@@ -765,6 +777,12 @@ fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
+     true
+ }
+ 
++/// Long-lived growing windows can keep otherwise empty shared blocks alive.
++fn windows_pooled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_POOLED").is_none_or(|v| v != "0"))
++}
++
+ /// A buffer in the card's memory for a window of `size` bytes, if it is to
+ /// be there ([`window_card_most`]).
+ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+@@ -777,7 +795,11 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+     if !host.card_ready() {
+         return None;
+     }
+-    let (buffer, _) = host.shared_buffer(size)?;
++    let (buffer, _) = if windows_pooled() {
++        host.shared_buffer(size)?
++    } else {
++        host.shared_buffer_own(size)?
++    };
+     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+     Some(buffer)
+ }
+@@ -7951,7 +7973,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+             entry.shadow = Some(Arc::new(shadow));
+             return entry.shadow.clone();
+         }
+-        let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
++        let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0], false)?;
+         let card = cpu.map(|staging| {
+             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+             if let Some(cpu) = staging.shared() {
+@@ -8474,7 +8496,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+     // buffer there, and the CPU's side beside it. With `card_late`, later.
+     let card_side: fn(u64) -> Option<ID3D12Resource> =
+         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
+-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
++    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES, !windows_pooled())?;
+     let card = cpu.map(|staging| {
+         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
+         if let Some(cpu) = staging.shared() {
